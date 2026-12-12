@@ -3994,6 +3994,51 @@ mod ui_tests {
         h.state().player.pause();
     }
 
+    #[test]
+    #[ignore = "needs a sound device and SIXHZ_DEMO"]
+    fn the_queue_of_the_phone_goes_on_in_the_app_and_is_read_back() {
+        let mut h = open("remote-queue", "sixhz");
+        let phone = crate::client::Pc {
+            address: format!("127.0.0.1:{}", port(&h)),
+            key: KEY.into(),
+            name: String::new(),
+        };
+        // The library is told to the devices a moment after it is read.
+        settle(&mut h);
+        let before = phone.state(None).unwrap().queue.unwrap();
+        let listing = phone.library().unwrap();
+        let tracks = [4, 0, 2].map(|i: usize| link::Queued {
+            id: listing.tracks[i].id.as_str().into(),
+            ord: i as u64,
+            ..Default::default()
+        });
+        let sent = link::Queue {
+            tracks: tracks.into(),
+            current: Some(1),
+            position: 2.5,
+            repeat: Repeat::All,
+            ..Default::default()
+        };
+        phone.hand_over(&sent).unwrap();
+        wait(&mut h, "the queue", |a| a.player.entries().len() == 3);
+        settle(&mut h);
+        assert!(!h.state().player.is_playing(), "it was paused there");
+        let title = &listing.tracks[0].title;
+        assert_eq!(&h.state().player.current().unwrap().track.title, title);
+
+        let state = phone.state(None).unwrap();
+        assert!(state.queue.unwrap() > before);
+        assert_eq!(&state.track.as_ref().unwrap().title, title);
+        let back = phone.queue().unwrap();
+        let ids = |q: &link::Queue| q.tracks.iter().map(|t| t.id.clone()).collect::<Vec<_>>();
+        assert_eq!(ids(&back), ids(&sent));
+        assert_eq!((back.current, back.position), (Some(1), 2.5));
+        assert_eq!((back.repeat, back.playing), (Repeat::All, false));
+        // The same queue, read again by every frame, is no news.
+        settle(&mut h);
+        assert_eq!(phone.state(None).unwrap().queue, state.queue);
+    }
+
     /// The bar and the settings say that the phone plays, and the music comes back from there.
     #[test]
     #[ignore = "needs a sound device and SIXHZ_DEMO"]
