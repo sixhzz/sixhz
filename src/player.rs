@@ -91,6 +91,9 @@ pub struct Shared {
     pub quit: AtomicBool,
     /// Amplitude, as the bits of an `f64`.
     gain: AtomicU64,
+    /// The same for a USB DAC driven directly, on Android, which has no other volume. Low until
+    /// that of the DAC in use is known.
+    direct_gain: AtomicU64,
     /// The sleep timer turns the sound down until then; it stays silent until the next play.
     pub fade_end: Mutex<Option<Instant>>,
     /// The level of what goes to the device, for the meters.
@@ -120,6 +123,7 @@ impl Shared {
             paused: AtomicBool::new(true),
             quit: AtomicBool::new(false),
             gain: AtomicU64::new(1f64.to_bits()),
+            direct_gain: AtomicU64::new(0.2f64.powi(3).to_bits()),
             fade_end: Mutex::new(None),
             readout: Default::default(),
             started: AtomicU64::new(0),
@@ -157,6 +161,17 @@ impl Shared {
 
     pub fn gain(&self) -> f64 {
         f64::from_bits(self.gain.load(Relaxed))
+    }
+
+    pub fn direct_gain(&self) -> f64 {
+        f64::from_bits(self.direct_gain.load(Relaxed))
+    }
+
+    /// `volume` is the position of the volume, as in [`Player::set_volume`].
+    #[cfg(any(test, target_os = "android"))]
+    pub fn set_direct_volume(&self, volume: f32) {
+        let gain = f64::from(volume.clamp(0.0, 1.0)).powi(3);
+        self.direct_gain.store(gain.to_bits(), Relaxed);
     }
 
     /// What the sleep timer leaves of the volume at `now`, 1.0 when it is not turning it down.
@@ -257,6 +272,11 @@ impl Shared {
     pub fn halt(&self, message: String) {
         self.fail(message);
         self.paused.store(true, Release);
+    }
+
+    #[cfg(test)]
+    pub fn choose_output(&self, id: &str) {
+        self.state().device = Some(id.into());
     }
 
     #[cfg(test)]

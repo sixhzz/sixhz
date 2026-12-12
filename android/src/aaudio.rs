@@ -1,6 +1,6 @@
 //! The engine's output on Android: one AAudio stream in shared mode, through the mixer of Android,
-//! which may resample. There is no exclusive mode. A part of [`crate::output`], so that it fills
-//! the same [`Stream`] as WASAPI does.
+//! which may resample. Only a USB DAC can do without it: see [`direct`]. A part of
+//! [`crate::output`], so that it fills the same [`Stream`] as WASAPI does.
 
 use super::*;
 use ndk::audio::{
@@ -21,32 +21,56 @@ const DRY: Duration = Duration::from_millis(5);
 
 /// Runs for the life of the app on its own thread.
 pub fn run(control: Control, chunks: Receiver<Chunk>) {
-    let mut engine = Engine::new(control, chunks, Box::new(Phone));
+    let shared = control.shared.clone();
+    crate::usb::follow(shared.clone());
+    let phone = Phone {
+        dac: direct::Direct::new(shared, Box::new(crate::usb::Android)),
+        was_direct: RefCell::default(),
+    };
+    let mut engine = Engine::new(control, chunks, Box::new(phone));
     while !engine.shared.quit.load(Relaxed) {
         engine.turn();
     }
     engine.close();
 }
 
-struct Phone;
+struct Phone {
+    /// The outputs whose id begins with [`USB`]: a DAC without the mixer of Android.
+    dac: direct::Direct,
+    /// The DAC that played last, until the mixer plays again.
+    was_direct: RefCell<Option<String>>,
+}
 
 impl Devices for Phone {
     fn default_id(&self) -> Option<String> {
         Some(PHONE.into())
     }
 
-    fn is_active(&self, _: &str) -> bool {
-        true
+    fn is_active(&self, id: &str) -> bool {
+        !id.starts_with(USB) || self.dac.is_active(id)
+    }
+
+    fn rest(&self) {
+        self.dac.rest();
     }
 
     fn open(
         &self,
-        _: &str,
+        id: &str,
         format: PcmFormat,
         _: bool,
-        _: bool,
-        _: &[u32],
+        wide: bool,
+        rates: &[u32],
     ) -> Result<(Stream, SignalPath)> {
+        if id.starts_with(USB) {
+            self.was_direct.replace(Some(id.into()));
+            return self.dac.open(id, format, wide, rates);
+        }
+        if let Some(dac) = self.was_direct.take() {
+            crate::usb::went_back(&dac);
+        }
+        // With the answer the engine moves there by itself.
+        let waits = crate::usb::ask_for_chosen();
         // Floats keep every bit of a 24-bit file; an old phone that refuses them gets 16 bits.
         let (stream, layout) = match open_stream(format, AudioFormat::PCM_Float) {
             Ok(stream) => (stream, Layout::Float32),
@@ -72,7 +96,7 @@ impl Devices for Phone {
             exclusive: false,
             out_bits: bits,
             out_rate: rate,
-            fallback: None,
+            fallback: waits.then(|| direct::Trouble::NotAllowed.to_string()),
         };
         Ok((finish(stream, format, layout), path))
     }

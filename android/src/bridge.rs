@@ -96,6 +96,13 @@ pub extern "system" fn Java_app_sixhz_Bridge_command<'caller>(
     }
 }
 
+/// Draws the screen again, from any thread.
+pub fn repaint() {
+    if let Some(ctx) = SCREEN.get() {
+        ctx.request_repaint();
+    }
+}
+
 /// The listener answered a permission request.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_app_sixhz_Bridge_answered<'caller>(
@@ -261,6 +268,7 @@ impl Keeper {
             std::thread::sleep(Duration::from_millis(500));
             self.sleep_timer();
             self.tell_session();
+            crate::usb::keep();
             let playing = self.player.is_playing();
             if playing != self.was_playing || self.saved_at.elapsed() > Duration::from_secs(15) {
                 self.was_playing = playing;

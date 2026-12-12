@@ -4,6 +4,7 @@ import android.app.NativeActivity;
 import android.graphics.Color;
 import android.os.Build;
 import android.os.Bundle;
+import android.view.KeyEvent;
 import android.view.View;
 import android.view.Window;
 import android.view.WindowManager;
@@ -25,6 +26,7 @@ public class MainActivity extends NativeActivity {
         Bridge.activity = this;
         Bridge.app = getApplicationContext();
         Bridge.nativeInit();
+        Usb.start(Bridge.app);
         super.onCreate(saved);
         Window window = getWindow();
         window.setStatusBarColor(Color.TRANSPARENT);
@@ -50,6 +52,35 @@ public class MainActivity extends NativeActivity {
     @Override
     public void onRequestPermissionsResult(int code, String[] names, int[] results) {
         Bridge.answered();
+    }
+
+    /**
+     * A DAC that is played to directly ignores the volume of the phone: the keys then change that
+     * of the app. Rust leaves these keys unhandled, so they arrive here.
+     */
+    @Override
+    public boolean dispatchKeyEvent(KeyEvent event) {
+        int direction;
+        switch (event.getKeyCode()) {
+            case KeyEvent.KEYCODE_VOLUME_UP:
+                direction = 1;
+                break;
+            case KeyEvent.KEYCODE_VOLUME_DOWN:
+                direction = -1;
+                break;
+            case KeyEvent.KEYCODE_VOLUME_MUTE:
+                direction = 0;
+                break;
+            default:
+                return super.dispatchKeyEvent(event);
+        }
+        if (!Usb.steers()) {
+            return super.dispatchKeyEvent(event);
+        }
+        if (event.getAction() == KeyEvent.ACTION_DOWN) {
+            Usb.step(direction);
+        }
+        return true;
     }
 
     /** The app goes to the background, as music players do, and the music goes on. */

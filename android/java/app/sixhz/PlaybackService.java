@@ -17,6 +17,7 @@ import android.media.AudioAttributes;
 import android.media.AudioFocusRequest;
 import android.media.AudioManager;
 import android.media.MediaMetadata;
+import android.media.VolumeProvider;
 import android.media.session.MediaSession;
 import android.media.session.PlaybackState;
 import android.os.Build;
@@ -52,11 +53,16 @@ public class PlaybackService extends Service {
 
     private static Now now;
     private static PlaybackService running;
+    /** The volume of the app, from 0 to 100, while it is the one that counts; otherwise -1. */
+    private static int remote = -1;
 
     private final Handler main = new Handler(Looper.getMainLooper());
     private MediaSession session;
     private AudioManager audio;
     private AudioFocusRequest focus;
+    private AudioAttributes music;
+    /** Gets the volume keys while the screen is off and the sound does not go through Android. */
+    private VolumeProvider volume;
     private boolean focused;
     /** The focus was lost for a moment, as to a call: the music comes back after it. */
     private boolean resume;
@@ -67,7 +73,9 @@ public class PlaybackService extends Service {
     private final BroadcastReceiver unplugged = new BroadcastReceiver() {
         @Override
         public void onReceive(Context context, Intent intent) {
-            if (AudioManager.ACTION_AUDIO_BECOMING_NOISY.equals(intent.getAction())) {
+            // A DAC played to directly is not in what Android says here: Rust sees it unplugged.
+            if (AudioManager.ACTION_AUDIO_BECOMING_NOISY.equals(intent.getAction())
+                && !Usb.steers()) {
                 Bridge.command(Bridge.PAUSE, 0);
             }
         }
@@ -96,6 +104,41 @@ public class PlaybackService extends Service {
         }
     }
 
+    /** See `remote`. */
+    static void remote(int volume) {
+        remote = volume;
+        if (running != null) {
+            running.followVolume();
+        }
+    }
+
+    private void followVolume() {
+        if (remote < 0) {
+            if (volume != null) {
+                volume = null;
+                session.setPlaybackToLocal(music);
+            }
+        } else if (volume == null) {
+            volume = new VolumeProvider(VolumeProvider.VOLUME_CONTROL_ABSOLUTE, 100, remote) {
+                @Override
+                public void onAdjustVolume(int direction) {
+                    if (direction == 1 || direction == -1) {
+                        setCurrentVolume(Usb.step(direction));
+                    }
+                }
+
+                @Override
+                public void onSetVolumeTo(int to) {
+                    Usb.setVolume(to);
+                    setCurrentVolume(to);
+                }
+            };
+            session.setPlaybackToRemote(volume);
+        } else if (volume.getCurrentVolume() != remote) {
+            volume.setCurrentVolume(remote);
+        }
+    }
+
     static void hide() {
         now = null;
         if (running != null) {
@@ -114,7 +157,7 @@ public class PlaybackService extends Service {
         channel.setShowBadge(false);
         notes.createNotificationChannel(channel);
         audio = getSystemService(AudioManager.class);
-        AudioAttributes music = new AudioAttributes.Builder()
+        music = new AudioAttributes.Builder()
             .setUsage(AudioAttributes.USAGE_MEDIA)
             .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
             .build();
@@ -162,6 +205,7 @@ public class PlaybackService extends Service {
         session.setSessionActivity(PendingIntent.getActivity(
             this, 0, open, PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT));
         session.setActive(true);
+        followVolume();
     }
 
     @Override

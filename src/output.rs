@@ -3,7 +3,7 @@
 //! resampled here, on this thread: only it learns which rates the device takes, when it opens.
 //!
 //! On Android the same engine plays through AAudio, which always goes through the mixer of
-//! Android; that part is in `android/src/aaudio.rs`.
+//! Android, and straight to a USB DAC; those parts are in `android/src/aaudio.rs` and `usb_dac.rs`.
 
 use crate::crossfeed::Crossfeed;
 use crate::decode::PcmFormat;
@@ -31,6 +31,10 @@ use wasapi::{
 mod aaudio;
 #[cfg(target_os = "android")]
 pub use aaudio::run;
+/// A USB DAC without the mixer of Android. Built here to be tested with a simulated one.
+#[cfg(any(test, target_os = "android"))]
+#[path = "../android/src/usb_dac.rs"]
+pub mod direct;
 
 /// The mixer of the system, which every sound goes through outside exclusive mode.
 const MIXER: &str = if cfg!(target_os = "android") {
@@ -43,6 +47,21 @@ const MIXER_NOTE: &str = if cfg!(target_os = "android") {
 } else {
     "o Windows pode alterar o som"
 };
+/// The sound without a mixer: its stage of the signal path and what it says.
+const DIRECT: (&str, &str) = if cfg!(target_os = "android") {
+    (
+        "Direto no DAC",
+        "Direto ao DAC pelo USB, sem o mixer do Android",
+    )
+} else {
+    (
+        "Modo exclusivo",
+        "Direto ao dispositivo, sem o mixer do Windows",
+    )
+};
+
+/// Begins the id of a USB DAC that the app drives by itself, on Android: `usb:20b1:3086`.
+pub const USB: &str = "usb:";
 
 #[derive(Clone, PartialEq, Debug)]
 pub struct DeviceInfo {
@@ -160,8 +179,7 @@ pub fn stages(path: Option<&SignalPath>, chain: &Chain) -> Vec<Stage> {
     }
     all.extend(bits_stage(path, chain));
     let device = if path.exclusive {
-        let text = "Direto ao dispositivo, sem o mixer do Windows".to_string();
-        stage("Modo exclusivo", text, Tone::Untouched)
+        stage(DIRECT.0, DIRECT.1.to_string(), Tone::Untouched)
     } else {
         let text = format!("{} kHz / 32 bits, {MIXER_NOTE}", khz(path.out_rate));
         stage(MIXER, text, Tone::Changed)
@@ -277,6 +295,8 @@ trait Devices {
         wide: bool,
         rates: &[u32],
     ) -> Result<(Stream, SignalPath)>;
+    /// Nothing plays any more: what was kept for the next stream is let go.
+    fn rest(&self) {}
 }
 
 /// A stream opened on a device.
@@ -286,6 +306,11 @@ trait Port {
     /// Frames that can be written now.
     fn space(&self) -> Result<usize>;
     fn write(&self, bytes: &[u8]) -> Result<()>;
+    /// True when it fills what is missing by itself, once that can wait no longer. Otherwise
+    /// exclusive mode needs the whole buffer on every event, even when starved.
+    fn patient(&self) -> bool {
+        false
+    }
     /// Frames handed to the device and not heard yet.
     fn pending(&self) -> u64;
     fn start(&self) -> Result<()>;
@@ -611,7 +636,7 @@ fn widens(format: PcmFormat, changed: bool) -> bool {
 
 /// Exclusive layouts to ask for, best first: the smallest that holds the source, the last ones
 /// for picky devices. A mono file is also offered as stereo, for devices without mono.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "android"))]
 fn candidates(format: PcmFormat, wide: bool) -> Vec<(u32, u32, u16)> {
     let layouts: &[(u32, u32)] = match format.bits {
         Some(b) if b <= 16 && wide => &[(32, 24), (32, 32), (24, 24), (16, 16)],
@@ -712,7 +737,7 @@ fn open_on(
 
 /// The first of `rates`, with its best layout, that `accepts` takes. Resampled samples use all
 /// the bits, so they get the wide layouts.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "android"))]
 fn choose<T>(
     format: PcmFormat,
     wide: bool,
@@ -1026,6 +1051,7 @@ impl Engine {
     /// The device gets a few more tries while it is still there.
     fn recover(&mut self, error: &anyhow::Error) {
         self.stream = None;
+        self.devices.rest();
         crate::log::write(&format!("the sound output failed: {error:#}"));
         if self.failed_at.is_none_or(|t| t.elapsed() > FORGIVEN) {
             self.failures = 0;
@@ -1048,6 +1074,7 @@ impl Engine {
     /// Pauses, so that the sound does not come back by surprise, and says why.
     fn give_up(&mut self, message: String) {
         self.stream = None;
+        self.devices.rest();
         self.used = None;
         self.failures = 0;
         self.shared.halt(message);
@@ -1133,6 +1160,7 @@ impl Engine {
                     s.port.drain();
                     s.stop();
                 }
+                self.devices.rest();
                 self.current = None;
                 self.used = None;
                 self.shared.finished(self.generation);
@@ -1163,8 +1191,19 @@ impl Engine {
     fn close(&mut self) {
         self.quiet();
         self.stream = None;
+        self.devices.rest();
         self.used = None;
         self.learned.clear();
+    }
+
+    /// The gain of the volume. A DAC driven directly has one of its own, so that the one meant
+    /// for the mixer, which may be full, never reaches it.
+    fn gain(&self) -> f64 {
+        if self.used.as_ref().is_some_and(|id| id.starts_with(USB)) {
+            self.shared.direct_gain()
+        } else {
+            self.shared.gain()
+        }
     }
 
     /// Moves to a new default device, or to the chosen one coming back. Stops if the one in use
@@ -1244,7 +1283,7 @@ impl Engine {
                 .any(|l| l.0 == format.rate && l.1 != l.0),
         };
         let changed = changes_signal(
-            shared.gain(),
+            self.gain(),
             &shared.equalizer(),
             shared.leveled(),
             resampled,
@@ -1418,8 +1457,8 @@ impl Engine {
             let c = self.current.as_ref().expect("checked above");
             stream.converter.probe.track(c.uid, &self.shared.readout);
             if follow {
-                self.level
-                    .aim(self.shared.gain() * fade * c.level, stream.rate);
+                let gain = self.gain() * fade * c.level;
+                self.level.aim(gain, stream.rate);
             }
             let rest = (c.samples.len() - self.offset) / channels;
             let take = match &stream.resampler {
@@ -1467,8 +1506,7 @@ impl Engine {
 
     /// Hands `self.bytes` to the device and says what is being heard.
     fn send(&mut self, stream: &mut Stream, space: usize, status: Option<Status>) -> Result<()> {
-        // Exclusive mode needs the whole buffer on every event, even when starved.
-        if stream.exclusive {
+        if stream.exclusive && !stream.port.patient() {
             self.bytes.resize(space * stream.frame_bytes(), 0);
         }
         if !self.bytes.is_empty() {
@@ -1506,6 +1544,9 @@ fn why(error: &anyhow::Error) -> String {
 /// What to tell the listener when the sound did not come back.
 #[cfg(not(windows))]
 fn why(error: &anyhow::Error) -> String {
+    if let Some(trouble) = error.downcast_ref::<direct::Trouble>() {
+        return trouble.said();
+    }
     // The log is out of reach on a phone: the cause is shown, to be told to whoever can fix it.
     format!("O som do celular parou de responder. A música foi pausada. ({error:#})")
 }

@@ -1106,13 +1106,16 @@ fn path(app: &mut App, ui: &mut Ui) {
                 let t = &entry.track;
                 let eq = &app.settings.equalizer;
                 let mono = app.player.path().is_some_and(|p| p.source.channels < 2);
+                // Android's mixer gets the sound whole, and turns it down by itself.
+                let direct = app.player.path().is_some_and(|p| p.exclusive);
+                let volume = if direct { crate::usb::volume() } else { 1.0 };
                 let chain = crate::output::Chain {
                     source: crate::signal::source_text(t),
                     lossy: t.bits.is_none(),
                     replay_gain: app.player.replay_gain(),
                     equalized: eq.is_active(),
                     crossfeed: if mono { Crossfeed::Off } else { eq.crossfeed },
-                    gain: 1.0,
+                    gain: f64::from(volume).powi(3),
                     cast: None,
                 };
                 crate::signal::signal_chain(ui, app.player.path().as_ref(), &chain);
@@ -1120,13 +1123,15 @@ fn path(app: &mut App, ui: &mut Ui) {
                 crate::meter::panel(ui, readout.read(), readout.clips(entry.uid));
             }
             ui.add_space(12.0);
-            note(
-                ui,
+            let text = if app.player.path().is_some_and(|p| p.exclusive) {
+                "O som vai direto ao DAC, sem passar pelo Android. Os botões de volume mudam o \
+                 volume do sixhz, e só em 100% a música chega ao DAC sem nenhuma mudança."
+            } else {
                 "O Android mistura o som de todos os apps antes do fone ou do alto-falante, e pode \
-                 reamostrar a música para a taxa do aparelho. No celular não há modo exclusivo: o \
-                 caminho mostra o que o sixhz faz até entregar o som ao Android. O volume é o do \
-                 celular.",
-            );
+                 reamostrar a música para a taxa do aparelho. O caminho mostra o que o sixhz faz \
+                 até entregar o som ao Android. O volume é o do celular."
+            };
+            note(ui, text);
             if (app.player.current()).is_some_and(|e| e.track.id.as_str().starts_with(crate::client::PREFIX)) {
                 ui.add_space(8.0);
                 note(ui, "Esta faixa vem do PC pelo Wi-Fi, como está no arquivo, e é decodificada no celular.");

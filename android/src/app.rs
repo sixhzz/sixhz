@@ -171,6 +171,7 @@ impl App {
         crate::theme::choose(&settings.theme);
         install_fonts(ctx);
         look(ctx);
+        crate::usb::start(store.dir());
         let pc_files = PcFiles::default();
         *pc_files.0.write().unwrap_or_else(|e| e.into_inner()) = settings.pc.clone();
         let sources = Sources::new(vec![Box::new(LocalFiles), Box::new(pc_files.clone())]);
@@ -523,6 +524,9 @@ impl App {
         if let Some(error) = self.player.take_error() {
             crate::log::write(&format!("could not play {error}"));
             self.notify(error);
+        }
+        if let Some(volume) = crate::usb::take_note() {
+            self.notify(volume);
         }
         if let Some(text) = crate::sleep::tick(self, ctx) {
             self.notify(text);
