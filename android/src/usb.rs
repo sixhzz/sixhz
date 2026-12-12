@@ -18,6 +18,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI32, AtomicU64, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::time::{Duration, Instant};
 
 const FILE: &str = "usb.json";
 
@@ -42,8 +43,8 @@ static PLUGGED: Mutex<Option<Vec<Plugged>>> = Mutex::new(None);
 static CHANGES: AtomicU64 = AtomicU64::new(0);
 /// The DAC last asked about by itself, so that each is asked about once.
 static ASKED: Mutex<String> = Mutex::new(String::new());
-/// What to say on the screen about the volume.
-static NOTE: Mutex<Option<String>> = Mutex::new(None);
+/// What to say on the screen about the volume, and since when.
+static NOTE: Mutex<Option<(String, Instant)>> = Mutex::new(None);
 /// The volume the lock screen was last told.
 static TOLD: AtomicI32 = AtomicI32::new(-1);
 
@@ -273,13 +274,16 @@ pub fn set_volume(volume: f32) {
         b.dirty = true;
     });
     shared.set_direct_volume(volume);
-    *lock(&NOTE) = Some(format!("Volume do DAC: {}%", percent(volume)));
+    let text = format!("Volume do DAC: {}%", percent(volume));
+    *lock(&NOTE) = Some((text, Instant::now()));
     bridge::repaint();
 }
 
 /// The volume was changed by a key: what to show for a moment.
 pub fn take_note() -> Option<String> {
-    lock(&NOTE).take()
+    let (text, at) = lock(&NOTE).take()?;
+    // One from while the screen was off is of no use any more.
+    (at.elapsed() < Duration::from_secs(2)).then_some(text)
 }
 
 fn percent(volume: f32) -> i32 {
@@ -305,11 +309,7 @@ pub fn start(dir: &Path) {
 pub fn keep() {
     let told = if steers() { percent(volume()) } else { -1 };
     if TOLD.swap(told, SeqCst) != told {
-        tell(
-            jni_str!("remote"),
-            jni_sig!("(I)V"),
-            &[JValue::Int(told)],
-        );
+        tell(jni_str!("remote"), jni_sig!("(I)V"), &[JValue::Int(told)]);
         // Not while it still moves.
         return;
     }
