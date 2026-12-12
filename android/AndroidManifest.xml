@@ -17,6 +17,9 @@
     <!-- The music of the PC, on the local network. -->
     <uses-permission android:name="android.permission.INTERNET" />
 
+    <!-- To play straight to a USB DAC, on the phones that can have one. -->
+    <uses-feature android:name="android.hardware.usb.host" android:required="false" />
+
     <application
         android:label="sixhz"
         android:icon="@mipmap/ic_launcher"

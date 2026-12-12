@@ -116,8 +116,6 @@ pub struct Outputs {
     /// What the player was last told.
     device: Option<String>,
     rate: Option<u32>,
-    /// A DAC that Android is asking the listener about.
-    asked: Option<Chosen>,
 }
 
 pub struct App {
@@ -225,6 +223,7 @@ impl App {
         crate::theme::choose(&settings.theme);
         install_fonts(ctx);
         look(ctx);
+        crate::usb::start(store.dir());
         let pc_files = PcFiles::default();
         *pc_files.0.write().unwrap_or_else(|e| e.into_inner()) = settings.pc.clone();
         let sources = Sources::new(vec![Box::new(LocalFiles), Box::new(pc_files.clone())]);
@@ -440,27 +439,20 @@ impl App {
         }
         self.out.seen = Some(now);
         let was_here = self.output_id().is_some();
+        let name = self.settings.output.label(&self.out.dacs);
         self.out.outs = bridge::outputs();
         self.out.dacs = usb::list();
         self.out.mixer = bridge::mixer_rate();
-        if let Some(asked) = &self.out.asked
-            && asked.direct().is_some_and(usb::allowed)
-        {
-            let asked = asked.clone();
-            self.choose_output(asked);
-        }
         if was_here && self.output_id().is_none() {
-            let name = self.settings.output.label(&self.out.dacs);
             self.notify(format!("“{name}” foi desconectado."));
         }
         self.apply_output();
     }
 
-    /// What was chosen, as the player knows it: None while it is not there or may not be used.
+    /// What was chosen, as the player knows it: None while it is not there.
     fn output_id(&self) -> Option<Option<String>> {
         let chosen = &self.settings.output;
-        let id = chosen.engine_id(&self.out.outs, &self.out.dacs)?;
-        (chosen.direct().is_none_or(usb::allowed)).then_some(id)
+        chosen.engine_id(&self.out.outs, &self.out.dacs)
     }
 
     /// Tells the player where to play and at what rate. While the chosen output is away the player
@@ -480,19 +472,14 @@ impl App {
         }
     }
 
-    /// The listener chose where the sound goes. A DAC asks Android first.
+    /// The listener chose where the sound goes. For a DAC Android asks them, and until the answer
+    /// the player goes on through the mixer.
     pub fn choose_output(&mut self, chosen: Chosen) {
-        self.out.asked = None;
-        if let Some(id) = chosen.direct()
-            && !usb::allowed(id)
-        {
-            usb::ask(id);
-            self.out.asked = Some(chosen);
-            return;
-        }
         self.settings.output = chosen;
         self.changed();
         self.apply_output();
+        // Only once each time it is plugged in: the player may have asked already.
+        usb::ask_for_chosen();
         if self.remote.on {
             self.bring_back();
         }
@@ -509,10 +496,10 @@ impl App {
         if self.remote.on {
             return self.pc_name();
         }
-        let chosen = &self.settings.output;
+        // Nothing is said of it while a DAC plays without Android.
         match outs::real(&self.out.outs, bridge::routed()) {
-            Some(out) if chosen.direct().is_none() => out.label(),
-            _ => chosen.label(&self.out.dacs),
+            Some(out) => out.label(),
+            None => self.settings.output.label(&self.out.dacs),
         }
     }
 
@@ -733,6 +720,9 @@ impl App {
             crate::log::write(&format!("could not play {error}"));
             self.notify(error);
         }
+        if let Some(volume) = crate::usb::take_note() {
+            self.notify(volume);
+        }
         if let Some(text) = crate::sleep::tick(self, ctx) {
             self.notify(text);
         }
@@ -815,6 +805,8 @@ impl App {
         let text = text.clone();
         egui::Area::new(egui::Id::unique("toast"))
             .order(egui::Order::Tooltip)
+            // The buttons under it go on working.
+            .interactable(false)
             .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -bottom - 12.0))
             .show(ctx, |ui| {
                 egui::Frame::new()

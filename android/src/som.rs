@@ -13,7 +13,7 @@ use crate::loudness::Leveling;
 use crate::outs::{self, Rate};
 use crate::pages::{keys, rows_from};
 use crate::touch::{self, TOUCH, chip, choice, heading, icon_button, note, pill, row};
-use crate::tuning::{self, Number, Plot, Typed};
+use crate::tuning::{self, Fader, Number, Plot, Typed};
 use crate::usb;
 use crate::widgets::*;
 use eframe::egui::{self, Align2, Rect, RichText, Sense, Stroke, Ui, Vec2, pos2, vec2};
@@ -29,6 +29,8 @@ pub struct Som {
     typed: Typed,
     /// The name of the preset being saved.
     name: String,
+    /// The volume of a DAC, while the finger is on it.
+    fader: Fader,
     /// What was wrong with the last profile.
     error: Option<String>,
 }
@@ -568,6 +570,62 @@ pub fn name(app: &mut App, ui: &mut Ui) {
     );
 }
 
+/// The volume of the DAC that plays without Android, which the phone's own does not change.
+pub fn dac_volume(app: &mut App, ui: &mut Ui) {
+    let now = usb::volume();
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        let (spot, _) = ui.allocate_exact_size(vec2(32.0, TOUCH), Sense::hover());
+        icons::paint(
+            ui.painter(),
+            spot.center(),
+            20.0,
+            Icon::Volume,
+            theme().muted,
+        );
+        let size = vec2(ui.available_width() - 48.0, TOUCH);
+        let (rect, response) = ui.allocate_exact_size(size, Sense::click_and_drag());
+        let track = Rect::from_center_size(rect.center(), vec2(rect.width() - 20.0, 4.0));
+        let part = |x: f32| (x - track.left()) / track.width();
+        let mut new = now;
+        if let Some(p) = response.interact_pointer_pos() {
+            if response.drag_started() {
+                let pressed = ui.input(|i| i.pointer.press_origin()).unwrap_or(p);
+                app.som.fader.release();
+                new = app.som.fader.drag(now, part(pressed.x));
+            }
+            if response.dragged() {
+                new = app.som.fader.drag(now, part(p.x));
+                if app.som.fader.held_back(part(p.x)) {
+                    app.notify("Para passar de 60%, solte e arraste de novo.");
+                }
+            } else if response.clicked() {
+                new = Fader::tap(now, part(p.x));
+            }
+        }
+        if response.drag_stopped() {
+            app.som.fader.release();
+        }
+        if new != now {
+            usb::set_volume(new);
+            // The number is right here: it does not need to be said as well.
+            let _ = usb::take_note();
+        }
+        let x = track.left() + track.width() * new;
+        let p = ui.painter();
+        p.rect_filled(track, 2.0, theme().line);
+        let filled = Rect::from_min_max(track.min, pos2(x, track.bottom()));
+        p.rect_filled(filled, 2.0, theme().accent);
+        p.circle_filled(pos2(x, track.center().y), 9.0, theme().text);
+        let percent = format!("{:.0}%", new * 100.0);
+        let at = pos2(rect.right() + 46.0, rect.center().y);
+        p.text(at, Align2::RIGHT_CENTER, percent, body(14.0), theme().muted);
+        response.widget_info(|| {
+            egui::WidgetInfo::slider(true, f64::from(new * 100.0), "Volume do DAC")
+        });
+    });
+}
+
 /// Where the sound goes, and the rate it is handed over at.
 pub fn output(app: &mut App, ui: &mut Ui) {
     touch::title(ui, "Saída");
@@ -601,12 +659,17 @@ fn places(app: &mut App, ui: &mut Ui) {
         let about = match &real {
             Some(out) if here && l.chosen.is_automatic() => format!("Agora: {}", out.label()),
             _ if l.chosen.direct().is_some_and(|id| !usb::allowed(id)) => {
-                "O Android vai perguntar se o sixhz pode usar".into()
+                "Toque e deixe o sixhz usar o DAC".into()
             }
             _ => l.about.clone(),
         };
-        if choice(ui, icon, &l.name, &about, here).clicked() && !here {
-            app.choose_output(l.chosen);
+        if choice(ui, icon, &l.name, &about, here).clicked() {
+            match l.chosen.direct().filter(|id| here && !usb::allowed(id)) {
+                // The listener said no before, and now taps again.
+                Some(id) => usb::ask(id),
+                None if here => {}
+                None => app.choose_output(l.chosen),
+            }
         }
     }
     if app.settings.pc.is_some() {
@@ -626,7 +689,14 @@ fn places(app: &mut App, ui: &mut Ui) {
         return;
     }
     let path = app.player.path();
-    if let Some(why) = path.as_ref().and_then(|p| p.fallback.as_ref()) {
+    if chosen.direct().is_some_and(|id| !usb::allowed(id)) {
+        if chosen.engine_id(&app.out.outs, &app.out.dacs).is_some() {
+            warning(
+                ui,
+                "Falta a permissão para usar o DAC: até lá o som sai pelo Android.",
+            );
+        }
+    } else if let Some(why) = path.as_ref().and_then(|p| p.fallback.as_ref()) {
         let text = format!(
             "O Android não aceitou tocar nesta saída, e o som foi para onde ele manda. ({why})"
         );
@@ -675,6 +745,13 @@ fn rates(app: &mut App, ui: &mut Ui) {
         (Rate::Auto, ..) => "Cada música sai do sixhz na taxa do arquivo.",
     };
     note(ui, text);
+    if direct.is_some_and(|rates| rates.is_empty()) {
+        ui.add_space(6.0);
+        note(
+            ui,
+            "As taxas que este DAC aceita aparecem aqui depois que ele tocar uma vez.",
+        );
+    }
     if let Some(text) = app.rate_text() {
         ui.add_space(6.0);
         note(ui, &text);

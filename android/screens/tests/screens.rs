@@ -167,6 +167,14 @@ impl Phone {
         }
     }
 
+    /// One tap there.
+    fn press(&mut self, at: Pos2) {
+        self.h.drag_at(at);
+        self.h.step();
+        self.h.drop_at(at);
+        self.settle();
+    }
+
     /// The finger goes from one place to another, slowly enough to be a drag.
     fn drag(&mut self, from: Pos2, to: Pos2) {
         self.h.drag_at(from);
@@ -431,9 +439,47 @@ fn the_output_is_chosen_and_followed() {
     p.settle();
     p.tap("FiiO K3 (direto, sem o Android)");
     assert_eq!(p.app().settings.output.direct(), Some("usb:2972:0047"));
+    p.look("direct-not-allowed");
+    // The answer was no. Tapped again, Android asks again.
+    let asked = usb::ASKED.load(SeqCst);
+    p.tap("FiiO K3 (direto, sem o Android)");
+    assert_eq!(usb::ASKED.load(SeqCst), asked + 1);
+    let dac = usb::list();
+    usb::plug(dac, true);
+    bridge::ROUTED.store(0, SeqCst);
+    p.settle();
+    assert_eq!(p.app().output_name(), "FiiO K3");
+    p.look("direct-rates-unknown");
+    *usb::RATES.lock().unwrap() = vec![44_100, 48_000, 96_000, 192_000, 384_000];
+    p.settle();
     p.tap("384 kHz");
     assert_eq!(p.app().settings.rate, Rate::Fixed(384_000));
     p.look("direct");
+    usb::RATES.lock().unwrap().clear();
+
+    // Its volume is in the player, and moves from where it is.
+    p.show(&[Sheet::Player]);
+    p.look_whole("dac-player", "Fila");
+    let slider = p.h.get_by_label("Volume do DAC").rect();
+    let at = |part: f32| {
+        pos2(
+            slider.left() + 10.0 + part * (slider.width() - 20.0),
+            slider.center().y,
+        )
+    };
+    p.press(at(0.95));
+    assert_eq!(usb::volume(), 0.2, "one tap made it louder");
+    p.drag(at(0.3), at(0.5));
+    assert!((usb::volume() - 0.4).abs() < 0.015, "{}", usb::volume());
+    p.drag(at(0.1), at(0.95));
+    assert_eq!(usb::volume(), 0.6, "one drag went to the top");
+    p.look("dac-player-held-back");
+    p.drag(at(0.6), at(0.9));
+    assert!((usb::volume() - 0.9).abs() < 0.015, "{}", usb::volume());
+    p.press(at(0.2));
+    assert!((usb::volume() - 0.2).abs() < 0.015);
+
+    p.show(&[Sheet::Output]);
     p.tap("Automático");
     p.tap("Igual ao Android (48 kHz)");
     assert_eq!(p.app().settings.rate, Rate::Android);

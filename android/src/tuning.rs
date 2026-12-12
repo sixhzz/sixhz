@@ -162,6 +162,46 @@ fn round_gain(db: f32) -> f32 {
     if db.abs() <= 0.2 { 0.0 } else { db }
 }
 
+/// The volume of a DAC, which nothing after it makes softer: a slip of the finger must not hurt.
+#[derive(Default)]
+pub struct Fader {
+    /// The volume and the finger when the drag began.
+    from: Option<(f32, f32)>,
+}
+
+impl Fader {
+    /// Only a drag that begins here goes further.
+    pub const CAREFUL: f32 = 0.6;
+
+    /// The volume with the finger at `at`, a part of the length of the slider, while it drags. It
+    /// moves from where the volume was, not to where the finger is.
+    pub fn drag(&mut self, now: f32, at: f32) -> f32 {
+        let (volume, began) = *self.from.get_or_insert((now, at));
+        let top = if volume < Fader::CAREFUL - 0.005 {
+            Fader::CAREFUL
+        } else {
+            1.0
+        };
+        (((volume + at - began) * 100.0).round() / 100.0).clamp(0.0, top)
+    }
+
+    /// True when the drag is held back.
+    pub fn held_back(&self, at: f32) -> bool {
+        (self.from).is_some_and(|(v, began)| {
+            v < Fader::CAREFUL - 0.005 && v + at - began > Fader::CAREFUL + 0.03
+        })
+    }
+
+    pub fn release(&mut self) {
+        self.from = None;
+    }
+
+    /// A tap only lowers.
+    pub fn tap(now: f32, at: f32) -> f32 {
+        at.clamp(0.0, now)
+    }
+}
+
 /// A number of the equalizer that is changed by buttons or typed.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Number {
@@ -430,6 +470,26 @@ mod tests {
         // Outside the panel it stops at the edges.
         assert_eq!(plot.value(pos2(-500.0, -500.0)), (20.0, LIMIT));
         assert_eq!(plot.value(pos2(9000.0, 900.0)), (20_000.0, -LIMIT));
+    }
+
+    #[test]
+    fn the_volume_of_a_dac_never_jumps_up_under_the_finger() {
+        assert_eq!(Fader::tap(0.2, 0.95), 0.2, "a tap made it louder");
+        assert_eq!(Fader::tap(0.5, 0.1), 0.1);
+        let mut fader = Fader::default();
+        // The finger lands far from the knob: nothing happens until it moves.
+        assert_eq!(fader.drag(0.2, 0.9), 0.2);
+        assert_eq!(fader.drag(0.2, 1.0), 0.3);
+        assert_eq!(fader.drag(0.3, 0.6), 0.0);
+        fader.release();
+        assert_eq!(fader.drag(0.3, 0.1), 0.3);
+        assert_eq!(fader.drag(0.3, 0.9), Fader::CAREFUL, "one drag goes so far");
+        assert!(fader.held_back(0.9) && !fader.held_back(0.3));
+        fader.release();
+        // Another one, on purpose, goes on from there.
+        assert_eq!(fader.drag(Fader::CAREFUL, 0.6), Fader::CAREFUL);
+        assert_eq!(fader.drag(Fader::CAREFUL, 1.0), 1.0);
+        assert!(!fader.held_back(1.0));
     }
 
     #[test]

@@ -1,6 +1,7 @@
 //! The engine's output on Android: one AAudio stream in shared mode, through the mixer of Android,
-//! which may resample, to the output that Android or the listener chose. There is no exclusive mode. A part of [`crate::output`], so that it fills
-//! the same [`Stream`] as WASAPI does.
+//! which may resample, to the output that Android or the listener chose. Only a USB DAC can do
+//! without it: see [`direct`]. A part of [`crate::output`], so that it fills the same [`Stream`] as
+//! WASAPI does.
 
 use super::*;
 use crate::outs::Drops;
@@ -40,15 +41,26 @@ fn now_goes_to(output: i32) {
 
 /// Runs for the life of the app on its own thread.
 pub fn run(control: Control, chunks: Receiver<Chunk>) {
-    let mut engine = Engine::new(control, chunks, Box::new(Phone::default()));
+    let shared = control.shared.clone();
+    crate::usb::follow(shared.clone());
+    let phone = Phone {
+        dac: direct::Direct::new(shared, Box::new(crate::usb::Android)),
+        was_direct: RefCell::default(),
+        drops: Rc::default(),
+    };
+    let mut engine = Engine::new(control, chunks, Box::new(phone));
     while !engine.shared.quit.load(Relaxed) {
         engine.turn();
     }
     engine.close();
 }
 
-#[derive(Default)]
 struct Phone {
+    /// The outputs whose id begins with [`USB`]: a DAC without the mixer of Android.
+    dac: direct::Direct,
+    /// The DAC that played last, until the mixer plays again.
+    was_direct: RefCell<Option<String>>,
+    /// The outputs of Android that take the sound away at once.
     drops: Rc<Cell<Drops>>,
 }
 
@@ -59,6 +71,9 @@ impl Devices for Phone {
 
     /// Android is asked each time: this is wanted only after something came, went or failed.
     fn is_active(&self, id: &str) -> bool {
+        if id.starts_with(USB) {
+            return self.dac.is_active(id);
+        }
         match number(id) {
             Some(n) => crate::bridge::outputs().iter().any(|o| o.id == n),
             None => true,
@@ -69,14 +84,33 @@ impl Devices for Phone {
         true
     }
 
+    fn ready(&self, id: &str) {
+        if id.starts_with(USB) {
+            self.dac.ready(id);
+        }
+    }
+
+    fn rest(&self) {
+        self.dac.rest();
+    }
+
     fn open(
         &self,
         id: &str,
         format: PcmFormat,
         _: bool,
-        _: bool,
+        wide: bool,
         rates: &[u32],
     ) -> Result<(Stream, SignalPath)> {
+        if id.starts_with(USB) {
+            self.was_direct.replace(Some(id.into()));
+            return self.dac.open(id, format, wide, rates);
+        }
+        if let Some(dac) = self.was_direct.take() {
+            crate::usb::went_back(&dac);
+        }
+        // With the answer the engine moves there by itself.
+        let waits = crate::usb::ask_for_chosen();
         let output = number(id);
         let asked = match output {
             Some(n) if self.refuses(n) => Err(anyhow!("o som caía logo ao começar")),
@@ -102,17 +136,21 @@ impl Devices for Phone {
             exclusive: false,
             out_bits: bits,
             out_rate: rate,
-            fallback,
+            fallback: if waits {
+                Some(direct::Trouble::NotAllowed.to_string())
+            } else {
+                fallback.clone()
+            },
         };
         let watch = Watch {
-            output: output.filter(|_| path.fallback.is_none()),
+            output: output.filter(|_| fallback.is_none()),
             opened: Instant::now(),
             drops: self.drops.clone(),
         };
         let mut stream = finish(stream, PcmFormat { rate, ..format }, layout, watch);
         stream.format = format;
         // It is tried again with another track.
-        stream.fallback = path.fallback.is_some();
+        stream.fallback = fallback.is_some();
         Ok((stream, path))
     }
 }

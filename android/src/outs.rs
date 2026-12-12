@@ -304,8 +304,8 @@ impl Rate {
     }
 }
 
-/// The rates to choose from. `direct` are those of the DAC driven without Android; when it does not
-/// say any yet, the usual ones.
+/// The rates to choose from. `direct` are those of the DAC driven without Android, which are known
+/// only once it has played.
 pub fn rates(direct: Option<&[u32]>) -> Vec<Rate> {
     let mut all = vec![Rate::Auto];
     let fixed = match direct {
@@ -313,7 +313,6 @@ pub fn rates(direct: Option<&[u32]>) -> Vec<Rate> {
             all.push(Rate::Android);
             &RATES[..]
         }
-        Some([]) => &RATES[..],
         Some(own) => own,
     };
     all.extend(fixed.iter().map(|&hz| Rate::Fixed(hz)));
@@ -455,7 +454,7 @@ mod tests {
         assert_eq!(rates(None)[..2], [Rate::Auto, Rate::Android]);
         let own = [44_100, 384_000];
         assert_eq!(rates(Some(&own))[1..], own.map(Rate::Fixed));
-        assert_eq!(rates(Some(&[])).len(), 1 + RATES.len());
+        assert_eq!(rates(Some(&[])), [Rate::Auto], "not known yet");
         assert_eq!(Rate::Fixed(44_100).label(None), "44,1 kHz");
     }
 

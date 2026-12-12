@@ -113,6 +113,13 @@ pub extern "system" fn Java_app_sixhz_Bridge_command<'caller>(
     }
 }
 
+/// Draws the screen again, from any thread.
+pub fn repaint() {
+    if let Some(ctx) = SCREEN.get() {
+        ctx.request_repaint();
+    }
+}
+
 /// The listener answered a permission request.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_app_sixhz_Bridge_answered<'caller>(
@@ -120,12 +127,6 @@ pub extern "system" fn Java_app_sixhz_Bridge_answered<'caller>(
     _: JClass<'caller>,
 ) {
     ANSWERS.fetch_add(1, SeqCst);
-    if let Some(ctx) = SCREEN.get() {
-        ctx.request_repaint();
-    }
-}
-
-fn redraw() {
     if let Some(ctx) = SCREEN.get() {
         ctx.request_repaint();
     }
@@ -141,7 +142,7 @@ pub extern "system" fn Java_app_sixhz_Bridge_outputsChanged<'caller>(
     if let Some(player) = PLAYER.get() {
         player.devices_changed();
     }
-    redraw();
+    repaint();
 }
 
 #[unsafe(no_mangle)]
@@ -154,7 +155,7 @@ pub extern "system" fn Java_app_sixhz_Bridge_shown<'caller>(
     if let Some(tell) = &*ON_SHOWN.lock().unwrap_or_else(|e| e.into_inner()) {
         let _ = catch_unwind(AssertUnwindSafe(|| tell(visible)));
     }
-    redraw();
+    repaint();
 }
 
 #[unsafe(no_mangle)]
@@ -176,7 +177,7 @@ pub extern "system" fn Java_app_sixhz_Bridge_profile<'caller>(
         })
         .resolve::<jni::errors::LogErrorAndDefault>();
     *PROFILE.lock().unwrap_or_else(|e| e.into_inner()) = profile;
-    redraw();
+    repaint();
 }
 
 /// Runs `work` with the bridge class, on any thread. Its local references go with it.
@@ -268,7 +269,7 @@ pub fn routed() -> i32 {
 
 /// The output that the music goes to changed.
 pub fn rerouted() {
-    redraw();
+    repaint();
 }
 
 /// Opens the document picker of Android. What is chosen comes through [`take_profile`].
@@ -396,6 +397,7 @@ impl Keeper {
             std::thread::sleep(Duration::from_millis(500));
             self.sleep_timer();
             self.tell_session();
+            crate::usb::keep();
             let playing = self.player.is_playing();
             if playing != self.was_playing || self.saved_at.elapsed() > Duration::from_secs(15) {
                 self.was_playing = playing;

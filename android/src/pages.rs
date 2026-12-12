@@ -865,7 +865,9 @@ fn big_player(app: &mut App, ui: &mut Ui) {
     let track = entry.track.clone();
     ui.spacing_mut().item_spacing.y = 4.0;
     let words = [&*track.title, &*track.artist, &*track.album];
-    cover_and_words(app, ui, &track.id, words, 370.0);
+    let dac = crate::usb::steers();
+    let rest = if dac { 422.0 } else { 370.0 };
+    cover_and_words(app, ui, &track.id, words, rest);
     let (rect, response) = row(ui, TOUCH);
     let quality = short_quality(&track);
     let shown = format!("{quality} · Caminho do som");
@@ -895,7 +897,11 @@ fn big_player(app: &mut App, ui: &mut Ui) {
         Some(Tap::Repeat(repeat)) => app.player.set_repeat(repeat),
         None => {}
     }
-    ui.add_space(10.0);
+    if dac {
+        crate::som::dac_volume(app, ui);
+    } else {
+        ui.add_space(10.0);
+    }
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 0.0;
         output_button(app, ui, TOUCH * 3.0);
@@ -1179,13 +1185,16 @@ fn path(app: &mut App, ui: &mut Ui) {
                 let t = &entry.track;
                 let eq = &app.settings.equalizer;
                 let mono = app.player.path().is_some_and(|p| p.source.channels < 2);
+                // Android's mixer gets the sound whole, and turns it down by itself.
+                let direct = app.player.path().is_some_and(|p| p.exclusive);
+                let volume = if direct { crate::usb::volume() } else { 1.0 };
                 let chain = crate::output::Chain {
                     source: crate::signal::source_text(t),
                     lossy: t.bits.is_none(),
                     replay_gain: app.player.replay_gain(),
                     equalized: eq.is_active(),
                     crossfeed: if mono { Crossfeed::Off } else { eq.crossfeed },
-                    gain: 1.0,
+                    gain: f64::from(volume).powi(3),
                     cast: None,
                 };
                 let mut path = app.player.path();
@@ -1200,8 +1209,8 @@ fn path(app: &mut App, ui: &mut Ui) {
             if app.player.path().is_some_and(|p| p.exclusive) {
                 note(
                     ui,
-                    "O sixhz fala direto com o DAC, sem o mixer do Android e sem outros apps no \
-                     meio.",
+                    "O som vai direto ao DAC, sem passar pelo Android. O volume é o do sixhz, e só \
+                     em 100% a música chega ao DAC sem nenhuma mudança.",
                 );
             } else {
                 if let Some(rate) = app.rate_text() {

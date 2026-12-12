@@ -1,7 +1,7 @@
-﻿//! sixhz for Android. The player, the decoders, the equalizer, the library and the look are the
+//! sixhz for Android. The player, the decoders, the equalizer, the library and the look are the
 //! Windows app's own files, compiled here from `../src`; this crate adds the phone's screens, its
-//! sound output (AAudio, in `aaudio.rs`), the client of the PC's library and the bridge to the Java
-//! part, which keeps the music going with the screen off.
+//! sound output (AAudio, in `aaudio.rs`, or straight to a USB DAC, in `usb.rs`), the client of the
+//! PC's library and the bridge to the Java part, which keeps the music going with the screen off.
 //!
 //! The modules are public so that what the phone does not use of the shared files is not taken for
 //! dead code.
