@@ -1,5 +1,20 @@
 # Novidades
 
+## 0.8.0
+
+Android:
+
+- Tocar tudo e Aleatório na biblioteca do celular e do PC, em cada artista, em cada álbum e na busca.
+- Saída escolhida no app: alto-falante, fone com fio, Bluetooth, USB, DAC direto ou o PC, que continua a fila do ponto em que ela estava.
+- DAC USB direto: sem o mixer do Android e sem a reamostragem dele, na taxa e nos bits do arquivo, com volume próprio que começa baixo.
+- Controle do que toca no PC: capa, fila, volume e favorita.
+- Página Som: equalizador gráfico e paramétrico, com a curva que se move com o dedo, predefinições com nome, perfis do AutoEQ, crossfeed, balanço e volume igual.
+- Taxa de saída automática, igual à do Android ou fixa.
+
+Windows:
+
+- O app do celular vê e muda a fila do PC, e passa a música de um para o outro.
+
 ## 0.7.2 (Android)
 
 - Corrige de vez o som no celular: o sixhz tomava por erro a resposta do Android que dizia que o som foi aceito.

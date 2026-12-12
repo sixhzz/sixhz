@@ -53,7 +53,11 @@ Em Ajustes, marque "Controlar o sixhz pelo celular" e aponte a câmera do celula
 O sixhz para Android (Android 8 ou mais novo, processador de 64 bits ARM) toca as músicas das pastas Música e Download do celular e, pelo Wi-Fi, as da biblioteca do PC.
 
 - No PC, ligue "Controlar o sixhz pelo celular" em Ajustes. No celular, abra "No PC", toque em "Procurar PCs na rede" ou digite o endereço mostrado no PC, e digite o mesmo código de 6 dígitos. O PC manda cada arquivo como está, e o celular o decodifica.
-- O som passa pelo mesmo equalizador, balanço, crossfeed e volume igual do PC. Não há modo exclusivo: o mixer do Android pode reamostrar o som, e o caminho do som, no player, mostra isso.
+- Em "Saída", escolha onde tocar: alto-falante, fone com fio, Bluetooth, USB ou o PC, que continua a fila do ponto em que ela estava.
+- Controle o que toca no PC: capa, volume, favorita e a fila dele. Para ver a fila e passar a música para o PC, o sixhz do PC precisa ser o 0.8.0 ou mais novo.
+- DAC USB direto: toca em DACs USB Audio Class 1 e 2 sem passar pelo mixer do Android, na taxa e nos bits do arquivo, só em estéreo e PCM. O volume é o do sixhz e começa baixo em cada DAC novo. Se o DAC não tiver a taxa do arquivo, o sixhz converte. É novo e foi testado até agora com um DAC simulado.
+- Nas outras saídas, o mixer do Android pode reamostrar o som. O caminho do som, no player, mostra isso.
+- "Som" tem o equalizador gráfico e o paramétrico, perfis do AutoEQ, balanço, crossfeed e volume igual. A taxa de saída pode ser automática, igual à do Android ou fixa.
 - Com a tela desligada a música continua, com os controles na notificação e na tela de bloqueio. Uma ligação ou outro app pausa a música, e tirar o fone também.
 - Para gerar o APK, sem Gradle: `android\build.ps1`. Precisa do JDK, do SDK e do NDK em `%USERPROFILE%\android-tools`, e da chave `sixhz.keystore`, a mesma em todas as versões. Gera `dist\sixhz-<versão>-android-arm64.apk`.
 
