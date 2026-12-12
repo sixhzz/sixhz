@@ -1,0 +1,138 @@
+// No console window behind the app in release builds.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod analysis;
+mod app;
+mod cast;
+mod cast_media;
+// The phone's side of the remote control, built here to be tested against the server.
+#[cfg(test)]
+mod client;
+mod cover_url;
+mod covers;
+mod crossfeed;
+mod decode;
+mod details;
+mod discord;
+mod dr;
+mod eq;
+mod eq_page;
+mod files;
+mod library;
+mod link;
+mod listens;
+mod log;
+mod loudness;
+mod lyrics;
+mod meter;
+mod mini;
+mod open;
+mod organize;
+mod output;
+mod pages;
+mod player;
+mod qobuz;
+mod queue;
+mod recap;
+mod remote;
+mod resample;
+mod signal;
+mod sleep;
+mod sound;
+mod source;
+mod store;
+mod taskbar;
+mod theme;
+#[cfg(test)]
+mod ui_tests;
+mod verify;
+mod vibe;
+mod widgets;
+mod window;
+
+use eframe::egui::ViewportBuilder;
+use store::Store;
+
+fn main() -> eframe::Result {
+    log::start(Store::folder());
+    // Test data gets its own title, so it is never mistaken for the real window.
+    let title = match Store::test_folder() {
+        Some(_) => "sixhz (teste)",
+        None => "sixhz",
+    };
+    let paths = open::arguments(std::env::args_os().skip(1));
+    if !paths.is_empty() {
+        // If this fails the folder cannot be used, which is reported below.
+        let _ = open::leave(&Store::folder(), &paths);
+    }
+    let store = match Store::open(Store::folder()) {
+        Ok(Some(store)) => store,
+        Ok(None) => {
+            open::wake(&Store::folder());
+            show_running(title);
+            return Ok(());
+        }
+        Err(e) => {
+            rfd::MessageDialog::new()
+                .set_level(rfd::MessageLevel::Error)
+                .set_title("sixhz")
+                .set_description(format!(
+                    "Não foi possível usar a pasta {}: {e}",
+                    Store::folder().display()
+                ))
+                .show();
+            return Ok(());
+        }
+    };
+    let options = eframe::NativeOptions {
+        viewport: ViewportBuilder::default()
+            .with_title(title)
+            .with_icon(
+                eframe::icon_data::from_png_bytes(include_bytes!("../assets/sixhz.png"))
+                    .expect("the icon is a valid PNG"),
+            )
+            .with_inner_size(window::USUAL)
+            .with_min_inner_size(window::SMALLEST),
+        renderer: eframe::Renderer::Glow,
+        ..Default::default()
+    };
+    let result = eframe::run_native(
+        "sixhz",
+        options,
+        Box::new(|cc| Ok(Box::new(app::App::new(cc, store)))),
+    );
+    if let Err(e) = &result {
+        log::write(&format!("could not open the window: {e}"));
+        rfd::MessageDialog::new()
+            .set_level(rfd::MessageLevel::Error)
+            .set_title("sixhz")
+            .set_description(format!(
+                "Não foi possível abrir a janela do sixhz. Atualizar o driver da placa de vídeo \
+                 pode resolver.\n\nO erro foi: {e}\n\nOs detalhes estão em {}",
+                log::path(&Store::folder()).display()
+            ))
+            .show();
+    }
+    result
+}
+
+/// Brings the window of the copy that is already running to the front.
+fn show_running(title: &str) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        FindWindowW, IsIconic, SW_RESTORE, SetForegroundWindow, ShowWindow,
+    };
+    let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+    // The class name keeps an Explorer window of a folder called "sixhz" from matching.
+    let (class, title) = (wide("Window Class"), wide(title));
+    // SAFETY: both strings end in zero and outlive the call; the handle is checked before use,
+    // and these functions accept a window that has closed in the meantime.
+    unsafe {
+        let window = FindWindowW(class.as_ptr(), title.as_ptr());
+        if !window.is_null() {
+            if IsIconic(window) != 0 {
+                ShowWindow(window, SW_RESTORE);
+            }
+            SetForegroundWindow(window);
+        }
+    }
+}

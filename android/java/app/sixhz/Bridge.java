@@ -1,0 +1,181 @@
+package app.sixhz;
+
+import android.app.Activity;
+import android.content.Context;
+import android.content.pm.PackageManager;
+import android.graphics.Insets;
+import android.os.Build;
+import android.os.Handler;
+import android.os.Looper;
+import android.os.Process;
+import android.view.View;
+import android.view.Window;
+import android.view.WindowInsets;
+import android.view.WindowInsetsController;
+import android.view.inputmethod.InputMethodManager;
+
+/**
+ * What the Rust part of the app calls, and what it is called by. Rust runs on threads of its own,
+ * so everything that touches Android is posted to the main thread.
+ */
+public final class Bridge {
+    /** The permissions, as bridge.rs numbers them. */
+    static final int MUSIC = 0;
+    static final int NOTIFICATIONS = 1;
+
+    /** The commands for the player, as bridge.rs numbers them. */
+    static final int PLAY = 1;
+    static final int PAUSE = 2;
+    static final int TOGGLE = 3;
+    static final int NEXT = 4;
+    static final int PREVIOUS = 5;
+    static final int SEEK = 6;
+
+    static volatile MainActivity activity;
+    /** Outlives the activity, for the service. */
+    static volatile Context app;
+    /** What the bars of the system and the keyboard cover: left, top, right, bottom, in pixels. */
+    static volatile int[] covered = new int[4];
+
+    private static final Handler MAIN = new Handler(Looper.getMainLooper());
+
+    private Bridge() {}
+
+    static native void nativeInit();
+
+    static native void command(int code, long at);
+
+    static native void answered();
+
+    private static String permission(int what) {
+        if (what == MUSIC) {
+            return Build.VERSION.SDK_INT >= 33
+                ? "android.permission.READ_MEDIA_AUDIO"
+                : "android.permission.READ_EXTERNAL_STORAGE";
+        }
+        if (what == NOTIFICATIONS && Build.VERSION.SDK_INT >= 33) {
+            return "android.permission.POST_NOTIFICATIONS";
+        }
+        return null;
+    }
+
+    static boolean has(int what) {
+        Context context = app;
+        String name = permission(what);
+        if (name == null) {
+            return true;
+        }
+        return context != null
+            && context.checkSelfPermission(name) == PackageManager.PERMISSION_GRANTED;
+    }
+
+    static void ask(int what) {
+        String name = permission(what);
+        MainActivity a = activity;
+        if (name != null && a != null) {
+            MAIN.post(() -> a.requestPermissions(new String[] {name}, 1 + what));
+        }
+    }
+
+    static int sdk() {
+        return Build.VERSION.SDK_INT;
+    }
+
+    static int[] insets() {
+        return covered;
+    }
+
+    /** Keeps what the bars and the keyboard cover, as the window learns it. */
+    @SuppressWarnings("deprecation")
+    static void cover(WindowInsets insets) {
+        if (Build.VERSION.SDK_INT >= 30) {
+            int types = WindowInsets.Type.systemBars()
+                | WindowInsets.Type.displayCutout()
+                | WindowInsets.Type.ime();
+            Insets i = insets.getInsets(types);
+            covered = new int[] {i.left, i.top, i.right, i.bottom};
+        } else {
+            covered = new int[] {
+                insets.getSystemWindowInsetLeft(),
+                insets.getSystemWindowInsetTop(),
+                insets.getSystemWindowInsetRight(),
+                insets.getSystemWindowInsetBottom(),
+            };
+        }
+    }
+
+    /** Dark icons on the bars for a light theme, light ones for a dark theme. */
+    @SuppressWarnings("deprecation")
+    static void bars(boolean light) {
+        MainActivity a = activity;
+        if (a == null) {
+            return;
+        }
+        MAIN.post(() -> {
+            Window window = a.getWindow();
+            if (Build.VERSION.SDK_INT >= 30) {
+                int both = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
+                    | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;
+                window.getInsetsController().setSystemBarsAppearance(light ? both : 0, both);
+            } else {
+                View decor = window.getDecorView();
+                int flags = decor.getSystemUiVisibility();
+                int both = View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR
+                    | View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
+                decor.setSystemUiVisibility(light ? flags | both : flags & ~both);
+            }
+        });
+    }
+
+    /** Also asked for by the window system when a text field gets the focus; twice is harmless. */
+    static void keyboard(boolean show) {
+        MainActivity a = activity;
+        if (a == null) {
+            return;
+        }
+        MAIN.post(() -> {
+            InputMethodManager keys =
+                (InputMethodManager) a.getSystemService(Context.INPUT_METHOD_SERVICE);
+            View decor = a.getWindow().getDecorView();
+            if (show) {
+                keys.showSoftInput(decor, 0);
+            } else {
+                keys.hideSoftInputFromWindow(decor.getWindowToken(), 0);
+            }
+        });
+    }
+
+    static void home() {
+        Activity a = activity;
+        if (a != null) {
+            MAIN.post(() -> a.moveTaskToBack(true));
+        }
+    }
+
+    /** For an activity Android made a second time: the screens can only start once a process. */
+    static void startOver() {
+        Activity a = activity;
+        MAIN.post(() -> {
+            if (a != null) {
+                a.finishAndRemoveTask();
+            }
+            Process.killProcess(Process.myPid());
+        });
+    }
+
+    /** What plays, for the notification and the lock screen. `cover` is null when unchanged. */
+    static void show(long uid, String title, String artist, String album, long duration,
+                     long position, boolean playing, byte[] cover) {
+        Context context = app;
+        if (context == null) {
+            return;
+        }
+        MAIN.post(() -> PlaybackService.show(
+            context, uid, title, artist, album, duration, position, playing, cover));
+    }
+
+    /** Nothing is in the queue any more. */
+    static void hide() {
+        MAIN.post(PlaybackService::hide);
+    }
+}

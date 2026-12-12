@@ -1,0 +1,1498 @@
+//! Playback control. The interface talks to [`Player`]; a decoder thread reads ahead and an
+//! output thread feeds the device, so neither a slow disk nor a slow frame interrupts the sound.
+
+use crate::cast::{Cast, Device, Note};
+use crate::decode::{PcmFormat, Source, guarded};
+use crate::eq::Equalizer;
+use crate::library::Track;
+use crate::listens::{Listen, Meter};
+use crate::loudness::{self, Leveling, Table};
+use crate::output::{self, SignalPath};
+use crate::queue::{Entry, Queue, Repeat, SavedQueue};
+use crate::source::{Sources, TrackId};
+use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed, Release};
+use std::sync::atomic::{AtomicBool, AtomicU64};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender, TrySendError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::thread::Thread;
+use std::time::{Duration, Instant};
+
+/// A piece of decoded audio on its way to the device.
+pub struct Chunk {
+    /// Grows with every play, skip or seek. Older chunks are dropped.
+    pub generation: u64,
+    pub uid: u64,
+    /// How many tracks the decoder went through before this one, since the last command.
+    pub turn: u32,
+    pub format: PcmFormat,
+    /// Frame in the track where `samples` begins.
+    pub start: u64,
+    pub samples: Vec<i32>,
+    /// Amplitude that evens out the loudness of tracks, 1.0 when off.
+    pub level: f64,
+    /// Marks the end of the queue; carries no audio.
+    pub end: bool,
+}
+
+#[derive(Clone, Copy)]
+pub struct Status {
+    pub uid: u64,
+    pub frame: u64,
+    pub rate: u32,
+    pub turn: u32,
+}
+
+/// What the decoder chose to read after a track, which may already be waiting to be heard.
+/// `to` is `None` for the end of the queue.
+struct Link {
+    turn: u32,
+    from: u64,
+    to: Option<u64>,
+    /// `from` gave no sound, so it was skipped even if it should repeat.
+    skipped: bool,
+}
+
+impl Link {
+    fn holds(&self, queue: &Queue) -> bool {
+        queue.follows(self.from, self.skipped) == self.to
+    }
+}
+
+#[derive(Default)]
+struct State {
+    /// Queue entry being heard.
+    playing: Option<u64>,
+    /// What was read ahead since the last command, from the track being heard on.
+    links: Vec<Link>,
+    position: f64,
+    path: Option<SignalPath>,
+    error: Option<String>,
+    device: Option<String>,
+    exclusive: bool,
+    /// The rate exclusive mode plays at, `None` for each file's own.
+    out_rate: Option<u32>,
+    equalizer: Equalizer,
+    leveling: Leveling,
+    gains: Table,
+    /// The gain in dB given to the latest queue entries the decoder opened.
+    levels: Vec<(u64, f64)>,
+    meter: Meter,
+}
+
+/// State shared by the interface and the two audio threads.
+pub struct Shared {
+    sources: Sources,
+    pub queue: Mutex<Queue>,
+    state: Mutex<State>,
+    pub generation: AtomicU64,
+    pub config_version: AtomicU64,
+    pub equalizer_version: AtomicU64,
+    pub paused: AtomicBool,
+    pub quit: AtomicBool,
+    /// Amplitude, as the bits of an `f64`.
+    gain: AtomicU64,
+    /// The sleep timer turns the sound down until then; it stays silent until the next play.
+    pub fade_end: Mutex<Option<Instant>>,
+    /// The level of what goes to the device, for the meters.
+    pub readout: crate::meter::Readout,
+    /// Goes up each time another track starts, for the listening history.
+    pub started: AtomicU64,
+    /// Goes up each time the queue plays to its end, or to [`Queue::end_after`].
+    pub ended: AtomicU64,
+    /// Goes up when a sound device comes, goes or changes, and when the default one changes.
+    pub devices: AtomicU64,
+    /// Sleeps while paused, until [`Shared::wake`].
+    output: OnceLock<Thread>,
+}
+
+impl Shared {
+    fn new(sources: Sources) -> Arc<Shared> {
+        let seed = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(1, |d| d.as_nanos() as u64);
+        Arc::new(Shared {
+            sources,
+            queue: Mutex::new(Queue::new(seed)),
+            state: Mutex::default(),
+            generation: AtomicU64::new(0),
+            config_version: AtomicU64::new(0),
+            equalizer_version: AtomicU64::new(0),
+            paused: AtomicBool::new(true),
+            quit: AtomicBool::new(false),
+            gain: AtomicU64::new(1f64.to_bits()),
+            fade_end: Mutex::new(None),
+            readout: Default::default(),
+            started: AtomicU64::new(0),
+            ended: AtomicU64::new(0),
+            devices: AtomicU64::new(0),
+            output: OnceLock::new(),
+        })
+    }
+
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn queue(&self) -> MutexGuard<'_, Queue> {
+        self.queue.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Call after changing anything the output thread must react to while paused.
+    pub fn wake(&self) {
+        if let Some(thread) = self.output.get() {
+            thread.unpark();
+        }
+    }
+
+    fn resume(&self) {
+        // After the sleep timer, the music comes back at its own volume.
+        let mut fade = self.fade_end.lock().unwrap_or_else(|e| e.into_inner());
+        if fade.is_some_and(|end| end <= Instant::now()) {
+            *fade = None;
+        }
+        drop(fade);
+        self.paused.store(false, Release);
+        self.wake();
+    }
+
+    pub fn gain(&self) -> f64 {
+        f64::from_bits(self.gain.load(Relaxed))
+    }
+
+    /// What the sleep timer leaves of the volume at `now`, 1.0 when it is not turning it down.
+    pub fn fade(&self, now: Instant) -> f64 {
+        let fade = *self.fade_end.lock().unwrap_or_else(|e| e.into_inner());
+        fade.map_or(1.0, |end| {
+            crate::sleep::fade_gain(end.saturating_duration_since(now))
+        })
+    }
+
+    pub fn fail(&self, message: String) {
+        self.state().error = Some(message);
+    }
+
+    pub fn equalizer(&self) -> Equalizer {
+        self.state().equalizer.clone()
+    }
+
+    /// True when the loudness of tracks is evened out, which changes the samples.
+    pub fn leveled(&self) -> bool {
+        self.state().leveling != Leveling::Off
+    }
+
+    /// The gain in dB for the entry that starts now, as the mode and the queue around it say.
+    fn level_db(&self, uid: u64) -> f64 {
+        let mut s = self.state();
+        let queue = self.queue();
+        let tracks: Vec<&Track> = queue.entries.iter().map(|e| &*e.track).collect();
+        let Some(at) = queue.entries.iter().position(|e| e.uid == uid) else {
+            return 0.0;
+        };
+        let in_order = !queue.shuffle && loudness::album_in_order(&tracks, at);
+        let db = loudness::choose(s.leveling, s.gains.get(&tracks[at].id), in_order);
+        drop(queue);
+        s.levels.retain(|l| l.0 != uid);
+        s.levels.push((uid, db));
+        let extra = s.levels.len().saturating_sub(8);
+        s.levels.drain(..extra);
+        db
+    }
+
+    pub fn output_config(&self) -> (Option<String>, bool) {
+        let s = self.state();
+        (s.device.clone(), s.exclusive)
+    }
+
+    pub fn out_rate(&self) -> Option<u32> {
+        self.state().out_rate
+    }
+
+    pub fn set_out_rate(&self, rate: Option<u32>) {
+        self.state().out_rate = rate;
+    }
+
+    pub fn set_path(&self, path: Option<SignalPath>) {
+        self.state().path = path;
+    }
+
+    pub fn set_status(&self, status: Status, generation: u64) {
+        let mut s = self.state();
+        // A seek may have happened while this block was being written.
+        if generation != self.generation.load(Acquire) {
+            return;
+        }
+        if s.playing != Some(status.uid) {
+            s.playing = Some(status.uid);
+            self.started.fetch_add(1, Relaxed);
+        }
+        s.links.retain(|l| l.turn >= status.turn);
+        s.position = status.frame as f64 / status.rate as f64;
+        let position = s.position;
+        // Nothing takes these two locks the other way round.
+        s.meter.advance(status.uid, generation, position, || {
+            let track = self.queue().get(status.uid)?.track.clone();
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            Some(Listen::new(&track, now))
+        });
+    }
+
+    /// The queue played to its end, unless something was asked for after `generation`.
+    pub fn finished(&self, generation: u64) {
+        let mut s = self.state();
+        // A click during the last moments of sound asks for more music.
+        if self.generation.load(Acquire) != generation {
+            return;
+        }
+        s.position = 0.0;
+        s.meter.finish();
+        s.links.clear();
+        s.path = None;
+        self.paused.store(true, Release);
+        self.ended.fetch_add(1, AcqRel);
+    }
+
+    /// Stops with something the listener should know.
+    pub fn halt(&self, message: String) {
+        self.fail(message);
+        self.paused.store(true, Release);
+    }
+
+    #[cfg(test)]
+    pub fn error(&self) -> Option<String> {
+        self.state().error.clone()
+    }
+
+    /// True when what was read ahead is no longer what the queue says comes next.
+    fn read_ahead_is_stale(&self, s: &State) -> bool {
+        let queue = self.queue();
+        s.links.iter().any(|l| !l.holds(&queue))
+    }
+}
+
+pub struct Play {
+    pub generation: u64,
+    pub uid: u64,
+    pub position: f64,
+}
+
+/// Starts playback: for the interface, and for the output thread after the sound was lost.
+#[derive(Clone)]
+pub struct Control {
+    pub shared: Arc<Shared>,
+    commands: Sender<Play>,
+}
+
+impl Control {
+    fn start(&self, s: &mut State, uid: u64, position: f64) {
+        if s.playing != Some(uid) {
+            self.shared.started.fetch_add(1, Relaxed);
+        }
+        s.playing = Some(uid);
+        s.position = position;
+        s.links.clear();
+        let generation = self.shared.generation.fetch_add(1, AcqRel) + 1;
+        let _ = self.commands.send(Play {
+            generation,
+            uid,
+            position,
+        });
+        self.shared.wake();
+    }
+
+    /// Reads again from what is being heard, unless something else was asked for after
+    /// `generation`.
+    pub fn restart(&self, generation: u64) {
+        let mut s = self.shared.state();
+        if self.shared.generation.load(Acquire) == generation
+            && let Some(uid) = s.playing
+        {
+            let position = s.position;
+            self.start(&mut s, uid, position);
+        }
+    }
+}
+
+#[cfg(test)]
+pub fn test_control() -> (Control, Receiver<Play>) {
+    let (commands, rx) = mpsc::channel();
+    let shared = Shared::new(Sources::new(Vec::new()));
+    (Control { shared, commands }, rx)
+}
+
+/// A player without its audio threads: what it would play arrives as [`Play`]s.
+#[cfg(test)]
+pub fn test_player() -> (Player, Receiver<Play>) {
+    let (control, plays) = test_control();
+    let player = Player {
+        shared: control.shared.clone(),
+        control,
+        volume: 1.0,
+        cast: None,
+    };
+    (player, plays)
+}
+
+#[cfg(test)]
+impl Player {
+    /// True when this PC would make sound.
+    pub fn sounds_here(&self) -> bool {
+        !self.shared.paused.load(Acquire)
+    }
+
+    pub fn set_position(&self, position: f64) {
+        self.shared.state().position = position;
+    }
+}
+
+pub struct Player {
+    shared: Arc<Shared>,
+    control: Control,
+    volume: f32,
+    /// The speaker on the network that plays instead of this PC.
+    cast: Option<Cast>,
+}
+
+impl Player {
+    pub fn new(sources: Sources) -> Player {
+        let shared = Shared::new(sources);
+        let (commands, rx) = mpsc::channel();
+        // Chunks are about 100 ms long, so this reads three seconds ahead.
+        let (tx, chunks) = mpsc::sync_channel(30);
+        let s = shared.clone();
+        std::thread::Builder::new()
+            .name("decoder".into())
+            .spawn(move || decoder(s, rx, tx))
+            .expect("start the decoder thread");
+        let control = Control {
+            shared: shared.clone(),
+            commands,
+        };
+        let c = control.clone();
+        let output = std::thread::Builder::new()
+            .name("output".into())
+            .spawn(move || output::run(c, chunks))
+            .expect("start the output thread");
+        let _ = shared.output.set(output.thread().clone());
+        Player {
+            shared,
+            control,
+            volume: 1.0,
+            cast: None,
+        }
+    }
+
+    fn start(&self, uid: u64, position: f64) {
+        let mut s = self.shared.state();
+        let Some(cast) = &self.cast else {
+            return self.control.start(&mut s, uid, position);
+        };
+        if s.playing != Some(uid) {
+            self.shared.started.fetch_add(1, Relaxed);
+        }
+        (s.playing, s.position) = (Some(uid), position);
+        s.links.clear();
+        // A jump is not listening.
+        self.shared.generation.fetch_add(1, AcqRel);
+        if let Some(entry) = self.shared.queue().get(uid) {
+            cast.load(entry.track.clone(), position);
+        }
+    }
+
+    fn resume(&self) {
+        match &self.cast {
+            Some(cast) => cast.play(),
+            None => self.shared.resume(),
+        }
+    }
+
+    /// If something else than what the queue now says was already read ahead, starts over from
+    /// the current position so that the change is heard. That includes the end of the queue.
+    fn queue_changed(&self) {
+        // The speaker gets each track when the one before ends.
+        if !self.is_playing() || self.cast.is_some() {
+            return;
+        }
+        let mut s = self.shared.state();
+        if self.shared.read_ahead_is_stale(&s)
+            && let Some(uid) = s.playing
+        {
+            let position = s.position;
+            self.control.start(&mut s, uid, position);
+        }
+    }
+
+    pub fn save(&self) -> SavedQueue {
+        let (playing, position) = {
+            let s = self.shared.state();
+            (s.playing, s.position)
+        };
+        self.shared.queue().save(playing, position)
+    }
+
+    /// Puts a saved queue back, paused. Only for a player that has not played yet.
+    pub fn restore(&self, saved: &SavedQueue, find: impl Fn(&TrackId) -> Option<Arc<Track>>) {
+        let playing = self.shared.queue().restore(saved, find);
+        if let Some((uid, position)) = playing {
+            let mut s = self.shared.state();
+            s.playing = Some(uid);
+            s.position = position.max(0.0);
+        }
+    }
+
+    /// Follows files that were moved. What is playing goes on: its file is already open.
+    pub fn relink(&self, find: impl Fn(&TrackId) -> Option<Arc<Track>>) {
+        for entry in &mut self.shared.queue().entries {
+            if let Some(track) = find(&entry.track.id) {
+                entry.track = track;
+            }
+        }
+    }
+
+    pub fn play(&self, tracks: Vec<Arc<Track>>, start: usize) {
+        let first = self.shared.queue().replace(tracks, start);
+        if let Some(uid) = first {
+            self.start(uid, 0.0);
+            self.resume();
+        }
+    }
+
+    pub fn play_entry(&self, uid: u64) {
+        self.start(uid, 0.0);
+        self.resume();
+    }
+
+    pub fn enqueue(&self, tracks: Vec<Arc<Track>>) {
+        let playing = self.shared.state().playing;
+        let mut queue = self.shared.queue();
+        queue.drop_auto(playing, &tracks);
+        queue.append(playing, tracks);
+        drop(queue);
+        self.queue_changed();
+    }
+
+    /// Adds tracks the app chose to keep the music going.
+    pub fn continue_with(&self, tracks: Vec<Arc<Track>>) {
+        self.shared.queue().append_auto(tracks);
+        self.queue_changed();
+    }
+
+    pub fn play_next(&self, tracks: Vec<Arc<Track>>) {
+        let playing = self.shared.state().playing;
+        let mut queue = self.shared.queue();
+        queue.drop_auto(playing, &tracks);
+        queue.insert_next(playing, tracks);
+        drop(queue);
+        self.queue_changed();
+    }
+
+    pub fn remove(&self, uid: u64) {
+        if self.shared.state().playing != Some(uid) {
+            self.shared.queue().remove(uid);
+            self.queue_changed();
+        }
+    }
+
+    pub fn clear_queue(&self) {
+        let playing = self.shared.state().playing;
+        self.shared.queue().clear_except(playing);
+        self.queue_changed();
+    }
+
+    /// See [`Queue::move_entry`].
+    pub fn move_entry(&self, uid: u64, to: usize) {
+        self.shared.queue().move_entry(uid, to);
+        self.queue_changed();
+    }
+
+    /// Brings back what was taken out of the queue since it had these entries.
+    pub fn put_back(&self, before: &[Entry]) {
+        self.shared.queue().put_back(before);
+        self.queue_changed();
+    }
+
+    pub fn is_playing(&self) -> bool {
+        match &self.cast {
+            Some(cast) => cast.playing(),
+            None => !self.shared.paused.load(Acquire),
+        }
+    }
+
+    pub fn toggle(&self) {
+        if let Some(cast) = &self.cast {
+            if cast.playing() {
+                return cast.pause();
+            }
+            if cast.loaded() {
+                return cast.play();
+            }
+        }
+        if self.is_playing() {
+            self.shared.paused.store(true, Release);
+            return;
+        }
+        let (playing, position) = {
+            let s = self.shared.state();
+            (s.playing, s.position)
+        };
+        let uid = playing.or_else(|| self.shared.queue().entries.first().map(|e| e.uid));
+        if let Some(uid) = uid {
+            // Pausing can release the device with audio still in it: pick up where it was heard.
+            self.start(uid, position);
+            self.resume();
+        }
+    }
+
+    pub fn pause(&self) {
+        match &self.cast {
+            Some(cast) => cast.pause(),
+            None => self.shared.paused.store(true, Release),
+        }
+    }
+
+    pub fn seek(&self, position: f64) {
+        if let Some(cast) = &self.cast {
+            let mut s = self.shared.state();
+            if s.playing.is_some() {
+                s.position = position.max(0.0);
+                self.shared.generation.fetch_add(1, AcqRel);
+                cast.seek(s.position);
+            }
+            return;
+        }
+        let playing = self.shared.state().playing;
+        if let Some(uid) = playing {
+            self.start(uid, position.max(0.0));
+        }
+    }
+
+    pub fn next(&self) {
+        let playing = self.shared.state().playing;
+        let next = playing.and_then(|u| self.shared.queue().skip_from(u));
+        if let Some(uid) = next {
+            self.start(uid, 0.0);
+        }
+    }
+
+    pub fn previous(&self) {
+        let (playing, position) = {
+            let s = self.shared.state();
+            (s.playing, s.position)
+        };
+        let Some(uid) = playing else { return };
+        let before = self.shared.queue().before(uid);
+        match before {
+            Some(b) if position < 3.0 => self.start(b, 0.0),
+            _ => self.start(uid, 0.0),
+        }
+    }
+
+    /// The volume of what plays now: this PC's, or the speaker's.
+    pub fn volume(&self) -> f32 {
+        match &self.cast {
+            Some(cast) => cast.volume(),
+            None => self.volume,
+        }
+    }
+
+    /// The volume of this PC, which is saved.
+    pub fn local_volume(&self) -> f32 {
+        self.volume
+    }
+
+    /// `volume` is the slider position; hearing is roughly logarithmic, so the gain is its cube.
+    pub fn set_volume(&mut self, volume: f32) {
+        if let Some(cast) = &self.cast {
+            return cast.set_volume(volume.clamp(0.0, 1.0));
+        }
+        self.volume = volume.clamp(0.0, 1.0);
+        let gain = (self.volume as f64).powi(3);
+        self.shared.gain.store(gain.to_bits(), Relaxed);
+    }
+
+    /// Turns the sound down until `end`, without touching the volume; `None` brings it back.
+    pub fn fade_out(&self, end: Option<Instant>) {
+        *self
+            .shared
+            .fade_end
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = end;
+    }
+
+    /// See [`Queue::end_after`]. Starts over if the next track was already read.
+    pub fn set_end_after(&self, uid: Option<u64>) {
+        let mut queue = self.shared.queue();
+        if queue.end_after != uid {
+            queue.end_after = uid;
+            drop(queue);
+            self.queue_changed();
+        }
+    }
+
+    pub fn end_after(&self) -> Option<u64> {
+        self.shared.queue().end_after
+    }
+
+    /// Changes whenever the queue stops by itself.
+    pub fn ended(&self) -> u64 {
+        self.shared.ended.load(Acquire)
+    }
+
+    /// Waits at the start of what comes after `uid`, so that "play" goes on from there, as
+    /// after a restart.
+    pub fn cue_after(&self, uid: u64) {
+        if self.is_playing() || self.cast.is_some() {
+            return;
+        }
+        let next = self.shared.queue().after(uid);
+        if let Some(next) = next {
+            let mut s = self.shared.state();
+            (s.playing, s.position) = (Some(next), 0.0);
+        }
+    }
+
+    /// Heard within a tenth of a second: it works on what is about to go to the device.
+    pub fn set_equalizer(&self, equalizer: Equalizer) {
+        self.shared.state().equalizer = equalizer;
+        self.shared.equalizer_version.fetch_add(1, AcqRel);
+    }
+
+    pub fn set_output(&self, device: Option<String>, exclusive: bool) {
+        {
+            let mut s = self.shared.state();
+            s.device = device;
+            s.exclusive = exclusive;
+        }
+        self.reopen();
+    }
+
+    /// For exclusive mode: `None` plays each file at its own rate when the device takes it.
+    pub fn set_out_rate(&self, rate: Option<u32>) {
+        self.shared.set_out_rate(rate);
+        self.reopen();
+    }
+
+    /// Opens the device again with the new output settings, from where the music is.
+    fn reopen(&self) {
+        self.shared.config_version.fetch_add(1, AcqRel);
+        self.shared.wake();
+        if self.is_playing() {
+            let (playing, position) = {
+                let s = self.shared.state();
+                (s.playing, s.position)
+            };
+            if let Some(uid) = playing {
+                self.start(uid, position);
+            }
+        }
+    }
+
+    pub fn current(&self) -> Option<Entry> {
+        let uid = self.shared.state().playing?;
+        self.shared.queue().get(uid).cloned()
+    }
+
+    pub fn position(&self) -> f64 {
+        match &self.cast {
+            Some(cast) => cast.position(),
+            None => self.shared.state().position,
+        }
+    }
+
+    pub fn casting(&self) -> Option<&Device> {
+        self.cast.as_ref().map(|c| &c.device)
+    }
+
+    /// Goes on playing on a speaker, from where this PC was.
+    pub fn cast_to(&mut self, cast: Cast) {
+        self.leave_cast(false);
+        let playing = self.is_playing();
+        self.shared.paused.store(true, Release);
+        self.cast = Some(cast);
+        let (uid, position) = {
+            let s = self.shared.state();
+            (s.playing, s.position)
+        };
+        if let Some(uid) = uid {
+            self.start(uid, position);
+            if playing {
+                self.resume();
+            }
+        }
+    }
+
+    /// Stops the speaker and goes on playing here, from where it was.
+    pub fn stop_cast(&mut self) {
+        self.leave_cast(true);
+    }
+
+    fn leave_cast(&mut self, go_on: bool) {
+        let Some(cast) = self.cast.take() else { return };
+        let (playing, position) = (cast.playing(), cast.position());
+        drop(cast);
+        let uid = {
+            let mut s = self.shared.state();
+            s.position = position;
+            s.playing
+        };
+        if go_on
+            && playing
+            && let Some(uid) = uid
+        {
+            self.start(uid, position);
+            self.shared.resume();
+        }
+    }
+
+    /// Follows the speaker: counts what is heard, and goes to the next track when one ends.
+    /// Returns what the listener must be told.
+    pub fn update_cast(&mut self) -> Option<String> {
+        let cast = self.cast.as_ref()?;
+        let notes = cast.update();
+        let uid = self.shared.state().playing;
+        if let Some(uid) = uid
+            && cast.playing()
+        {
+            // Milliseconds, as frames at a rate of 1000.
+            let status = Status {
+                uid,
+                frame: (cast.position().max(0.0) * 1000.0) as u64,
+                rate: 1000,
+                turn: 0,
+            };
+            self.shared
+                .set_status(status, self.shared.generation.load(Acquire));
+        }
+        let (name, browser) = (cast.device.name.clone(), cast.device.browser);
+        for note in notes {
+            match note {
+                Note::Finished => self.cast_finished(),
+                Note::Failed(text) => return Some(text),
+                Note::Lost { .. } if browser => {
+                    self.leave_cast(false);
+                    return Some(format!(
+                        "A música voltou do {name} para o PC e ficou pausada."
+                    ));
+                }
+                Note::Lost { connected } => {
+                    self.leave_cast(false);
+                    return Some(if connected {
+                        format!("A conexão com a caixa “{name}” caiu. A música foi pausada.")
+                    } else {
+                        format!(
+                            "Não foi possível tocar na caixa “{name}”. \
+                             Ela e o PC precisam estar na mesma rede."
+                        )
+                    });
+                }
+            }
+        }
+        None
+    }
+
+    /// What comes next is chosen as when this PC plays: by the queue, with repeat and shuffle.
+    fn cast_finished(&self) {
+        let uid = self.shared.state().playing;
+        self.shared.finished(self.shared.generation.load(Acquire));
+        let next = uid.and_then(|u| self.shared.queue().follows(u, false));
+        if let Some(next) = next {
+            self.start(next, 0.0);
+            self.resume();
+        }
+    }
+
+    /// Takes effect from the next track, so that nothing jumps in the middle of one.
+    pub fn set_leveling(&self, leveling: Leveling, gains: Table) {
+        let mut s = self.shared.state();
+        (s.leveling, s.gains) = (leveling, gains);
+    }
+
+    /// The gain in dB given to what is heard now, while the loudness is evened out.
+    pub fn replay_gain(&self) -> Option<f64> {
+        let s = self.shared.state();
+        let playing = s.playing.filter(|_| s.leveling != Leveling::Off)?;
+        s.levels.iter().find(|l| l.0 == playing).map(|l| l.1)
+    }
+
+    pub fn path(&self) -> Option<SignalPath> {
+        self.shared.state().path.clone()
+    }
+
+    pub fn readout(&self) -> &crate::meter::Readout {
+        &self.shared.readout
+    }
+
+    pub fn take_error(&self) -> Option<String> {
+        self.shared.state().error.take()
+    }
+
+    /// What was heard since the last call. The current track is there once it ends.
+    pub fn take_listens(&self) -> Vec<Listen> {
+        self.shared.state().meter.take()
+    }
+
+    /// Ends the current listen, because the app is closing.
+    pub fn finish_listen(&self) {
+        self.shared.state().meter.finish();
+    }
+
+    pub fn has_queue(&self) -> bool {
+        !self.shared.queue().entries.is_empty()
+    }
+
+    pub fn entries(&self) -> Vec<Entry> {
+        self.shared.queue().entries.clone()
+    }
+
+    pub fn repeat(&self) -> Repeat {
+        self.shared.queue().repeat
+    }
+
+    pub fn set_repeat(&self, repeat: Repeat) {
+        self.shared.queue().repeat = repeat;
+        self.queue_changed();
+    }
+
+    pub fn shuffle(&self) -> bool {
+        self.shared.queue().shuffle
+    }
+
+    pub fn set_shuffle(&self, on: bool) {
+        let playing = self.shared.state().playing;
+        self.shared.queue().set_shuffle(on, playing);
+        self.queue_changed();
+    }
+
+    /// Changes whenever another track starts.
+    pub fn started(&self) -> u64 {
+        self.shared.started.load(Relaxed)
+    }
+
+    /// Changes whenever the sound devices change.
+    pub fn devices(&self) -> u64 {
+        self.shared.devices.load(Acquire)
+    }
+}
+
+impl Drop for Player {
+    fn drop(&mut self) {
+        self.shared.quit.store(true, Relaxed);
+        self.shared.wake();
+    }
+}
+
+struct Job {
+    generation: u64,
+    uid: u64,
+    turn: u32,
+    source: Source,
+    level: f64,
+    /// Some sound came from it, or it was opened at a later point and ends at once.
+    heard: bool,
+}
+
+/// How long the decoder waits for room, at first and at most.
+const SHORT: Duration = Duration::from_millis(2);
+const LONG: Duration = Duration::from_secs(1);
+
+fn decoder(shared: Arc<Shared>, commands: Receiver<Play>, chunks: SyncSender<Chunk>) {
+    let mut run = Run::new(0);
+    let mut job: Option<Job> = None;
+    let mut pending: Option<Chunk> = None;
+    let mut block = Vec::new();
+    let mut wait = SHORT;
+    loop {
+        // Take the newest command: when someone drags the seek bar only the last one matters.
+        let idle = job.is_none() && pending.is_none();
+        let first = if idle {
+            match commands.recv() {
+                Ok(c) => Some(c),
+                Err(_) => return,
+            }
+        } else if pending.is_some() {
+            match commands.recv_timeout(wait) {
+                Ok(c) => Some(c),
+                Err(RecvTimeoutError::Timeout) => None,
+                Err(RecvTimeoutError::Disconnected) => return,
+            }
+        } else {
+            commands.try_recv().ok()
+        };
+        if let Some(first) = first {
+            let play = std::iter::from_fn(|| commands.try_recv().ok())
+                .last()
+                .unwrap_or(first);
+            pending = None;
+            wait = SHORT;
+            run = Run::new(play.generation);
+            job = run.open(&shared, play.uid, play.position);
+            if job.is_none() {
+                pending = Some(end_of_queue(play.generation));
+            }
+        }
+
+        if pending.is_none() {
+            let Some(j) = &mut job else { continue };
+            match guarded(|| read(j, &mut block)) {
+                Ok(Some(chunk)) => {
+                    j.heard = true;
+                    pending = Some(chunk);
+                }
+                ended => {
+                    if let Err(e) = ended {
+                        report(&shared, j.uid, &e);
+                    }
+                    let (uid, heard) = (j.uid, j.heard);
+                    job = run
+                        .next(&shared, uid, !heard)
+                        .and_then(|n| run.open(&shared, n, 0.0));
+                    if job.is_none() {
+                        pending = Some(end_of_queue(run.generation));
+                    }
+                }
+            }
+        }
+
+        if let Some(chunk) = pending.take() {
+            match chunks.try_send(chunk) {
+                Ok(()) => wait = SHORT,
+                Err(TrySendError::Full(c)) => {
+                    pending = Some(c);
+                    // Three seconds are ready. While paused that lasts, and resuming sends a command.
+                    let paused = shared.paused.load(Acquire);
+                    wait = (wait * 2).min(if paused { LONG } else { SHORT * 25 });
+                }
+                Err(TrySendError::Disconnected(_)) => return,
+            }
+        }
+        if shared.quit.load(Relaxed) {
+            return;
+        }
+    }
+}
+
+/// The decoder's way through the queue since the last command.
+struct Run {
+    generation: u64,
+    turn: u32,
+    /// Tracks in a row that gave no sound.
+    silent: usize,
+}
+
+impl Run {
+    fn new(generation: u64) -> Run {
+        Run {
+            generation,
+            turn: 0,
+            silent: 0,
+        }
+    }
+
+    /// What to read after `from`, noted so that a change to the queue can be noticed. A `silent`
+    /// track is skipped even when it should repeat, and a whole queue of them ends the music.
+    fn next(&mut self, shared: &Shared, from: u64, silent: bool) -> Option<u64> {
+        self.silent = if silent { self.silent + 1 } else { 0 };
+        let mut s = shared.state();
+        let queue = shared.queue();
+        let to = queue.follows(from, silent);
+        let to = to.filter(|_| self.silent < queue.entries.len());
+        if shared.generation.load(Acquire) == self.generation {
+            s.links.push(Link {
+                turn: self.turn,
+                from,
+                to,
+                skipped: silent,
+            });
+        }
+        self.turn += 1;
+        to
+    }
+
+    /// Opens `uid`, or the first one after it that works.
+    fn open(&mut self, shared: &Shared, uid: u64, position: f64) -> Option<Job> {
+        let (mut uid, mut position) = (uid, position);
+        loop {
+            let id = shared.queue().get(uid)?.track.id.clone();
+            match guarded(|| open_at(shared, &id, position)) {
+                Ok(source) => {
+                    // Set once per track, so that the volume never jumps in the middle of one.
+                    let db = shared.level_db(uid);
+                    return Some(Job {
+                        generation: self.generation,
+                        uid,
+                        turn: self.turn,
+                        source,
+                        level: 10f64.powf(db / 20.0),
+                        heard: position > 0.0,
+                    });
+                }
+                Err(e) => report(shared, uid, &e),
+            }
+            uid = self.next(shared, uid, true)?;
+            position = 0.0;
+        }
+    }
+}
+
+/// A file that cannot go to `position` is played from its beginning.
+fn open_at(shared: &Shared, id: &TrackId, position: f64) -> anyhow::Result<Source> {
+    let open = |position| {
+        let media = shared.sources.open(id)?;
+        Source::open(media, position)
+    };
+    match open(position) {
+        Err(_) if position > 0.0 => open(0.0),
+        opened => opened,
+    }
+}
+
+fn end_of_queue(generation: u64) -> Chunk {
+    Chunk {
+        generation,
+        uid: 0,
+        turn: 0,
+        format: PcmFormat {
+            rate: 44_100,
+            channels: 2,
+            bits: None,
+        },
+        start: 0,
+        samples: Vec::new(),
+        level: 1.0,
+        end: true,
+    }
+}
+
+fn report(shared: &Shared, uid: u64, error: &anyhow::Error) {
+    let title = shared.queue().get(uid).map(|e| e.track.title.clone());
+    shared.fail(format!("“{}”: {error}", title.unwrap_or_default()));
+}
+
+/// Collects about 100 ms, so the channel length means the same for every codec.
+fn read(job: &mut Job, block: &mut Vec<i32>) -> anyhow::Result<Option<Chunk>> {
+    let start = job.source.position;
+    let Some(format) = job.source.next(block)? else {
+        return Ok(None);
+    };
+    let mut samples = std::mem::take(block);
+    let target = format.rate as usize / 10 * format.channels as usize;
+    while samples.len() < target {
+        match job.source.next(block) {
+            // A format change inside one file is rare enough to be treated as its end.
+            Ok(Some(f)) if f == format => samples.extend_from_slice(block),
+            // The next call reports the end or the error.
+            _ => break,
+        }
+    }
+    Ok(Some(Chunk {
+        generation: job.generation,
+        uid: job.uid,
+        turn: job.turn,
+        format,
+        start,
+        samples,
+        level: job.level,
+        end: false,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::decode::tests::{Explodes, noise, temp, write_wav};
+    use crate::source::LocalFiles;
+    use crate::source::tests::Memory;
+
+    fn track(path: &std::path::Path) -> Arc<Track> {
+        Arc::new(Track {
+            id: TrackId::local(path),
+            title: path.file_name().unwrap().to_string_lossy().into_owned(),
+            ..Default::default()
+        })
+    }
+
+    fn local() -> Sources {
+        Sources::new(vec![Box::new(LocalFiles)])
+    }
+
+    /// Runs the decoder thread alone, from the first track at `position`.
+    fn decode(
+        sources: Sources,
+        tracks: Vec<Arc<Track>>,
+        position: f64,
+        repeat: Repeat,
+    ) -> (Arc<Shared>, Receiver<Chunk>) {
+        let shared = Shared::new(sources);
+        let uid = shared.queue().replace(tracks, 0).unwrap();
+        shared.queue().repeat = repeat;
+        let (commands, rx) = mpsc::channel();
+        let (tx, chunks) = mpsc::sync_channel(4);
+        let s = shared.clone();
+        std::thread::spawn(move || decoder(s, rx, tx));
+        let generation = 0;
+        let play = Play {
+            generation,
+            uid,
+            position,
+        };
+        commands.send(play).unwrap();
+        // The thread ends when the commands go away.
+        std::mem::forget(commands);
+        (shared, chunks)
+    }
+
+    fn next(chunks: &Receiver<Chunk>) -> Chunk {
+        chunks.recv_timeout(Duration::from_secs(10)).unwrap()
+    }
+
+    /// Everything up to the end of the queue.
+    fn collect_from(
+        sources: Sources,
+        tracks: Vec<Arc<Track>>,
+        position: f64,
+    ) -> (Vec<i32>, Vec<u64>, Option<String>) {
+        let (shared, chunks) = decode(sources, tracks, position, Repeat::Off);
+        let (mut all, mut uids) = (Vec::new(), Vec::new());
+        loop {
+            let c = next(&chunks);
+            if c.end {
+                break;
+            }
+            if uids.last() != Some(&c.uid) {
+                uids.push(c.uid);
+            }
+            all.extend_from_slice(&c.samples);
+        }
+        let error = shared.state().error.take();
+        (all, uids, error)
+    }
+
+    fn collect(tracks: Vec<Arc<Track>>, position: f64) -> (Vec<i32>, Vec<u64>, Option<String>) {
+        collect_from(local(), tracks, position)
+    }
+
+    #[test]
+    fn tracks_join_without_a_gap() {
+        let signal = noise(2 * 88_200, 24);
+        // An odd split: neither part is a whole number of blocks.
+        let (a, b) = signal.split_at(2 * 31_337);
+        let (pa, pb) = (temp("gap-a.wav"), temp("gap-b.wav"));
+        write_wav(&pa, a, 88_200, 2, 24);
+        write_wav(&pb, b, 88_200, 2, 24);
+        let (got, uids, error) = collect(vec![track(&pa), track(&pb)], 0.0);
+        assert!(got == signal, "samples were lost or added between tracks");
+        assert_eq!(uids.len(), 2);
+        assert_eq!(error, None);
+    }
+
+    #[test]
+    fn music_does_not_have_to_be_a_file() {
+        let signal = noise(2 * 30_000, 24);
+        let wav = temp("memory.wav");
+        write_wav(&wav, &signal, 96_000, 2, 24);
+        let sources = Sources::new(vec![
+            Box::new(LocalFiles),
+            Box::new(Memory(std::fs::read(&wav).unwrap())),
+        ]);
+        let remote = Arc::new(Track {
+            id: TrackId::new("memory:1"),
+            ..Default::default()
+        });
+        // One track from each source, back to back.
+        let (got, uids, error) = collect_from(sources, vec![remote, track(&wav)], 0.0);
+        assert!(got == [signal.clone(), signal].concat());
+        assert_eq!((uids.len(), error), (2, None));
+    }
+
+    #[test]
+    fn a_broken_file_is_skipped_and_reported() {
+        let signal = noise(2 * 8_000, 16);
+        let (bad, good) = (temp("bad.flac"), temp("good.wav"));
+        std::fs::write(&bad, b"not audio").unwrap();
+        write_wav(&good, &signal, 44_100, 2, 16);
+        let (got, uids, error) = collect(vec![track(&bad), track(&good)], 0.0);
+        assert!(got == signal);
+        assert_eq!(uids.len(), 1);
+        assert!(error.unwrap().contains("bad.flac"));
+    }
+
+    #[test]
+    fn only_broken_files_end_the_queue() {
+        let bad = temp("bad2.flac");
+        std::fs::write(&bad, b"not audio").unwrap();
+        let (got, _, error) = collect(vec![track(&bad), track(&bad)], 0.0);
+        assert!(got.is_empty());
+        assert!(error.is_some());
+    }
+
+    #[test]
+    fn a_codec_that_panics_costs_only_its_track() {
+        let signal = noise(2 * 8_000, 16);
+        let good = temp("after-the-bomb.wav");
+        write_wav(&good, &signal, 44_100, 2, 16);
+        let sources = Sources::new(vec![Box::new(LocalFiles), Box::new(Explodes)]);
+        let bomb = Arc::new(Track {
+            id: TrackId::new("bomb:1"),
+            title: "Bomba".into(),
+            ..Default::default()
+        });
+        let (got, uids, error) = collect_from(sources, vec![bomb, track(&good)], 0.0);
+        assert!(got == signal, "the good track did not play");
+        assert_eq!(uids.len(), 1);
+        assert!(error.unwrap().contains("Bomba"));
+    }
+
+    #[test]
+    fn repeating_files_without_sound_ends_instead_of_spinning() {
+        let empty = temp("empty.wav");
+        write_wav(&empty, &[], 44_100, 2, 16);
+        for repeat in [Repeat::One, Repeat::All] {
+            let (_, chunks) = decode(local(), vec![track(&empty), track(&empty)], 0.0, repeat);
+            assert!(next(&chunks).end, "{repeat:?}");
+        }
+    }
+
+    #[test]
+    fn a_start_after_the_end_is_the_end_of_the_track() {
+        let (a, b) = (noise(2 * 4_000, 16), noise(2 * 6_000, 24));
+        let (pa, pb) = (temp("end-a.wav"), temp("end-b.wav"));
+        write_wav(&pa, &a, 44_100, 2, 16);
+        write_wav(&pb, &b, 44_100, 2, 24);
+        let (got, _, error) = collect(vec![track(&pa), track(&pb)], 30.0);
+        assert!(got == b, "the next track did not follow");
+        assert_eq!(error, None);
+        // Repeating the track plays it again from the start.
+        let (_, chunks) = decode(local(), vec![track(&pa), track(&pb)], 30.0, Repeat::One);
+        let first = next(&chunks);
+        assert_eq!((first.start, &first.samples[..8]), (0, &a[..8]));
+    }
+
+    #[test]
+    fn only_a_change_to_what_was_read_ahead_starts_over() {
+        // Two seconds each: the decoder cannot read far into the second one.
+        let signal = noise(2 * 88_200, 16);
+        let paths = ["ahead-a.wav", "ahead-b.wav", "ahead-c.wav"].map(temp);
+        for p in &paths {
+            write_wav(p, &signal, 44_100, 2, 16);
+        }
+        let tracks: Vec<_> = paths.iter().map(|p| track(p)).collect();
+        let (shared, chunks) = decode(local(), tracks.clone(), 0.0, Repeat::Off);
+        let a = next(&chunks).uid;
+        while next(&chunks).uid == a {}
+        // Being heard: the first. Read ahead: the second.
+        let stale = || shared.read_ahead_is_stale(&shared.state());
+        shared.state().playing = Some(a);
+        assert!(!stale());
+        shared.queue().append(Some(a), vec![tracks[0].clone()]);
+        assert!(!stale(), "a track at the end changed nothing");
+        shared.queue().insert_next(Some(a), vec![tracks[2].clone()]);
+        assert!(stale(), "the inserted track would not play");
+        let inserted = shared.queue().entries[1].uid;
+        shared.queue().remove(inserted);
+        assert!(!stale());
+        shared.queue().repeat = Repeat::One;
+        assert!(stale(), "repeating would not repeat");
+        shared.queue().repeat = Repeat::Off;
+
+        // At the end of the queue, the end itself was read ahead.
+        while !next(&chunks).end {}
+        let status = Status {
+            uid: shared.queue().entries.last().unwrap().uid,
+            frame: 0,
+            rate: 44_100,
+            turn: 3,
+        };
+        shared.set_status(status, 0);
+        assert!(!stale());
+        let last = status.uid;
+        shared.queue().append(Some(last), vec![tracks[1].clone()]);
+        assert!(stale(), "a track added in the last seconds would not play");
+    }
+
+    #[test]
+    fn a_move_is_heard_when_it_changes_any_track_read_ahead() {
+        let (control, plays) = test_control();
+        let shared = control.shared.clone();
+        let player = Player {
+            shared: shared.clone(),
+            control,
+            volume: 1.0,
+            cast: None,
+        };
+        let tracks = ["a", "b", "c", "d", "e"].map(|n| track(std::path::Path::new(n)));
+        shared.queue().replace(tracks.into(), 0);
+        let uid: Vec<u64> = shared.queue().entries.iter().map(|e| e.uid).collect();
+        let link = |from: usize, to: usize| Link {
+            turn: to as u32,
+            from: uid[from],
+            to: Some(uid[to]),
+            skipped: false,
+        };
+        let read_ahead = |links| {
+            let mut s = shared.state();
+            s.playing = Some(uid[0]);
+            s.links = links;
+        };
+        shared.paused.store(false, Release);
+        // Read ahead: the second track and the third.
+        read_ahead(vec![link(0, 1), link(1, 2)]);
+        player.move_entry(uid[4], 2);
+        assert!(plays.try_recv().is_ok(), "the moved track would not play");
+        // Further on than what was read ahead, nothing has to start over.
+        read_ahead(vec![link(0, 1), link(1, 4)]);
+        player.move_entry(uid[3], 3);
+        assert!(plays.try_recv().is_err());
+    }
+
+    #[test]
+    fn the_speaker_plays_the_queue_from_where_the_pc_was_and_hands_it_back() {
+        use crate::cast::tests::FakeSpeaker;
+        use crate::cast_media::tests::{flac, server};
+        let (control, plays) = test_control();
+        let shared = control.shared.clone();
+        let mut player = Player {
+            shared: shared.clone(),
+            control,
+            volume: 1.0,
+            cast: None,
+        };
+        let paths = ["cast-q-a.flac", "cast-q-b.flac"].map(temp);
+        for p in &paths {
+            std::fs::write(p, b"fLaC").unwrap();
+        }
+        let tracks = vec![flac(&paths[0], "Primeira"), flac(&paths[1], "Segunda")];
+        player.play(tracks, 0);
+        let first = player.current().unwrap().uid;
+        shared.state().position = 42.0;
+        while plays.try_recv().is_ok() {}
+
+        let speaker = FakeSpeaker::start();
+        player.cast_to(speaker.cast(server()));
+        assert!(shared.paused.load(Acquire), "the PC went on playing");
+        let load = speaker.expect("media LOAD");
+        assert_eq!(load["currentTime"], 42.0);
+        assert_eq!(load["autoplay"], true);
+        assert_eq!(load["media"]["metadata"]["title"], "Primeira");
+        player.set_volume(0.2);
+        assert_eq!(
+            player.local_volume(),
+            1.0,
+            "the speaker's volume replaced the PC's"
+        );
+
+        speaker.finish();
+        let until = std::time::Instant::now() + Duration::from_secs(10);
+        while player.current().unwrap().uid == first {
+            assert_eq!(player.update_cast(), None);
+            assert!(
+                std::time::Instant::now() < until,
+                "the queue did not move on"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let load = speaker.expect("media LOAD");
+        assert_eq!(load["media"]["metadata"]["title"], "Segunda");
+        assert_eq!(load["currentTime"], 0.0);
+        assert!(player.is_playing());
+        assert!(plays.try_recv().is_err(), "the PC played too");
+
+        player.seek(30.0);
+        speaker.expect("media SEEK");
+        player.stop_cast();
+        speaker.expect("receiver STOP");
+        let play = plays
+            .try_recv()
+            .expect("the PC did not take the music back");
+        assert!(play.position >= 30.0);
+        assert!(!shared.paused.load(Acquire));
+    }
+
+    #[test]
+    fn a_click_during_the_last_sound_is_not_lost() {
+        let shared = Shared::new(local());
+        shared.paused.store(false, Release);
+        let old = shared.generation.fetch_add(1, AcqRel);
+        shared.finished(old);
+        assert!(!shared.paused.load(Acquire), "the new play was paused");
+        shared.finished(old + 1);
+        assert!(shared.paused.load(Acquire));
+    }
+
+    #[test]
+    fn the_sleep_timer_stops_the_decoder_where_the_track_ends() {
+        let (a, b) = (noise(2 * 5_000, 16), noise(2 * 7_000, 16));
+        let (pa, pb) = (temp("sleep-a.wav"), temp("sleep-b.wav"));
+        write_wav(&pa, &a, 44_100, 2, 16);
+        write_wav(&pb, &b, 44_100, 2, 16);
+        for repeat in [Repeat::Off, Repeat::One, Repeat::All] {
+            let shared = Shared::new(local());
+            let uid = shared
+                .queue()
+                .replace(vec![track(&pa), track(&pb)], 0)
+                .unwrap();
+            shared.queue().repeat = repeat;
+            shared.queue().end_after = Some(uid);
+            let (commands, rx) = mpsc::channel();
+            let (tx, chunks) = mpsc::sync_channel(4);
+            let s = shared.clone();
+            std::thread::spawn(move || decoder(s, rx, tx));
+            let play = Play {
+                generation: 0,
+                uid,
+                position: 0.0,
+            };
+            commands.send(play).unwrap();
+            let mut got = Vec::new();
+            loop {
+                let c = next(&chunks);
+                if c.end {
+                    break;
+                }
+                assert_eq!(c.uid, uid, "the next track was read, {repeat:?}");
+                got.extend_from_slice(&c.samples);
+            }
+            assert!(got == a, "{repeat:?}");
+            drop(commands);
+        }
+    }
+
+    #[test]
+    fn a_sleep_timer_set_after_the_next_track_was_read_starts_over() {
+        let signal = noise(2 * 88_200, 16);
+        let paths = ["sleep-ahead-a.wav", "sleep-ahead-b.wav"].map(temp);
+        for p in &paths {
+            write_wav(p, &signal, 44_100, 2, 16);
+        }
+        let tracks = paths.iter().map(|p| track(p)).collect();
+        let (shared, chunks) = decode(local(), tracks, 0.0, Repeat::Off);
+        let a = next(&chunks).uid;
+        while next(&chunks).uid == a {}
+        shared.state().playing = Some(a);
+        let stale = || shared.read_ahead_is_stale(&shared.state());
+        assert!(!stale());
+        shared.queue().end_after = Some(a);
+        assert!(stale(), "the next track would still be heard");
+    }
+
+    #[test]
+    fn the_queue_stopping_is_counted_and_a_fade_ends_at_the_next_play() {
+        let shared = Shared::new(local());
+        let generation = shared.generation.load(Acquire);
+        shared.finished(generation + 1);
+        assert_eq!(shared.ended.load(Acquire), 0, "an old end counted");
+        shared.finished(generation);
+        assert_eq!(shared.ended.load(Acquire), 1);
+
+        let now = Instant::now();
+        *shared.fade_end.lock().unwrap() = Some(now + Duration::from_secs(15));
+        assert!((shared.fade(now) - 0.125).abs() < 1e-9);
+        shared.resume();
+        assert!(shared.fade(now) < 1.0, "playing on cut the fade short");
+        *shared.fade_end.lock().unwrap() = Some(now);
+        assert_eq!(shared.fade(Instant::now()), 0.0);
+        shared.resume();
+        assert_eq!(shared.fade(Instant::now()), 1.0);
+        assert_eq!(shared.gain(), 1.0, "the volume changed");
+    }
+}

@@ -1,0 +1,159 @@
+//! The icons, drawn as shapes: Android has no Segoe icon font, and a font of our own would weigh
+//! more than these few lines.
+
+use eframe::egui::{Color32, Painter, Pos2, Rect, Shape, Stroke, StrokeKind, Vec2, vec2};
+use std::f32::consts::TAU;
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Icon {
+    Play,
+    Pause,
+    Next,
+    Previous,
+    Shuffle,
+    Repeat,
+    RepeatOne,
+    Library,
+    Search,
+    Pc,
+    Settings,
+    Back,
+    Down,
+    Queue,
+    Moon,
+    More,
+    Close,
+    Path,
+    Refresh,
+}
+
+/// Draws `icon` in a square of `size` around `center`.
+pub fn paint(painter: &Painter, center: Pos2, size: f32, icon: Icon, color: Color32) {
+    let s = size / 2.0;
+    // Points in a square from -1 to 1.
+    let p = |x: f32, y: f32| center + vec2(x, y) * s;
+    let line = Stroke::new((size * 0.09).max(1.5), color);
+    let segment = |a: Pos2, b: Pos2| painter.line_segment([a, b], line);
+    let filled = |points: Vec<Pos2>| {
+        painter.add(Shape::convex_polygon(points, color, Stroke::NONE));
+    };
+    match icon {
+        Icon::Play => filled(vec![p(-0.55, -0.8), p(0.8, 0.0), p(-0.55, 0.8)]),
+        Icon::Pause => {
+            for x in [-0.45, 0.45] {
+                let rect = Rect::from_center_size(p(x, 0.0), vec2(0.32, 1.5) * s);
+                painter.rect_filled(rect, 0.08 * s, color);
+            }
+        }
+        Icon::Next | Icon::Previous => {
+            let d = if icon == Icon::Next { 1.0 } else { -1.0 };
+            filled(vec![
+                p(-0.65 * d, -0.7),
+                p(0.45 * d, 0.0),
+                p(-0.65 * d, 0.7),
+            ]);
+            segment(p(0.62 * d, -0.7), p(0.62 * d, 0.7));
+        }
+        Icon::Shuffle => {
+            segment(p(-0.8, -0.5), p(0.6, 0.5));
+            segment(p(-0.8, 0.5), p(0.6, -0.5));
+            arrow_head(painter, p(0.8, 0.5), vec2(1.0, 0.0), s, line);
+            arrow_head(painter, p(0.8, -0.5), vec2(1.0, 0.0), s, line);
+        }
+        Icon::Repeat | Icon::RepeatOne => {
+            let rect = Rect::from_center_size(center, vec2(1.6, 1.0) * s);
+            painter.rect_stroke(rect, 0.3 * s, line, StrokeKind::Middle);
+            arrow_head(painter, p(0.2, -0.5), vec2(1.0, 0.0), s, line);
+            if icon == Icon::RepeatOne {
+                painter.circle_filled(center, 0.22 * s, color);
+            }
+        }
+        Icon::Library => {
+            for (i, h) in [0.9f32, 1.5, 1.2, 1.6].iter().enumerate() {
+                let x = -0.66 + i as f32 * 0.44;
+                let rect = Rect::from_min_max(p(x - 0.12, 0.8 - h), p(x + 0.12, 0.8));
+                painter.rect_filled(rect, 0.06 * s, color);
+            }
+        }
+        Icon::Search => {
+            painter.circle_stroke(p(-0.15, -0.15), 0.55 * s, line);
+            segment(p(0.25, 0.25), p(0.8, 0.8));
+        }
+        Icon::Pc => {
+            let screen = Rect::from_min_max(p(-0.85, -0.7), p(0.85, 0.4));
+            painter.rect_stroke(screen, 0.1 * s, line, StrokeKind::Middle);
+            segment(p(0.0, 0.4), p(0.0, 0.75));
+            segment(p(-0.45, 0.78), p(0.45, 0.78));
+        }
+        Icon::Settings => {
+            painter.circle_stroke(center, 0.5 * s, line);
+            painter.circle_filled(center, 0.16 * s, color);
+            for i in 0..8 {
+                let a = i as f32 * TAU / 8.0;
+                let d = vec2(a.cos(), a.sin());
+                segment(center + d * 0.55 * s, center + d * 0.85 * s);
+            }
+        }
+        Icon::Back => {
+            segment(p(-0.75, 0.0), p(0.75, 0.0));
+            segment(p(-0.75, 0.0), p(-0.2, -0.55));
+            segment(p(-0.75, 0.0), p(-0.2, 0.55));
+        }
+        Icon::Down => {
+            segment(p(-0.7, -0.3), p(0.0, 0.4));
+            segment(p(0.0, 0.4), p(0.7, -0.3));
+        }
+        Icon::Queue => {
+            for y in [-0.6, -0.1, 0.4] {
+                segment(p(-0.8, y), p(0.3, y));
+            }
+            filled(vec![p(0.45, 0.15), p(0.9, 0.5), p(0.45, 0.85)]);
+        }
+        Icon::Moon => {
+            let points = (0..=24)
+                .map(|i| {
+                    let a = (40.0 + i as f32 * 280.0 / 24.0).to_radians();
+                    p(0.75 * a.cos(), 0.75 * a.sin())
+                })
+                .collect();
+            painter.add(Shape::line(points, line));
+            painter.circle_filled(p(0.35, -0.35), 0.12 * s, color);
+        }
+        Icon::More => {
+            for x in [-0.6, 0.0, 0.6] {
+                painter.circle_filled(p(x, 0.0), 0.13 * s, color);
+            }
+        }
+        Icon::Close => {
+            segment(p(-0.6, -0.6), p(0.6, 0.6));
+            segment(p(-0.6, 0.6), p(0.6, -0.6));
+        }
+        Icon::Path => {
+            let points = (0..=24)
+                .map(|i| {
+                    let x = -0.85 + i as f32 * 1.7 / 24.0;
+                    p(x, 0.5 * (x * 5.0).sin())
+                })
+                .collect();
+            painter.add(Shape::line(points, line));
+        }
+        Icon::Refresh => {
+            let points = (0..=24)
+                .map(|i| {
+                    let a = (-60.0 + i as f32 * 300.0 / 24.0).to_radians();
+                    p(0.65 * a.cos(), 0.65 * a.sin())
+                })
+                .collect();
+            painter.add(Shape::line(points, line));
+            arrow_head(painter, p(0.33, -0.56), vec2(-0.5, -0.86), s, line);
+        }
+    }
+}
+
+/// Two short strokes that make the head of an arrow pointing along `towards`.
+fn arrow_head(painter: &Painter, tip: Pos2, towards: Vec2, s: f32, line: Stroke) {
+    let back = -towards.normalized() * 0.35 * s;
+    let side = back.rot90() * 0.8;
+    painter.line_segment([tip, tip + back + side], line);
+    painter.line_segment([tip, tip + back - side], line);
+}

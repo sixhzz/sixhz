@@ -1,0 +1,632 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="sixhz">
+<meta name="theme-color" content="#0d1316">
+<meta name="format-detection" content="telephone=no">
+<meta name="referrer" content="no-referrer">
+<title>sixhz</title>
+<link rel="manifest" href="/manifest.webmanifest" crossorigin="use-credentials">
+<link rel="icon" type="image/png" href="/icon.png">
+<link rel="apple-touch-icon" href="/icon.png">
+<style>
+:root {
+  --bg: #131b1e; --side: #0d1316; --surface: #1d282c; --line: #2b3a40;
+  --text: #eee9dd; --muted: #9baaab; --accent: #f08a5d; --on-accent: #0d1316;
+  color-scheme: dark;
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+html { -webkit-text-size-adjust: 100%; text-size-adjust: 100%; background: var(--bg); }
+body {
+  margin: 0; background: var(--bg); color: var(--text);
+  font: 16px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  -webkit-tap-highlight-color: transparent;
+  padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
+}
+button { font: inherit; color: inherit; background: none; border: 0; padding: 0; margin: 0; cursor: pointer; touch-action: manipulation; }
+button:disabled { opacity: .4; cursor: default; }
+button:focus-visible, input:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+svg { width: 24px; height: 24px; fill: currentColor; display: block; flex: none; }
+.app { max-width: 1100px; margin: 0 auto; padding: 14px 20px 40px; display: grid; gap: 28px; }
+@media (min-width: 860px) {
+  .app { grid-template-columns: minmax(0, 420px) minmax(0, 1fr); gap: 48px; align-items: start; padding-top: 32px; }
+  .now { position: sticky; top: 24px; }
+}
+.brand { font-weight: 700; font-size: 18px; margin: 0 0 14px; letter-spacing: .01em; }
+.brand b { color: var(--accent); }
+.cover { position: relative; width: 100%; max-width: 420px; aspect-ratio: 1 / 1; margin: 0 auto; border-radius: 10px; overflow: hidden; background: var(--surface); box-shadow: 0 12px 40px rgb(0 0 0 / .3); }
+.cover img, .cover .blank { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+.cover img { transition: opacity .25s; }
+.blank { display: flex; align-items: center; justify-content: center; font: 64px Georgia, "Times New Roman", serif; color: var(--muted); }
+.meta { display: flex; align-items: center; gap: 8px; margin: 18px 0 2px; }
+.grow { flex: 1; min-width: 0; }
+h1 { font-size: 22px; line-height: 1.25; font-weight: 700; }
+h1, .sub, .t1, .t2 { display: block; margin: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.sub { color: var(--muted); }
+.icon { width: 48px; height: 48px; display: flex; align-items: center; justify-content: center; border-radius: 50%; color: var(--muted); flex: none; transition: background .15s; }
+.icon.on { color: var(--accent); }
+.icon.strong { color: var(--text); }
+.icon.strong svg { width: 32px; height: 32px; }
+.icon:active { background: var(--surface); }
+.play { width: 72px; height: 72px; border-radius: 50%; background: var(--text); color: var(--side); display: flex; align-items: center; justify-content: center; flex: none; }
+.play svg { width: 36px; height: 36px; }
+.play:active { transform: scale(.96); }
+input[type=range] { -webkit-appearance: none; appearance: none; width: 100%; height: 44px; background: transparent; margin: 0; --p: 0%; }
+input[type=range]::-webkit-slider-runnable-track { height: 4px; border-radius: 2px; background: linear-gradient(to right, var(--accent) var(--p), var(--line) var(--p)); }
+input[type=range]::-webkit-slider-thumb { -webkit-appearance: none; width: 20px; height: 20px; margin-top: -8px; border-radius: 50%; background: var(--text); border: 0; }
+input[type=range]::-moz-range-track { height: 4px; border-radius: 2px; background: var(--line); }
+input[type=range]::-moz-range-progress { height: 4px; border-radius: 2px; background: var(--accent); }
+input[type=range]::-moz-range-thumb { width: 20px; height: 20px; border-radius: 50%; background: var(--text); border: 0; }
+input[type=range]:disabled { opacity: .4; }
+.times { display: flex; justify-content: space-between; font-size: 13px; color: var(--muted); font-variant-numeric: tabular-nums; margin-top: -8px; }
+.transport { display: flex; align-items: center; justify-content: space-between; max-width: 340px; margin: 10px auto; }
+.volume { display: flex; align-items: center; gap: 12px; color: var(--muted); max-width: 340px; margin: 0 auto; }
+.listen { display: flex; align-items: center; justify-content: center; gap: 10px; width: 100%; max-width: 340px; height: 48px; margin: 14px auto 0; border-radius: 24px; border: 1px solid var(--line); font-size: 15px; }
+.listen.on { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
+.tap { display: block; width: 100%; max-width: 340px; height: 52px; margin: 12px auto 0; border-radius: 26px; background: var(--text); color: var(--side); font-weight: 600; }
+.where { text-align: center; color: var(--muted); font-size: 14px; margin: 8px 0 0; }
+.where:empty { display: none; }
+h2 { font: 24px Georgia, "Times New Roman", serif; margin: 0 0 10px; }
+h3 { font-size: 14px; color: var(--muted); font-weight: 600; margin: 18px 0 8px; }
+section + section { margin-top: 28px; }
+.list { list-style: none; margin: 0; padding: 0; }
+.item { display: flex; align-items: center; gap: 2px; }
+.row { display: flex; align-items: center; gap: 12px; min-height: 56px; padding: 6px 8px; border-radius: 8px; flex: 1; min-width: 0; text-align: left; }
+.row:active { background: var(--surface); }
+.thumb { width: 44px; height: 44px; border-radius: 4px; object-fit: cover; background: var(--surface); flex: none; }
+.t2 { color: var(--muted); font-size: 14px; }
+.muted { color: var(--muted); }
+.search { position: relative; color: var(--muted); }
+.search svg { position: absolute; left: 14px; top: 12px; }
+input[type=search] { -webkit-appearance: none; appearance: none; width: 100%; height: 48px; border-radius: 24px; border: 1px solid transparent; background: var(--surface); color: var(--text); padding: 0 18px 0 46px; font: inherit; font-size: 16px; }
+input[type=search]:focus { border-color: var(--muted); outline: none; }
+input::placeholder { color: var(--muted); }
+.albums { display: grid; grid-auto-flow: column; grid-auto-columns: 148px; gap: 14px; overflow-x: auto; padding-bottom: 6px; scroll-snap-type: x proximity; }
+.album { scroll-snap-align: start; min-width: 0; }
+.album .open { display: block; width: 100%; text-align: left; }
+.album img, .album .ph { width: 148px; height: 148px; border-radius: 6px; object-fit: cover; background: var(--surface); display: block; }
+.album .t1 { margin-top: 6px; font-size: 15px; }
+.album .acts { display: flex; justify-content: flex-end; margin-top: -4px; }
+.banner, .toast { position: fixed; left: 50%; transform: translateX(-50%); background: var(--text); color: var(--side); padding: 10px 16px; border-radius: 8px; z-index: 10; font-size: 15px; max-width: calc(100% - 24px); text-align: center; box-shadow: 0 6px 24px rgb(0 0 0 / .3); }
+.banner { top: calc(12px + env(safe-area-inset-top)); }
+.toast { bottom: calc(20px + env(safe-area-inset-bottom)); }
+.denied { min-height: 100vh; display: flex; align-items: center; justify-content: center; text-align: center; padding: 24px; }
+.denied .big { font-size: 22px; margin: 0 0 8px; }
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { transition: none !important; animation: none !important; scroll-behavior: auto !important; }
+  .play:active { transform: none; }
+}
+</style>
+</head>
+<body>
+<div class="banner" id="offline" role="status" aria-live="polite" hidden>Conexão perdida, tentando de novo…</div>
+<div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
+<div class="app" id="app">
+  <section class="now" aria-label="Tocando agora">
+    <p class="brand" aria-hidden="true">six<b>hz</b></p>
+    <div class="cover"><div class="blank" id="blank" aria-hidden="true"></div><img id="cover" alt="" hidden></div>
+    <div class="meta">
+      <div class="grow"><h1 id="title">Nada tocando</h1><p class="sub" id="artist">Escolha uma música abaixo</p></div>
+      <button class="icon" id="heart" aria-label="Adicionar às favoritas" aria-pressed="false" disabled></button>
+    </div>
+    <input type="range" id="seek" min="0" max="1000" value="0" step="1" aria-label="Posição na faixa" disabled>
+    <div class="times" aria-hidden="true"><span id="at">0:00</span><span id="total">0:00</span></div>
+    <div class="transport">
+      <button class="icon" id="shuffle" aria-label="Ordem aleatória" aria-pressed="false"></button>
+      <button class="icon strong" id="previous" aria-label="Anterior"></button>
+      <button class="play" id="play" aria-label="Tocar"></button>
+      <button class="icon strong" id="next" aria-label="Próxima"></button>
+      <button class="icon" id="repeat" aria-label="Repetir tudo"></button>
+    </div>
+    <div class="volume"><span id="speaker"></span><input type="range" id="volume" min="0" max="100" value="100" step="1" aria-label="Volume"></div>
+    <button class="listen" id="listen" aria-pressed="false"><span id="phones"></span><span>Ouvir neste aparelho</span></button>
+    <button class="tap" id="tap" hidden>Toque para ouvir</button>
+    <p class="where" id="where" aria-live="polite"></p>
+    <audio id="out" preload="auto"></audio>
+  </section>
+  <div>
+    <section aria-labelledby="next-title">
+      <h2 id="next-title">A seguir</h2>
+      <ol class="list" id="queue"></ol>
+      <p class="muted" id="empty">Nada na fila.</p>
+    </section>
+    <section aria-labelledby="search-title">
+      <h2 id="search-title">Buscar</h2>
+      <div class="search"><span id="lens"></span><input type="search" id="query" placeholder="Álbuns, artistas e faixas" aria-label="Buscar álbuns, artistas e faixas" autocomplete="off" autocorrect="off" enterkeyhint="search"></div>
+      <div id="results" aria-live="polite"></div>
+    </section>
+  </div>
+</div>
+<div class="denied" id="denied" hidden>
+  <div><p class="brand">six<b>hz</b></p><p class="big">Escaneie o código no sixhz</p>
+  <p class="muted">No computador, abra Ajustes, Controle pelo celular, e aponte a câmera para o código.</p></div>
+</div>
+<script>
+'use strict';
+const $ = (id) => document.getElementById(id);
+const paths = {
+  play: 'M8 5v14l11-7z',
+  pause: 'M6 5h4v14H6zm8 0h4v14h-4z',
+  previous: 'M6 6h2v12H6zm3.5 6L18 18V6z',
+  next: 'M16 6h2v12h-2zM6 18l8.5-6L6 6z',
+  shuffle: 'M10.59 9.17 5.41 4 4 5.41l5.17 5.17 1.42-1.41zM14.5 4l2.04 2.04L4 18.59 5.41 20 17.96 7.46 20 9.5V4h-5.5zm.33 9.41-1.41 1.41 3.13 3.13L14.5 20H20v-5.5l-2.04 2.04-3.13-3.13z',
+  repeat: 'M7 7h10v3l4-4-4-4v3H5v6h2V7zm10 10H7v-3l-4 4 4 4v-3h12v-6h-2v4z',
+  repeatOne: 'M7 7h10v3l4-4-4-4v3H5v6h2V7zm10 10H7v-3l-4 4 4 4v-3h12v-6h-2v4zm-4-2V9h-1l-2 1v1h1.5v4H13z',
+  heart: 'M16.5 3c-1.74 0-3.41.81-4.5 2.09C10.91 3.81 9.24 3 7.5 3 4.42 3 2 5.42 2 8.5c0 3.78 3.4 6.86 8.55 11.54L12 21.35l1.45-1.32C18.6 15.36 22 12.28 22 8.5 22 5.42 19.58 3 16.5 3zm-4.4 15.55-.1.1-.1-.1C7.14 14.24 4 11.39 4 8.5 4 6.5 5.5 5 7.5 5c1.54 0 3.04.99 3.57 2.36h1.87C13.46 5.99 14.96 5 16.5 5c2 0 3.5 1.5 3.5 3.5 0 2.89-3.14 5.74-7.9 10.05z',
+  heartFull: 'M12 21.35l-1.45-1.32C5.4 15.36 2 12.28 2 8.5 2 5.42 4.42 3 7.5 3c1.74 0 3.41.81 4.5 2.09C13.09 3.81 14.76 3 16.5 3 19.58 3 22 5.42 22 8.5c0 3.78-3.4 6.86-8.55 11.54L12 21.35z',
+  volume: 'M3 9v6h4l5 5V4L7 9H3zm13.5 3c0-1.77-1.02-3.29-2.5-4.03v8.05c1.48-.73 2.5-2.25 2.5-4.02zM14 3.23v2.06c2.89.86 5 3.54 5 6.71s-2.11 5.85-5 6.71v2.06c4.01-.91 7-4.49 7-8.77s-2.99-7.86-7-8.77z',
+  search: 'M15.5 14h-.79l-.28-.27A6.47 6.47 0 0 0 16 9.5 6.5 6.5 0 1 0 9.5 16c1.61 0 3.09-.59 4.23-1.57l.27.28v.79l5 4.99L20.49 19l-4.99-5zm-6 0C7.01 14 5 11.99 5 9.5S7.01 5 9.5 5 14 7.01 14 9.5 11.99 14 9.5 14z',
+  add: 'M19 13h-6v6h-2v-6H5v-2h6V5h2v6h6v2z',
+  playNext: 'M3 10h11v2H3zm0-4h11v2H3zm0 8h7v2H3zm13-1v8l6-4z',
+  phones: 'M12 3a9 9 0 0 0-9 9v7c0 1.1.9 2 2 2h4v-8H5v-1a7 7 0 0 1 14 0v1h-4v8h4c1.1 0 2-.9 2-2v-7a9 9 0 0 0-9-9z',
+};
+function svg(path) { return '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="' + path + '"/></svg>'; }
+function setIcon(el, path) { if (el.dataset.icon !== path) { el.dataset.icon = path; el.innerHTML = svg(path); } }
+
+// The key is in the cookie now; it should not stay in the address bar or the history. Some
+// browsers, such as a game console's, keep no cookies: for them the page keeps the key for this
+// tab and sends it with every request.
+const KEY = (function () {
+  const m = /[?&]k=([0-9a-f]+)/i.exec(location.search);
+  let key = m ? m[1] : null;
+  try {
+    if (key) sessionStorage.setItem('sixhz-key', key); else key = sessionStorage.getItem('sixhz-key');
+  } catch (e) {}
+  return key;
+})();
+function withKey(url) {
+  return KEY && url && url.charAt(0) === '/' ? url + (url.indexOf('?') < 0 ? '?' : '&') + 'k=' + KEY : url;
+}
+if (location.search) history.replaceState(null, '', '/');
+
+let state = null, version = null, received = 0, seeking = false, volumeHeld = 0;
+let failures = 0, controller = null, kicked = false, stopped = false, coverUrl, lastQueue = '';
+
+// When this device plays the music itself, the PC knows this tab by a name it makes up. It is no
+// secret: the key guards the rest.
+const TAB = (function () {
+  const digits = '0123456789abcdefghijklmnopqrstuvwxyz';
+  let t = '';
+  for (let i = 0; i < 16; i++) t += digits.charAt(Math.floor(Math.random() * digits.length));
+  return t;
+})();
+const audio = $('out');
+// listening: asked to play here; confirmed: the PC said it does. `loaded` is the track the PC
+// gave, `done` its last order carried out.
+let listening = false, confirmed = false, askedAt = 0, loaded = null, done = null, seekDone = null, startAt = 0, silence = null;
+
+/// This device has the music in hand.
+function here() { return loaded !== null && !!(state && state.out && state.out.tab === TAB); }
+function clock(s) {
+  s = Math.max(0, Math.floor(s || 0));
+  const h = Math.floor(s / 3600), m = Math.floor(s / 60) % 60, x = String(s % 60).padStart(2, '0');
+  return h ? h + ':' + String(m).padStart(2, '0') + ':' + x : m + ':' + x;
+}
+function position() {
+  if (here() && isFinite(audio.currentTime)) return audio.currentTime;
+  if (!state || !state.track) return 0;
+  const p = state.position + (state.playing ? (performance.now() - received) / 1000 : 0);
+  const d = state.track.duration;
+  return d > 0 ? Math.min(p, d) : p;
+}
+function fill(input) {
+  const span = input.max - input.min;
+  input.style.setProperty('--p', ((input.value - input.min) / span * 100) + '%');
+}
+function paintTime() {
+  const seek = $('seek'), d = state && state.track ? state.track.duration : 0;
+  const at = seeking ? seek.value / 1000 * d : position();
+  if (!seeking) seek.value = d > 0 ? Math.round(at / d * 1000) : 0;
+  $('at').textContent = clock(at);
+  seek.setAttribute('aria-valuetext', clock(at) + ' de ' + clock(d));
+  fill(seek);
+}
+function theme(c) {
+  if (!c) return;
+  const root = document.documentElement.style;
+  const names = { bg: c.bg, side: c.side, surface: c.surface, line: c.line, text: c.text, muted: c.muted, accent: c.accent, 'on-accent': c.on_accent };
+  for (const [name, value] of Object.entries(names)) {
+    if (/^#[0-9a-f]{6}$/i.test(value || '')) root.setProperty('--' + name, value);
+  }
+  root.setProperty('color-scheme', c.light ? 'light' : 'dark');
+  document.querySelector('meta[name=theme-color]').content = c.side;
+}
+function showCover(t) {
+  $('blank').textContent = t ? (t.album || t.title || '').trim().charAt(0).toUpperCase() : '';
+  const url = t ? t.cover : null;
+  if (url === coverUrl) return;
+  coverUrl = url;
+  const img = $('cover');
+  img.hidden = true;
+  if (url) img.src = withKey(url); else img.removeAttribute('src');
+}
+function render() {
+  const s = state, t = s.track;
+  theme(s.colors);
+  $('title').textContent = t ? t.title : 'Nada tocando';
+  $('artist').textContent = t ? (t.artist || t.album) : 'Escolha uma música abaixo';
+  document.title = t ? t.title + ' · sixhz' : 'sixhz';
+  showCover(t);
+  $('total').textContent = clock(t ? t.duration : 0);
+  $('seek').disabled = !t;
+  const heart = $('heart'), fav = !!(t && t.favorite);
+  heart.disabled = !t;
+  heart.classList.toggle('on', fav);
+  heart.setAttribute('aria-pressed', fav);
+  heart.setAttribute('aria-label', fav ? 'Remover das favoritas' : 'Adicionar às favoritas');
+  setIcon(heart, fav ? paths.heartFull : paths.heart);
+  const play = $('play'), playing = here() ? !audio.paused : s.playing;
+  setIcon(play, playing ? paths.pause : paths.play);
+  play.setAttribute('aria-label', playing ? 'Pausar' : 'Tocar');
+  const listen = $('listen'), out = s.out || {};
+  listen.classList.toggle('on', listening);
+  listen.setAttribute('aria-pressed', listening);
+  $('where').textContent = out.tab && out.tab !== TAB ? 'A música está tocando no ' + out.name : '';
+  const shuffle = $('shuffle');
+  shuffle.classList.toggle('on', s.shuffle);
+  shuffle.setAttribute('aria-pressed', s.shuffle);
+  shuffle.setAttribute('aria-label', s.shuffle ? 'Desligar ordem aleatória' : 'Ordem aleatória');
+  const repeat = $('repeat');
+  repeat.classList.toggle('on', s.repeat !== 'off');
+  setIcon(repeat, s.repeat === 'one' ? paths.repeatOne : paths.repeat);
+  repeat.setAttribute('aria-label', { off: 'Repetir tudo', all: 'Repetir a faixa', one: 'Não repetir' }[s.repeat]);
+  if (Date.now() - volumeHeld > 1500) {
+    $('volume').value = Math.round(s.volume * 100);
+    fill($('volume'));
+  }
+  showQueue(s.next);
+  paintTime();
+}
+function apply(s) {
+  state = s; version = s.v; received = performance.now();
+  follow(s.out);
+  render();
+}
+
+// Playing here: the PC sends orders, each carried out once, and hears what the audio does.
+function follow(out) {
+  if (out && out.tab === TAB) {
+    // Unless the listener turned it off and the PC has not heard yet.
+    if (listening) { confirmed = true; obey(out); }
+    return;
+  }
+  const late = listening && !confirmed && performance.now() - askedAt > 15000;
+  if (!confirmed && !late) return;
+  const back = confirmed;
+  listening = false; confirmed = false;
+  quiet();
+  if (back) toast(out && out.tab ? 'A música foi para outro aparelho' : 'A música voltou para o PC');
+}
+function obey(out) {
+  if (out.n === done) return;
+  done = out.n;
+  if (out.track !== loaded && out.src) {
+    loaded = out.track; seekDone = out.seek; startAt = out.at;
+    audio.src = withKey(out.src) + (out.at > 0 ? '#t=' + out.at.toFixed(2) : '');
+  } else if (out.seek !== seekDone) {
+    seekDone = out.seek;
+    try { audio.currentTime = out.at; } catch (e) {}
+  }
+  loudness(out.volume);
+  if (loaded === null) return;
+  if (out.play) start(); else audio.pause();
+}
+function start() {
+  const p = audio.play();
+  // Without a tap first, a phone may refuse to make sound.
+  if (p && p.then) p.then(() => { $('tap').hidden = true; }, (e) => { if (e && e.name === 'NotAllowedError') $('tap').hidden = false; });
+}
+function quiet() {
+  loaded = null; done = null; seekDone = null; startAt = 0;
+  $('tap').hidden = true;
+  audio.pause();
+  audio.removeAttribute('src');
+  try { audio.load(); } catch (e) {}
+}
+function loudness(v) {
+  // As on the PC, the volume is the cube of the slider. Some phones keep their own.
+  try { audio.volume = Math.pow(Math.min(1, Math.max(0, v)), 3); } catch (e) {}
+}
+// A twentieth of a second of silence, played at the tap so the phone lets the music play later.
+function unlock() {
+  if (!silence) {
+    const n = 400, b = new Uint8Array(44 + n), v = new DataView(b.buffer);
+    const tag = (at, t) => { for (let i = 0; i < 4; i++) b[at + i] = t.charCodeAt(i); };
+    tag(0, 'RIFF'); v.setUint32(4, 36 + n, true); tag(8, 'WAVE'); tag(12, 'fmt ');
+    v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
+    v.setUint32(24, 8000, true); v.setUint32(28, 8000, true); v.setUint16(32, 1, true);
+    v.setUint16(34, 8, true); tag(36, 'data'); v.setUint32(40, n, true); b.fill(128, 44);
+    let text = '';
+    for (let i = 0; i < b.length; i++) text += String.fromCharCode(b[i]);
+    silence = 'data:audio/wav;base64,' + btoa(text);
+  }
+  audio.src = silence;
+  const p = audio.play();
+  if (p && p.catch) p.catch(() => {});
+}
+// The kinds of file this browser plays, so the PC sends the others converted.
+function kinds() {
+  const types = { flac: 'audio/flac', wav: 'audio/wav', mp3: 'audio/mpeg', mp4: 'audio/mp4', ogg: 'audio/ogg; codecs="vorbis"', opus: 'audio/ogg; codecs="opus"' };
+  return Object.keys(types).filter((k) => { try { return audio.canPlayType(types[k]) !== ''; } catch (e) { return false; } }).join(',');
+}
+function report(extra) {
+  if (!here()) return;
+  const url = '/api/heard?tab=' + TAB + '&n=' + loaded + '&at=' + (audio.currentTime || 0).toFixed(2) + extra;
+  fetch(withKey(url), { method: 'POST', headers: { 'X-Sixhz': '1' }, cache: 'no-store' }).catch(() => {});
+}
+/// Changes what is shown at once, before the PC confirms it.
+function local(change) {
+  if (!state) return;
+  state.position = position();
+  received = performance.now();
+  change(state);
+  render();
+}
+function text(cls, value) {
+  const span = document.createElement('span');
+  span.className = cls;
+  span.textContent = value;
+  return span;
+}
+function block(...children) {
+  const span = document.createElement('span');
+  span.className = 'grow';
+  span.append(...children);
+  return span;
+}
+function iconButton(path, label, action) {
+  const b = document.createElement('button');
+  b.className = 'icon';
+  b.setAttribute('aria-label', label);
+  b.title = label;
+  b.innerHTML = svg(path);
+  b.onclick = action;
+  return b;
+}
+function showQueue(list) {
+  const key = JSON.stringify(list);
+  if (key === lastQueue) return;
+  lastQueue = key;
+  const ol = $('queue');
+  ol.replaceChildren();
+  for (const e of list) {
+    const li = document.createElement('li');
+    const b = document.createElement('button');
+    b.className = 'row';
+    b.setAttribute('aria-label', 'Tocar ' + e.title);
+    b.append(block(text('t1', e.title), text('t2', e.artist)));
+    b.onclick = () => send('play?uid=' + e.uid);
+    li.append(b);
+    ol.append(li);
+  }
+  $('empty').hidden = list.length > 0;
+}
+function offline() { if (!stopped) $('offline').hidden = false; }
+function online() { failures = 0; $('offline').hidden = true; }
+function denied() {
+  stopped = true;
+  listening = false;
+  quiet();
+  $('app').hidden = true;
+  $('offline').hidden = true;
+  $('denied').hidden = false;
+}
+function wait(ms) { return new Promise((done) => setTimeout(done, ms)); }
+function kick() { if (controller) { kicked = true; controller.abort(); } }
+let toastTimer = 0;
+function toast(message) {
+  const t = $('toast');
+  t.textContent = message;
+  t.hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { t.hidden = true; }, 2500);
+}
+
+async function poll() {
+  while (!stopped) {
+    controller = new AbortController();
+    // The PC answers within 15 s even with no news; longer means the network is gone.
+    const timer = setTimeout(() => controller.abort(), 20000);
+    try {
+      let url = '/api/state' + (version === null ? '' : '?v=' + version);
+      // Playing here, each request also says where the music is, and that this page is still there.
+      if (listening) url += (version === null ? '?' : '&') + 'tab=' + TAB + (here() ? '&n=' + loaded + '&at=' + (audio.currentTime || 0).toFixed(2) : '');
+      const r = await fetch(withKey(url), { cache: 'no-store', signal: controller.signal });
+      if (r.status === 403) return denied();
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      apply(await r.json());
+      online();
+    } catch (e) {
+      if (!kicked) {
+        offline();
+        await wait(Math.min(5000, 400 * 2 ** failures++));
+      }
+    } finally {
+      clearTimeout(timer);
+      kicked = false;
+    }
+  }
+}
+async function send(path, done) {
+  try {
+    const r = await fetch(withKey('/api/' + path), { method: 'POST', headers: { 'X-Sixhz': '1' }, cache: 'no-store' });
+    if (r.status === 403) return denied();
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    if (done) toast(done);
+  } catch (e) {
+    offline();
+    kick();
+  }
+}
+
+for (const [id, path] of [['previous', paths.previous], ['next', paths.next], ['shuffle', paths.shuffle], ['repeat', paths.repeat], ['heart', paths.heart], ['play', paths.play]]) setIcon($(id), path);
+$('speaker').innerHTML = svg(paths.volume);
+$('lens').innerHTML = svg(paths.search);
+$('phones').innerHTML = svg(paths.phones);
+const img = $('cover');
+img.onload = () => { img.hidden = false; };
+img.onerror = () => { img.hidden = true; };
+
+// The tap is what lets a phone make sound, so the silence starts in it.
+$('listen').onclick = () => {
+  if (listening) {
+    listening = false; confirmed = false;
+    quiet();
+    send('listen?on=0&tab=' + TAB);
+  } else {
+    listening = true; confirmed = false; askedAt = performance.now();
+    unlock();
+    send('listen?on=1&tab=' + TAB + '&can=' + kinds());
+  }
+  if (state) render();
+};
+$('tap').onclick = () => { $('tap').hidden = true; start(); };
+audio.addEventListener('playing', () => { $('tap').hidden = true; report('&playing=1'); if (state) render(); });
+// The end also pauses, and says so itself.
+audio.addEventListener('pause', () => { if (!audio.ended) report('&playing=0'); if (state) render(); });
+audio.addEventListener('seeked', () => report(''));
+audio.addEventListener('ended', () => { report('&end=1'); if (state) render(); });
+audio.addEventListener('error', () => { if (audio.error) report('&error=1'); });
+audio.addEventListener('loadedmetadata', () => {
+  // For browsers that skip the start given in the address.
+  if (here() && startAt > 0 && Math.abs(audio.currentTime - startAt) > 1) { try { audio.currentTime = startAt; } catch (e) {} }
+  startAt = 0;
+});
+// Closing the page gives the music back at once, rather than when the PC stops hearing from it.
+window.addEventListener('pagehide', () => {
+  if (!listening) return;
+  try { fetch(withKey('/api/heard?gone=1&tab=' + TAB), { method: 'POST', headers: { 'X-Sixhz': '1' }, keepalive: true }); } catch (e) {}
+});
+
+$('play').onclick = () => {
+  if (here()) { if (audio.paused) start(); else audio.pause(); render(); return; }
+  local((s) => { s.playing = !s.playing; });
+  send('toggle');
+};
+$('previous').onclick = () => send('previous');
+$('next').onclick = () => send('next');
+$('shuffle').onclick = () => { const on = !(state && state.shuffle); local((s) => { s.shuffle = on; }); send('shuffle?on=' + (on ? 1 : 0)); };
+$('repeat').onclick = () => {
+  const mode = { off: 'all', all: 'one', one: 'off' }[state ? state.repeat : 'off'];
+  local((s) => { s.repeat = mode; });
+  send('repeat?mode=' + mode);
+};
+$('heart').onclick = () => { local((s) => { if (s.track) s.track.favorite = !s.track.favorite; }); send('favorite'); };
+
+const seek = $('seek');
+seek.addEventListener('input', () => { seeking = true; paintTime(); });
+seek.addEventListener('change', () => {
+  const d = state && state.track ? state.track.duration : 0;
+  const to = seek.value / 1000 * d;
+  seeking = false;
+  if (here()) { try { audio.currentTime = to; } catch (e) {} paintTime(); return; }
+  local((s) => { s.position = to; });
+  send('seek?to=' + to.toFixed(2));
+});
+for (const name of ['pointerup', 'pointercancel', 'blur']) seek.addEventListener(name, () => setTimeout(() => { seeking = false; }, 0));
+
+const volume = $('volume');
+let volumeTimer = 0;
+volume.addEventListener('input', () => {
+  volumeHeld = Date.now();
+  fill(volume);
+  if (here()) loudness(volume.value / 100);
+  if (!volumeTimer) volumeTimer = setTimeout(() => { volumeTimer = 0; send('volume?to=' + volume.value / 100); }, 150);
+});
+volume.addEventListener('change', () => { volumeHeld = Date.now(); send('volume?to=' + volume.value / 100); });
+
+const query = $('query');
+let searchTimer = 0, searchSeq = 0;
+query.addEventListener('input', () => { clearTimeout(searchTimer); searchTimer = setTimeout(search, 250); });
+query.addEventListener('keydown', (e) => { if (e.key === 'Enter') query.blur(); });
+async function search() {
+  const q = query.value.trim(), seq = ++searchSeq;
+  if (!q) { $('results').replaceChildren(); return; }
+  try {
+    const r = await fetch(withKey('/api/search?q=' + encodeURIComponent(q)), { cache: 'no-store' });
+    if (r.status === 403) return denied();
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    const found = await r.json();
+    if (seq === searchSeq) results(found);
+  } catch (e) {
+    offline();
+  }
+}
+function thumb(cls, url) {
+  const i = document.createElement('img');
+  i.className = cls;
+  i.alt = '';
+  i.loading = 'lazy';
+  i.src = withKey(url);
+  i.onerror = () => { i.removeAttribute('src'); };
+  return i;
+}
+function results(found) {
+  const box = $('results');
+  box.replaceChildren();
+  if (!found.albums.length && !found.tracks.length) {
+    box.append(text('muted', 'Nada encontrado.'));
+    return;
+  }
+  if (found.albums.length) {
+    const h = document.createElement('h3');
+    h.textContent = 'Álbuns';
+    const row = document.createElement('div');
+    row.className = 'albums';
+    for (const a of found.albums) {
+      const card = document.createElement('div');
+      card.className = 'album';
+      const open = document.createElement('button');
+      open.className = 'open';
+      open.setAttribute('aria-label', 'Tocar ' + a.title);
+      const t1 = text('t1', a.title), t2 = text('t2', a.artist);
+      t1.style.display = t2.style.display = 'block';
+      open.append(thumb('', a.cover), t1, t2);
+      open.onclick = () => send('album?id=' + a.id, 'Tocando ' + a.title);
+      const acts = document.createElement('div');
+      acts.className = 'acts';
+      acts.append(
+        iconButton(paths.playNext, 'Tocar em seguida', () => send('album?how=next&id=' + a.id, 'Vai tocar em seguida')),
+        iconButton(paths.add, 'Adicionar à fila', () => send('album?how=add&id=' + a.id, 'Adicionado à fila')));
+      card.append(open, acts);
+      row.append(card);
+    }
+    box.append(h, row);
+  }
+  if (found.tracks.length) {
+    const h = document.createElement('h3');
+    h.textContent = 'Faixas';
+    const list = document.createElement('ul');
+    list.className = 'list';
+    for (const t of found.tracks) {
+      const li = document.createElement('li');
+      li.className = 'item';
+      const b = document.createElement('button');
+      b.className = 'row';
+      b.setAttribute('aria-label', 'Tocar ' + t.title);
+      b.append(thumb('thumb', t.cover), block(text('t1', t.title), text('t2', [t.artist, t.album].filter(Boolean).join(' · '))));
+      b.onclick = () => send('track?id=' + t.id);
+      li.append(b,
+        iconButton(paths.playNext, 'Tocar em seguida', () => send('track?how=next&id=' + t.id, 'Vai tocar em seguida')),
+        iconButton(paths.add, 'Adicionar à fila', () => send('track?how=add&id=' + t.id, 'Adicionado à fila')));
+      list.append(li);
+    }
+    box.append(h, list);
+  }
+}
+
+// Back from the lock screen or another app: ask at once instead of waiting.
+document.addEventListener('visibilitychange', () => { if (!document.hidden) { version = null; kick(); } });
+window.addEventListener('pageshow', () => { version = null; kick(); });
+window.addEventListener('online', () => { version = null; kick(); });
+setInterval(() => { if (state && !document.hidden) paintTime(); }, 250);
+poll();
+</script>
+</body>
+</html>

@@ -1,0 +1,45 @@
+[package]
+name = "sixhz"
+version = "0.7.0"
+edition = "2024"
+description = "Player de música em alta resolução para Windows"
+license = "GPL-3.0-only"
+publish = false
+
+[dependencies]
+anyhow = "1.0.105"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+# OpenGL, not the default wgpu: that one loads the Vulkan and Direct3D drivers, for twice the memory.
+eframe = { version = "0.38.0", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "glow", "links", "system_fonts"] }
+image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "webp"] }
+keyring = "4.2.0"
+lofty = "0.26.0"
+md5 = "0.8.1"
+# Cast speakers speak TLS; ureq already brings this crate.
+native-tls = "0.2.18"
+qrcode = { version = "0.15.0", default-features = false }
+raw-window-handle = "0.6.2"
+rfd = "0.18.0"
+rustfft = "6.4.1"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.157"
+souvlaki = "0.9.3"
+symphonia = { version = "0.6.1", features = ["all"] }
+ureq = { version = "3.6.0", default-features = false, features = ["native-tls", "json"] }
+walkdir = "2.5.1"
+wasapi = "0.28.0"
+windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock", "Win32_Security", "Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_Pipes", "Win32_System_Threading", "Win32_UI_HiDpi", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+
+[dev-dependencies]
+egui_kittest = { version = "0.38.0", features = ["eframe", "wgpu"] }
+
+# Decoding and scaling images without optimisation is too slow to develop with.
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.release]
+lto = "thin"
+strip = true
+
+[build-dependencies]
+winresource = "0.1.34"

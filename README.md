@@ -1,0 +1,143 @@
+# sixhz
+
+<img src="assets/sixhz.png" width="96" alt="Logo do sixhz: uma onda e as suas seis amostras">
+
+Player de música em alta resolução para Windows e Android, leve e escrito em Rust. Toca os arquivos que você tem no computador e no celular.
+
+## O que faz
+
+- Toca FLAC, ALAC, WAV, AIFF, MP3, AAC e Ogg Vorbis.
+- Botões de anterior, tocar/pausar e próxima na miniatura da barra de tarefas.
+- Modo exclusivo (WASAPI): o áudio vai direto ao DAC, na resolução original de cada faixa.
+- Taxa de saída: se o dispositivo não aceita a taxa de uma faixa no modo exclusivo, o sixhz converte com alta qualidade para a melhor que ele aceita. Também dá para escolher sempre uma taxa.
+- Passa de uma faixa para outra sem pausa, quando as duas têm o mesmo formato.
+- Mostra o caminho real do som e só diz "bit-perfect" quando nada é alterado.
+- Medidor de nível (pico e RMS) nos detalhes da qualidade e, se quiser, ao lado do volume.
+- Biblioteca por álbum, artista e faixa, com busca que ignora acentos. Cada nome numa faixa com convidados tem sua própria página, com as participações.
+- Mostra a faixa dinâmica (DR) dos álbuns e os detalhes técnicos de cada arquivo.
+- Fila, ordem aleatória, repetição, favoritas, playlists e histórico. Ao abrir, a fila volta pausada no ponto em que parou.
+- Retrospectiva: minutos ouvidos, músicas, artistas e álbuns mais tocados e as horas em que você mais ouve, por mês, por ano ou desde o começo.
+- Mesma vibe: escolha uma música e veja as que soam parecido na sua biblioteca. A análise do som é feita no seu computador, uma vez por música.
+- Continua sozinho: quando a fila está acabando, entram músicas na vibe da última que você escolheu. Dá para desligar em Ajustes.
+- Letra sincronizada: a linha cantada fica em destaque e um clique leva até ela.
+- Timer para dormir: para a música depois de um tempo ou no fim da música ou do álbum.
+- Mini player sempre à frente das outras janelas, compacto ou com a capa grande (Ctrl+Shift+M).
+- Equalizador de 10 faixas, com predefinições, e balanço entre esquerda e direita. Desligado e no centro, o som não é alterado.
+- Equalizador paramétrico: importe o ParametricEQ.txt do AutoEQ para o seu fone e ajuste cada filtro.
+- Crossfeed para fones: mistura um pouco de cada lado no outro, como em caixas de som.
+- Volume igual entre faixas (ReplayGain), por faixa, por álbum ou automático. Sem etiquetas, o volume de cada música é medido no seu computador, uma vez.
+- Oito temas de cores, em Ajustes.
+- Teclas de mídia do teclado e painel de mídia do Windows.
+- Controle pelo celular: qualquer navegador no mesmo Wi-Fi troca a música, sem instalar nada, e pode também tocá-la no próprio aparelho.
+- Toca nas caixas Google Home, Nest e outras com Google Cast, pela rede.
+- Abre músicas pelo Explorador de Arquivos ou arrastadas para a janela.
+- Desfazer, reordenar a fila e as playlists arrastando, ordenar listas por coluna e atalhos de teclado (F1 mostra todos).
+- Cópia diária das playlists e favoritas, e músicas que mudam de pasta continuam nelas.
+- Organiza músicas novas em pastas de artista e álbum, com revisão antes, repetidas na Lixeira e Desfazer.
+- Discord: mostra no perfil “Ouvindo” com música, artista, capa e tempo restante. Vem desligado.
+
+O que mudou em cada versão está em [CHANGELOG.md](CHANGELOG.md).
+
+## Controle pelo celular
+
+Em Ajustes, marque "Controlar o sixhz pelo celular" e aponte a câmera do celular para o código. O celular precisa estar no mesmo Wi-Fi. Na primeira vez, o Windows pergunta se o sixhz pode usar a rede: permita em redes privadas.
+
+- Sem câmera, abra o endereço mostrado (por exemplo http://192.168.0.10:6600) e digite o código de 6 dígitos que aparece ao lado do QR.
+- Vem desligado. Ligado, só aceita aparelhos da rede local que leram o QR ou digitaram o código. Depois de 5 códigos errados, cada nova tentativa espera mais, de 30 segundos até 10 minutos.
+- "Trocar código" troca o QR e o código de 6 dígitos e desconecta todos os aparelhos que já tinham entrado.
+- "Ouvir neste aparelho", na página, faz a música tocar no celular em vez do PC, como numa caixa, seguindo a fila. O que o navegador não toca (por exemplo hi-res acima de 48 kHz) vai convertido para WAV de 16 bits. Desligar, ou fechar a página, devolve a música ao PC.
+- A página não usa nada da internet: tudo vem do sixhz, no seu computador.
+
+## Android
+
+O sixhz para Android (Android 8 ou mais novo, processador de 64 bits ARM) toca as músicas das pastas Música e Download do celular e, pelo Wi-Fi, as da biblioteca do PC.
+
+- No PC, ligue "Controlar o sixhz pelo celular" em Ajustes. No celular, abra "No PC", toque em "Procurar PCs na rede" ou digite o endereço mostrado no PC, e digite o mesmo código de 6 dígitos. O PC manda cada arquivo como está, e o celular o decodifica.
+- O som passa pelo mesmo equalizador, balanço, crossfeed e volume igual do PC. Não há modo exclusivo: o mixer do Android pode reamostrar o som, e o caminho do som, no player, mostra isso.
+- Com a tela desligada a música continua, com os controles na notificação e na tela de bloqueio. Uma ligação ou outro app pausa a música, e tirar o fone também.
+- Para gerar o APK, sem Gradle: `android\build.ps1`. Precisa do JDK, do SDK e do NDK em `%USERPROFILE%\android-tools`, e da chave `sixhz.keystore`, a mesma em todas as versões. Gera `dist\sixhz-<versão>-android-arm64.apk`.
+
+## Caixas na rede
+
+Em Ajustes, em "Saída de áudio", o grupo "Caixas na rede" lista os Google Home, Nest, Chromecast e grupos de caixas da sua rede. Escolha uma e a música continua nela, do mesmo ponto; escolha uma saída do PC para trazer de volta. A caixa e o PC precisam estar na mesma rede.
+
+- A caixa busca as músicas no sixhz, por um endereço que só vale para as últimas faixas. Na primeira vez, o Windows pode perguntar se o sixhz pode usar a rede: permita em redes privadas, ou a caixa não consegue buscar o som.
+- FLAC e WAV até 24 bits / 96 kHz, MP3, AAC e Ogg vão como estão. ALAC, AIFF e arquivos acima de 96 kHz são convertidos antes para WAV de até 96 kHz.
+- Na caixa, o equalizador, o balanço e o bit-perfect não valem, e o volume é o dela. Entre uma faixa e outra há uma pequena pausa.
+- Se a conexão cair, a música pausa e o sixhz avisa.
+
+## Conta Qobuz
+
+A página **Conta Qobuz** faz o login com um `app_id` emitido pelo Qobuz em seu nome. O programa não traz nenhum, porque os [termos da API](https://static.qobuz.com/apps/api/QobuzAPI-TermsofUse.pdf) proíbem compartilhá-lo. O pedido é feito por e-mail a api@qobuz.com.
+
+Com a conta conectada, a página mostra seus álbuns, faixas e artistas favoritos. A lista fica só na memória, e um clique abre o álbum no site do Qobuz.
+
+- Os testes automáticos usam um servidor simulado, não o Qobuz.
+- A documentação oficial não está pública. O pedido segue a descrição do catálogo independente [apis.io](https://apis.io/providers/qobuz/).
+- O catálogo do Qobuz ainda não toca no sixhz. Para isso, falta a documentação oficial, que deve vir com a credencial.
+- A senha não é guardada. A sessão fica no Gerenciador de Credenciais do Windows.
+
+This application uses the Qobuz API but is not certified by Qobuz.
+
+## Compilar
+
+Precisa do Rust e das ferramentas de C++ do Visual Studio.
+
+```powershell
+cargo run --release
+```
+
+Se o linker mostrar o erro LNK1104, o caminho da pasta é longo demais. Mova o projeto para uma pasta de caminho curto.
+
+Para gerar a versão para distribuir (testes, licenças, executável sem dependências e o zip em `dist`):
+
+```powershell
+.\release.ps1
+```
+
+## Testes
+
+```powershell
+cargo test
+```
+
+Os testes de formatos usam o `ffmpeg` e são pulados só se ele não estiver instalado. Os que usam a interface e a placa de som estão descritos em `src/ui_tests.rs`; `tools/demo.ps1` gera as músicas de exemplo que eles usam.
+
+## Onde ficam os dados
+
+Ajustes, playlists, a fila, o índice da biblioteca e o que você ouviu (`listens.jsonl`) ficam em `.sixhz`, na sua pasta de usuário, com cópias diárias dos ajustes em `backup` e os erros em `sixhz.log`. Nada disso sai do computador, a não ser o que o controle pelo celular mostra aos aparelhos da sua rede e as músicas que você manda tocar numa caixa ou no celular. Para a internet só vai o que você liga em Ajustes: a música que está tocando, para o Discord; a busca da capa dela, no Deezer ou na Apple Music; e o título e o artista, para buscar a letra em lrclib.net. Só uma janela do sixhz abre por vez; abrir de novo traz a que já existe para a frente. O programa não altera os arquivos de música.
+
+## Código
+
+| Arquivo | Conteúdo |
+| --- | --- |
+| `source.rs` | De onde vem a música; um serviço novo implementa `MusicSource` |
+| `qobuz.rs` | Login e favoritas do Qobuz |
+| `decode.rs` | Áudio codificado para PCM |
+| `eq.rs`, `eq_page.rs` | Equalizador e balanço, e a página deles |
+| `output.rs` | PCM para o dispositivo, por WASAPI (no Android, por AAudio) |
+| `signal.rs` | O caminho do som na tela |
+| `player.rs` | Controles e threads de áudio |
+| `queue.rs` | Fila, ordem aleatória e repetição |
+| `library.rs` | Leitura das pastas, álbuns e busca |
+| `listens.rs` | O que foi ouvido e as contas da retrospectiva |
+| `recap.rs` | A página da retrospectiva |
+| `theme.rs` | As cores de cada tema |
+| `sound.rs` | Análise do som e músicas parecidas |
+| `vibe.rs` | A página "Mesma vibe" |
+| `store.rs`, `files.rs` | Gravação dos dados, cópias e reparo |
+| `log.rs` | O registro de erros |
+| `covers.rs` | Capas |
+| `open.rs` | Músicas abertas pelo Explorador ou arrastadas |
+| `remote.rs`, `remote.html` | Controle pelo celular |
+| `link.rs`, `client.rs` | O que o app do Android e o PC dizem um ao outro, e o lado do celular |
+| `android/` | O app para Android: as telas, a saída AAudio, a ponte com o Java e o serviço que toca com a tela desligada |
+| `cast.rs`, `cast_media.rs` | Caixas Google Cast: busca na rede, controle e o servidor das músicas |
+| `window.rs` | Tamanho e lugar da janela |
+| `app.rs`, `pages.rs`, `widgets.rs` | Interface |
+
+## Licença
+
+O sixhz é software livre, sob a [GPL-3.0](LICENSE): você pode usar, estudar, mudar e distribuir, e quem distribuir uma versão modificada precisa abrir o código dela sob a mesma licença. Vem sem garantia. Os componentes de outros autores e as licenças deles estão em [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt) e, no Android, em [android/THIRD-PARTY-NOTICES.txt](android/THIRD-PARTY-NOTICES.txt).
+
+Qobuz, Discord, Deezer, Apple Music, Google Cast e os outros nomes citados são marcas dos seus donos, que não têm ligação com este projeto.

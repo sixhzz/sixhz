@@ -1,0 +1,15 @@
+# Build output. The programs go in the releases, not in the code.
+target/
+/dist/
+/android/build/
+*.exe
+*.apk
+*.idsig
+
+# The key that signs the Android app, and its password. Never in the repository.
+*.keystore
+*.jks
+*keystore*.txt
+
+# Data and logs of the app.
+*.log

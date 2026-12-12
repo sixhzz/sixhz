@@ -1,0 +1,41 @@
+[package]
+name = "sixhz-android"
+version = "0.7.2"
+edition = "2024"
+description = "Player de música em alta resolução para Android"
+license = "GPL-3.0-only"
+publish = false
+
+# Its own package, apart from the Windows one: the Windows executable keeps its dependencies, and
+# the code both share is compiled here from ../src.
+[workspace]
+
+[lib]
+name = "sixhz"
+path = "src/lib.rs"
+crate-type = ["cdylib"]
+
+# Built only for aarch64-linux-android, with android\build.ps1. android-activity, jni, libc and ndk
+# are the only crates that the Windows app does not have, and eframe already brings them all.
+[dependencies]
+android-activity = { version = "0.6.1", features = ["native-activity"] }
+anyhow = "1.0.105"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+# OpenGL ES, as on Windows; no accessibility bridge or clipboard, which would only add weight here.
+eframe = { version = "0.38.0", default-features = false, features = ["android-native-activity", "default_fonts", "glow"] }
+image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "webp"] }
+jni = "0.22.4"
+libc = "0.2"
+lofty = "0.26.0"
+# AAudio, which android-activity already brings this crate for.
+ndk = { version = "0.9.0", features = ["audio", "api-level-26"] }
+rustfft = "6.4.1"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.157"
+symphonia = { version = "0.6.1", features = ["all"] }
+walkdir = "2.5.1"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+strip = true

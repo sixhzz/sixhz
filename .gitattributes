@@ -1,0 +1,4 @@
+# The formatter and the licence check compare whole files, so line ends are the same everywhere.
+* text=auto eol=lf
+*.png binary
+*.ico binary

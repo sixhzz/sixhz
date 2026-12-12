@@ -1,0 +1,665 @@
+//! The phone's app: its state, what it does on each frame, and the frame of the screens: the
+//! page, the bar of what plays and the tabs, inside the bars of the system.
+//!
+//! While no screen is drawn, as with the screen off, the keeper thread of [`crate::bridge`] goes on
+//! saving the queue and telling the lock screen what plays.
+
+use crate::bridge::{self, Permission};
+use crate::client::{self, Pc, PcFiles};
+use crate::covers::Covers;
+use crate::eq::Equalizer;
+use crate::library::{self, Library, ScanEvent, Track};
+use crate::link::{self, Here, Listing};
+use crate::loudness::{Leveling, Levels};
+use crate::player::Player;
+use crate::sleep::Sleep;
+use crate::source::{LocalFiles, Sources, TrackId};
+use crate::store::{Settings, Store};
+use crate::widgets::*;
+use eframe::egui::{self, Context, Key};
+use std::net::{Ipv4Addr, SocketAddr};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Tab {
+    Home,
+    Search,
+    Pc,
+    Settings,
+}
+
+/// Which library a page shows.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Shelf {
+    Phone,
+    Pc,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Section {
+    Albums,
+    Artists,
+    Tracks,
+}
+
+/// A page opened over the first page of a tab.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Page {
+    Album(Shelf, usize),
+    Artist(Shelf, usize),
+    Equalizer,
+    Notices,
+}
+
+/// What covers the screen from below.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Sheet {
+    Player,
+    Queue,
+    Path,
+    Sleep,
+}
+
+/// Which field the keypad of the PC page types into.
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
+pub enum Field {
+    #[default]
+    Address,
+    Code,
+}
+
+/// Finding the PC, pairing with it and reading its library.
+#[derive(Default)]
+pub struct PcLink {
+    pub address: String,
+    pub code: String,
+    pub field: Field,
+    pub found: Vec<(SocketAddr, Here)>,
+    pub finding: Option<Receiver<Vec<(SocketAddr, Here)>>>,
+    pub pairing: Option<Receiver<anyhow::Result<Pc>>>,
+    pub loading: Option<Receiver<anyhow::Result<Listing>>>,
+    pub error: Option<String>,
+    /// Its library was asked for since the app opened.
+    pub asked: bool,
+}
+
+pub struct App {
+    pub player: Arc<Player>,
+    pub sleep: Sleep,
+    pub settings: Settings,
+    store: Store,
+    pub lib: Arc<Library>,
+    pub pc_lib: Arc<Library>,
+    pc_files: PcFiles,
+    covers: Covers,
+    levels: Levels,
+    levels_sent: u64,
+    scan: Option<Receiver<ScanEvent>>,
+    pub scanned: usize,
+    library_unsaved: bool,
+    pub tab: Tab,
+    /// Opened over the first page of the tab, the newest last.
+    pub pages: Vec<Page>,
+    pub sheet: Option<Sheet>,
+    pub sections: [Section; 2],
+    pub search: String,
+    pub link: PcLink,
+    /// Where the seek bar is being dragged to.
+    pub seeking: Option<f64>,
+    toast: Option<(String, Instant)>,
+    dirty: Option<Instant>,
+    answers: u64,
+    /// What the bars of the system cover, in points, and when that was asked.
+    insets: ([f32; 4], Option<Instant>),
+    /// The saved queue waits for the library, which is read again on the first start.
+    held: bool,
+}
+
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// The shared folders where Android keeps music and downloads, on the phone and on a memory card.
+fn music_folders() -> Vec<PathBuf> {
+    let mut roots = vec![PathBuf::from("/storage/emulated/0")];
+    if let Ok(cards) = std::fs::read_dir("/storage") {
+        for card in cards.flatten() {
+            let name = card.file_name();
+            if name != "emulated" && name != "self" {
+                roots.push(card.path());
+            }
+        }
+    }
+    let inside = |root: &PathBuf| ["Music", "Download"].map(|f| root.join(f));
+    roots
+        .iter()
+        .flat_map(inside)
+        .filter(|f| f.is_dir())
+        .collect()
+}
+
+/// Bigger text and controls than on the PC, for a finger and a small screen.
+pub fn look(ctx: &Context) {
+    install_theme(ctx);
+    bridge::bars(theme().light);
+    ctx.all_styles_mut(|style| {
+        for (text, font) in [
+            (egui::TextStyle::Body, body(16.0)),
+            (egui::TextStyle::Button, body(16.0)),
+            (egui::TextStyle::Small, body(13.0)),
+            (egui::TextStyle::Heading, serif(28.0)),
+        ] {
+            style.text_styles.insert(text, font);
+        }
+        style.spacing.interact_size.y = 44.0;
+        style.spacing.button_padding = egui::vec2(16.0, 12.0);
+        style.spacing.slider_width = 220.0;
+        style.spacing.scroll.bar_width = 6.0;
+    });
+}
+
+impl App {
+    pub fn new(cc: &eframe::CreationContext<'_>, dir: PathBuf) -> App {
+        let ctx = &cc.egui_ctx;
+        let mut store = Store::open(dir);
+        let settings = store.settings();
+        crate::theme::choose(&settings.theme);
+        install_fonts(ctx);
+        look(ctx);
+        let pc_files = PcFiles::default();
+        *pc_files.0.write().unwrap_or_else(|e| e.into_inner()) = settings.pc.clone();
+        let sources = Sources::new(vec![Box::new(LocalFiles), Box::new(pc_files.clone())]);
+        let player = Arc::new(Player::new(sources.clone()));
+        player.set_equalizer(settings.equalizer.clone());
+        let data = store.dir().to_path_buf();
+        let (work, measures) = crate::analysis::start(ctx, sources.clone(), data.clone());
+        let lib = Arc::new(Library::new(store.tracks()));
+        let pc_lib = Arc::new(Library::new(store.pc_tracks()));
+        let saved = store.queue();
+        player.restore(&saved, |id| {
+            lib.track(id).or_else(|| pc_lib.track(id)).cloned()
+        });
+        let held = player.entries().is_empty() && !saved.tracks.is_empty();
+        bridge::keep(player.clone(), sources.clone(), data, saved, ctx);
+        let mut app = App {
+            player,
+            sleep: Sleep::default(),
+            store,
+            lib,
+            pc_lib,
+            pc_files,
+            covers: Covers::new(ctx, sources),
+            levels: Levels::new((work, measures.loudness)),
+            levels_sent: 0,
+            scan: None,
+            scanned: 0,
+            library_unsaved: false,
+            tab: Tab::Home,
+            pages: Vec::new(),
+            sheet: None,
+            sections: [Section::Albums; 2],
+            search: String::new(),
+            link: PcLink::default(),
+            seeking: None,
+            toast: None,
+            dirty: None,
+            answers: bridge::answers(),
+            insets: ([0.0; 4], None),
+            held,
+            settings,
+        };
+        app.follow_levels();
+        app.start_scan();
+        app
+    }
+
+    pub fn library(&self, shelf: Shelf) -> &Arc<Library> {
+        match shelf {
+            Shelf::Phone => &self.lib,
+            Shelf::Pc => &self.pc_lib,
+        }
+    }
+
+    pub fn scanning(&self) -> bool {
+        self.scan.is_some()
+    }
+
+    /// Reads the music folders again, if the app may.
+    pub fn start_scan(&mut self) {
+        if self.scan.is_some() || !bridge::has(Permission::Music) {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        let known = self.lib.files();
+        self.scanned = 0;
+        self.scan = Some(rx);
+        std::thread::spawn(move || library::scan(&music_folders(), known, now(), &tx));
+    }
+
+    fn finish_scan(&mut self, tracks: Vec<Track>) {
+        self.scan = None;
+        if !self.lib.is_made_of(&tracks) {
+            self.lib = Arc::new(Library::new(tracks));
+            self.covers.clear();
+            self.library_unsaved = true;
+            self.pages
+                .retain(|p| !matches!(p, Page::Album(Shelf::Phone, _)));
+            self.pages
+                .retain(|p| !matches!(p, Page::Artist(Shelf::Phone, _)));
+            self.follow_levels();
+        }
+        if self.held && !self.lib.tracks.is_empty() {
+            self.held = false;
+            let saved = self.store.queue();
+            let (lib, pc) = (self.lib.clone(), self.pc_lib.clone());
+            if self.player.entries().is_empty() {
+                self.player
+                    .restore(&saved, |id| lib.track(id).or_else(|| pc.track(id)).cloned());
+            }
+        }
+        if self.library_unsaved {
+            let result = self.store.save_tracks(&self.lib.files());
+            self.library_unsaved = result.is_err();
+            if let Err(e) = result {
+                self.notify(format!("Não foi possível salvar a biblioteca: {e}"));
+            }
+        }
+    }
+
+    pub fn notify(&mut self, text: impl Into<String>) {
+        self.toast = Some((text.into(), Instant::now()));
+    }
+
+    pub fn changed(&mut self) {
+        self.dirty.get_or_insert_with(Instant::now);
+    }
+
+    fn save(&mut self) {
+        self.dirty = None;
+        if let Err(e) = self.store.save_settings(&self.settings) {
+            crate::log::write(&format!("could not save the settings: {e}"));
+            self.notify(format!("Não foi possível salvar seus ajustes: {e}"));
+        }
+    }
+
+    pub fn set_equalizer(&mut self, equalizer: Equalizer) {
+        self.settings.equalizer = equalizer.clone();
+        self.player.set_equalizer(equalizer);
+        self.changed();
+    }
+
+    pub fn set_leveling(&mut self, leveling: Leveling) {
+        self.settings.leveling = leveling;
+        self.levels_sent = u64::MAX;
+        self.follow_levels();
+        self.changed();
+    }
+
+    pub fn set_theme(&mut self, ctx: &Context, id: &str) {
+        crate::theme::choose(id);
+        self.settings.theme = id.to_string();
+        look(ctx);
+        self.changed();
+    }
+
+    /// Measures loudness only for someone who wants it evened out.
+    fn follow_levels(&mut self) {
+        if self.settings.leveling != Leveling::Off {
+            self.levels.follow(&self.lib);
+        }
+    }
+
+    fn send_levels(&mut self) {
+        if self.levels.version() == self.levels_sent {
+            return;
+        }
+        self.levels_sent = self.levels.version();
+        let table = match self.settings.leveling {
+            Leveling::Off => Default::default(),
+            _ => Arc::new(self.levels.table(&self.lib)),
+        };
+        self.player.set_leveling(self.settings.leveling, table);
+    }
+
+    pub fn play(&mut self, tracks: Vec<Arc<Track>>, start: usize) {
+        self.player.play(tracks, start);
+    }
+
+    /// The cover of `key`, or the blank one with the title while it loads.
+    pub fn cover(
+        &mut self,
+        ui: &egui::Ui,
+        rect: egui::Rect,
+        radius: f32,
+        key: &TrackId,
+        title: &str,
+    ) {
+        match self.covers.get(key) {
+            Some(texture) => {
+                egui::Image::new(&texture)
+                    .corner_radius(radius)
+                    .paint_at(ui, rect);
+            }
+            None => blank_cover(ui.painter(), rect, radius, title),
+        }
+    }
+
+    /// Looks for PCs on the network, by broadcast.
+    pub fn find_pcs(&mut self) {
+        let (tx, rx) = mpsc::channel();
+        self.link.finding = Some(rx);
+        self.link.error = None;
+        std::thread::spawn(move || {
+            let everyone = SocketAddr::from((Ipv4Addr::BROADCAST, link::PORT));
+            let found = client::find(everyone, Duration::from_millis(1500)).unwrap_or_default();
+            let _ = tx.send(found);
+        });
+    }
+
+    pub fn pair(&mut self) {
+        let Some(address) = client::address(&self.link.address) else {
+            self.link.error = Some("Esse endereço não parece certo".into());
+            return;
+        };
+        let code = self.link.code.clone();
+        let name = (self.link.found.iter())
+            .find(|f| f.0 == address)
+            .map_or_else(|| "PC".into(), |f| f.1.name.clone());
+        let (tx, rx) = mpsc::channel();
+        self.link.pairing = Some(rx);
+        self.link.error = None;
+        std::thread::spawn(move || {
+            let paired = client::pair(address, &code).map(|key| Pc {
+                address: address.to_string(),
+                key,
+                name,
+            });
+            let _ = tx.send(paired);
+        });
+    }
+
+    /// Reads the PC's library again.
+    pub fn load_pc(&mut self) {
+        let Some(pc) = self.settings.pc.clone() else {
+            return;
+        };
+        let (tx, rx) = mpsc::channel();
+        self.link.loading = Some(rx);
+        self.link.asked = true;
+        self.link.error = None;
+        std::thread::spawn(move || {
+            let _ = tx.send(pc.library());
+        });
+    }
+
+    /// Forgets the PC and its library. Its tracks leave the queue.
+    pub fn forget_pc(&mut self) {
+        self.settings.pc = None;
+        *self.pc_files.0.write().unwrap_or_else(|e| e.into_inner()) = None;
+        self.pc_lib = Arc::new(Library::default());
+        let _ = self.store.save_pc_tracks(&[]);
+        self.pages
+            .retain(|p| !matches!(p, Page::Album(Shelf::Pc, _) | Page::Artist(Shelf::Pc, _)));
+        for entry in self.player.entries() {
+            if entry.track.id.as_str().starts_with(client::PREFIX) {
+                self.player.remove(entry.uid);
+            }
+        }
+        self.link = PcLink::default();
+        self.changed();
+    }
+
+    fn follow_link(&mut self) {
+        if let Some(rx) = &self.link.finding {
+            match rx.try_recv() {
+                Ok(found) => {
+                    if let [(address, _)] = found.as_slice() {
+                        self.link.address = address.to_string();
+                        self.link.field = Field::Code;
+                    }
+                    self.link.found = found;
+                    self.link.finding = None;
+                }
+                Err(TryRecvError::Disconnected) => self.link.finding = None,
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+        if let Some(rx) = &self.link.pairing {
+            match rx.try_recv() {
+                Ok(Ok(pc)) => {
+                    self.link.pairing = None;
+                    *self.pc_files.0.write().unwrap_or_else(|e| e.into_inner()) = Some(pc.clone());
+                    self.settings.pc = Some(pc);
+                    self.link.code.clear();
+                    self.changed();
+                    self.load_pc();
+                }
+                Ok(Err(e)) => {
+                    self.link.pairing = None;
+                    self.link.error = Some(e.to_string());
+                }
+                Err(TryRecvError::Disconnected) => self.link.pairing = None,
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+        if let Some(rx) = &self.link.loading {
+            match rx.try_recv() {
+                Ok(Ok(listing)) => {
+                    self.link.loading = None;
+                    self.got_pc_library(listing);
+                }
+                Ok(Err(e)) => {
+                    self.link.loading = None;
+                    self.link.error = Some(e.to_string());
+                }
+                Err(TryRecvError::Disconnected) => self.link.loading = None,
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+    }
+
+    fn got_pc_library(&mut self, listing: Listing) {
+        if let Some(pc) = &mut self.settings.pc
+            && pc.name != listing.name
+        {
+            pc.name = listing.name.clone();
+            self.changed();
+        }
+        let tracks = client::tracks(listing);
+        if self.pc_lib.is_made_of(&tracks) {
+            return;
+        }
+        self.pc_lib = Arc::new(Library::new(tracks));
+        self.covers.clear();
+        self.pages
+            .retain(|p| !matches!(p, Page::Album(Shelf::Pc, _) | Page::Artist(Shelf::Pc, _)));
+        // The queue keeps the tracks it has; their files are still asked for by token.
+        if let Err(e) = self.store.save_pc_tracks(&self.pc_lib.files()) {
+            crate::log::write(&format!("could not keep the library of the PC: {e}"));
+        }
+    }
+
+    /// Everything that happens on each frame.
+    fn tick(&mut self, ctx: &Context) {
+        if let Some(rx) = &self.scan {
+            let mut done = None;
+            let ended = loop {
+                match rx.try_recv() {
+                    Ok(ScanEvent::Progress(n)) => self.scanned = n,
+                    Ok(ScanEvent::Done { tracks, .. }) => done = Some(tracks),
+                    Err(TryRecvError::Empty) => break false,
+                    Err(TryRecvError::Disconnected) => break true,
+                }
+            };
+            match done {
+                Some(tracks) => self.finish_scan(tracks),
+                None if ended => {
+                    self.scan = None;
+                    self.notify(
+                        "A leitura das suas músicas parou no meio. Tente de novo em Ajustes.",
+                    );
+                }
+                None => ctx.request_repaint_after(Duration::from_millis(200)),
+            }
+        }
+        // A permission was answered: there may be music to read now.
+        if bridge::answers() != self.answers {
+            self.answers = bridge::answers();
+            self.start_scan();
+        }
+        if self.tab == Tab::Pc && self.settings.pc.is_some() && !self.link.asked {
+            self.load_pc();
+        }
+        self.follow_link();
+        if self.link.finding.is_some() || self.link.pairing.is_some() || self.link.loading.is_some()
+        {
+            ctx.request_repaint_after(Duration::from_millis(150));
+        }
+        if let Some(error) = self.player.take_error() {
+            crate::log::write(&format!("could not play {error}"));
+            self.notify(error);
+        }
+        if let Some(text) = crate::sleep::tick(self, ctx) {
+            self.notify(text);
+        }
+        bridge::stop_at(self.sleep.fade_end());
+        if self.levels.update()
+            && let Some(saved) = self.levels.save()
+            && self.store.save_loudness(&saved).is_ok()
+        {
+            self.levels.saved();
+        }
+        self.send_levels();
+        if self
+            .dirty
+            .is_some_and(|t| t.elapsed() > Duration::from_secs(1))
+        {
+            self.save();
+        } else if self.dirty.is_some() {
+            ctx.request_repaint_after(Duration::from_secs(1));
+        }
+        if self.player.is_playing() {
+            ctx.request_repaint_after(Duration::from_millis(250));
+        }
+    }
+
+    /// The bars of the system, asked again now and then: they move with the keyboard.
+    fn insets(&mut self, ctx: &Context) -> [f32; 4] {
+        let stale = self
+            .insets
+            .1
+            .is_none_or(|t| t.elapsed() > Duration::from_secs(1));
+        if stale {
+            let ppp = ctx.pixels_per_point();
+            self.insets = (
+                bridge::insets().map(|px| px as f32 / ppp),
+                Some(Instant::now()),
+            );
+        }
+        self.insets.0
+    }
+
+    /// The back button: the sheet, the page, the first tab, then the home screen.
+    fn back_key(&mut self, ctx: &Context) {
+        if !ctx.input(|i| i.key_pressed(Key::BrowserBack)) {
+            return;
+        }
+        if self.sheet.take().is_some() || self.pages.pop().is_some() {
+            return;
+        }
+        if self.tab != Tab::Home {
+            self.tab = Tab::Home;
+        } else {
+            bridge::home();
+        }
+    }
+
+    pub fn go(&mut self, tab: Tab) {
+        if self.tab == tab {
+            self.pages.clear();
+        }
+        self.tab = tab;
+    }
+
+    fn toast(&mut self, ctx: &Context, bottom: f32) {
+        let Some((text, at)) = &self.toast else {
+            return;
+        };
+        if at.elapsed() > Duration::from_secs(4) {
+            self.toast = None;
+            return;
+        }
+        ctx.request_repaint_after(Duration::from_millis(500));
+        let text = text.clone();
+        egui::Area::new(egui::Id::unique("toast"))
+            .order(egui::Order::Tooltip)
+            .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -bottom - 12.0))
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(theme().text)
+                    .corner_radius(10)
+                    .inner_margin(egui::Margin::symmetric(16, 12))
+                    .show(ui, |ui| {
+                        ui.set_max_width(ctx.content_rect().width() - 48.0);
+                        let text = egui::RichText::new(text).color(theme().side).size(15.0);
+                        ui.add(egui::Label::new(text).wrap());
+                    });
+            });
+    }
+}
+
+impl eframe::App for App {
+    fn logic(&mut self, ctx: &Context, _: &mut eframe::Frame) {
+        self.tick(ctx);
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        self.covers.update(&ctx);
+        self.back_key(&ctx);
+        let [left, top, right, bottom] = self.insets(&ctx);
+        let plain = |fill, margin: egui::Margin| egui::Frame::new().fill(fill).inner_margin(margin);
+        let side = |y: f32| egui::Margin {
+            left: left as i8,
+            right: right as i8,
+            top: 0,
+            bottom: y as i8,
+        };
+        egui::Panel::bottom("tabs")
+            .exact_size(crate::pages::TABS + bottom)
+            .show_separator_line(false)
+            .frame(plain(theme().side, side(bottom)))
+            .show(ui, |ui| crate::pages::tabs(self, ui));
+        if self.player.current().is_some() {
+            egui::Panel::bottom("now")
+                .exact_size(crate::pages::NOW)
+                .show_separator_line(false)
+                .frame(plain(theme().side, side(0.0)))
+                .show(ui, |ui| crate::pages::now_bar(self, ui));
+        }
+        let margin = egui::Margin {
+            left: (left + 16.0) as i8,
+            right: (right + 16.0) as i8,
+            top: (top + 8.0) as i8,
+            bottom: 0,
+        };
+        egui::CentralPanel::no_frame()
+            .frame(plain(theme().bg, margin))
+            .show(ui, |ui| crate::pages::page(self, ui));
+        if let Some(sheet) = self.sheet {
+            crate::pages::sheet(self, &ctx, sheet, [left, top, right, bottom]);
+        }
+        self.toast(&ctx, bottom + crate::pages::TABS + crate::pages::NOW);
+    }
+
+    fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
+        if self.dirty.is_some() {
+            self.save();
+        }
+    }
+}

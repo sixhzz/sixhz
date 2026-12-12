@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Made by assets/make-icon.mjs, with the wave in the part no launcher cuts away. -->
+<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+    <background android:drawable="@mipmap/ic_launcher_back" />
+    <foreground android:drawable="@mipmap/ic_launcher_front" />
+</adaptive-icon>

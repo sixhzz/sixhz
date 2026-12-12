@@ -1,0 +1,361 @@
+//! The bridge to the Java part of the app, in `android/java`: the activity, which asks for the
+//! permissions and knows the bars of the system, and a foreground service with a media session,
+//! which keeps the music going with the screen off and puts its controls on the lock screen and in
+//! the notification. It also pauses for calls and when headphones are unplugged.
+//!
+//! Java calls in through the `Java_app_sixhz_Bridge_*` functions; Rust calls the static methods of
+//! `app.sixhz.Bridge`. The keeper thread tells the session what plays and saves the queue and the
+//! listens, also while no screen of the app is drawn.
+
+use crate::player::Player;
+use crate::queue::SavedQueue;
+use crate::source::Sources;
+use eframe::egui::Context;
+use jni::objects::{Global, JClass, JIntArray, JObject};
+use jni::signature::MethodSignature;
+use jni::strings::JNIStr;
+use jni::sys::{jint, jlong};
+use jni::{Env, EnvUnowned, JValue, JavaVM, jni_sig, jni_str};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+struct Java {
+    vm: JavaVM,
+    bridge: Global<JClass<'static>>,
+}
+
+static JAVA: OnceLock<Java> = OnceLock::new();
+static PLAYER: OnceLock<Arc<Player>> = OnceLock::new();
+static SCREEN: OnceLock<Context> = OnceLock::new();
+/// Goes up with each answer to a permission, so that the app looks for the music again.
+static ANSWERS: AtomicU64 = AtomicU64::new(0);
+/// When the sleep timer stops the music, which may be with the screen off.
+static STOP_AT: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// What the session and the notification ask the player to do, as `Bridge.java` numbers them.
+const PLAY: jint = 1;
+const PAUSE: jint = 2;
+const TOGGLE: jint = 3;
+const NEXT: jint = 4;
+const PREVIOUS: jint = 5;
+const SEEK: jint = 6;
+
+/// The permissions the app asks for, as `Bridge.java` numbers them.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Permission {
+    /// READ_MEDIA_AUDIO, or READ_EXTERNAL_STORAGE before Android 13.
+    Music = 0,
+    /// POST_NOTIFICATIONS, from Android 13.
+    Notifications = 1,
+}
+
+/// Called by `MainActivity` before anything else.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_sixhz_Bridge_nativeInit<'caller>(
+    mut env: EnvUnowned<'caller>,
+    class: JClass<'caller>,
+) {
+    env.with_env(|env| -> jni::errors::Result<()> {
+        let java = Java {
+            vm: env.get_java_vm()?,
+            bridge: env.new_global_ref(&class)?,
+        };
+        let _ = JAVA.set(java);
+        Ok(())
+    })
+    .resolve::<jni::errors::LogErrorAndDefault>();
+}
+
+/// A button of the notification, the lock screen, headphones or a car, or the loss of the sound to
+/// a call or another app.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_sixhz_Bridge_command<'caller>(
+    _: EnvUnowned<'caller>,
+    _: JClass<'caller>,
+    code: jint,
+    at: jlong,
+) {
+    let Some(player) = PLAYER.get() else {
+        return;
+    };
+    // A panic must not cross into Java.
+    let _ = catch_unwind(AssertUnwindSafe(|| match code {
+        PLAY if !player.is_playing() => player.toggle(),
+        PAUSE => player.pause(),
+        TOGGLE => player.toggle(),
+        NEXT => player.next(),
+        PREVIOUS => player.previous(),
+        SEEK => player.seek(at.max(0) as f64 / 1000.0),
+        _ => {}
+    }));
+    if let Some(ctx) = SCREEN.get() {
+        ctx.request_repaint();
+    }
+}
+
+/// The listener answered a permission request.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_sixhz_Bridge_answered<'caller>(
+    _: EnvUnowned<'caller>,
+    _: JClass<'caller>,
+) {
+    ANSWERS.fetch_add(1, SeqCst);
+    if let Some(ctx) = SCREEN.get() {
+        ctx.request_repaint();
+    }
+}
+
+/// Runs `work` with the bridge class, on any thread. Its local references go with it.
+fn java<T: Default>(work: impl FnOnce(&mut Env, &Global<JClass>) -> jni::errors::Result<T>) -> T {
+    let Some(java) = JAVA.get() else {
+        return T::default();
+    };
+    let done = java.vm.attach_current_thread(|env| work(env, &java.bridge));
+    done.unwrap_or_default()
+}
+
+/// A static method of `Bridge` that returns nothing.
+fn tell(name: &JNIStr, signature: MethodSignature, args: &[JValue]) {
+    java(|env, class| {
+        env.call_static_method(class, name, &signature, args)
+            .map(drop)
+    });
+}
+
+pub fn has(permission: Permission) -> bool {
+    java(|env, class| {
+        let args = [JValue::Int(permission as jint)];
+        let has = env.call_static_method(class, jni_str!("has"), jni_sig!("(I)Z"), &args);
+        has?.z()
+    })
+}
+
+pub fn ask(permission: Permission) {
+    let args = [JValue::Int(permission as jint)];
+    tell(jni_str!("ask"), jni_sig!("(I)V"), &args);
+}
+
+/// Changes with each answer to [`ask`].
+pub fn answers() -> u64 {
+    ANSWERS.load(SeqCst)
+}
+
+/// The Android version, as its API level.
+pub fn sdk() -> i32 {
+    java(|env, class| {
+        let sdk = env.call_static_method(class, jni_str!("sdk"), jni_sig!("()I"), &[]);
+        sdk?.i()
+    })
+}
+
+/// The keyboard of the system, for the search.
+pub fn keyboard(show: bool) {
+    let args = [JValue::Bool(show)];
+    tell(jni_str!("keyboard"), jni_sig!("(Z)V"), &args);
+}
+
+/// Dark icons on the bars of the system for a light theme.
+pub fn bars(light: bool) {
+    let args = [JValue::Bool(light)];
+    tell(jni_str!("bars"), jni_sig!("(Z)V"), &args);
+}
+
+/// What the bars of the system, the camera and the keyboard cover at the left, top, right and
+/// bottom, in pixels.
+pub fn insets() -> [i32; 4] {
+    java(|env, class| {
+        let got = env.call_static_method(class, jni_str!("insets"), jni_sig!("()[I"), &[]);
+        let array = JIntArray::cast_local(env, got?.l()?)?;
+        let mut out = [0; 4];
+        array.get_region(env, 0, &mut out)?;
+        Ok(out)
+    })
+}
+
+/// Goes to the home screen, as the back button does on the first screen of an app.
+pub fn home() {
+    tell(jni_str!("home"), jni_sig!("()V"), &[]);
+}
+
+/// Ends the process, for an activity that Android made a second time: the screens can only start
+/// once in a process. The music pauses, and the queue was saved by the keeper.
+pub fn start_over() {
+    if let Some(player) = PLAYER.get() {
+        player.pause();
+    }
+    tell(jni_str!("startOver"), jni_sig!("()V"), &[]);
+}
+/// The sleep timer stops the music at `at`, or never.
+pub fn stop_at(at: Option<Instant>) {
+    *STOP_AT.lock().unwrap_or_else(|e| e.into_inner()) = at;
+}
+
+/// What the session last showed.
+#[derive(Clone, Copy, PartialEq)]
+struct Shown {
+    uid: u64,
+    playing: bool,
+    /// Where it was, and when.
+    position: f64,
+    at: Instant,
+}
+
+impl Shown {
+    /// The session moves the position on by itself: it is told again only after a jump.
+    fn still(&self, uid: u64, playing: bool, position: f64) -> bool {
+        let moved = if self.playing {
+            self.at.elapsed().as_secs_f64()
+        } else {
+            0.0
+        };
+        let drift = (self.position + moved - position).abs();
+        self.uid == uid && self.playing == playing && drift < 2.0
+    }
+}
+
+/// Starts the keeper thread, once. `saved` is the queue as it is on disk.
+pub fn keep(player: Arc<Player>, sources: Sources, dir: PathBuf, saved: SavedQueue, ctx: &Context) {
+    let _ = SCREEN.set(ctx.clone());
+    if PLAYER.set(player.clone()).is_err() {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("keeper".into())
+        .spawn(move || Keeper::new(player, sources, dir, saved).run());
+}
+
+struct Keeper {
+    player: Arc<Player>,
+    sources: Sources,
+    dir: PathBuf,
+    shown: Option<Shown>,
+    saved: SavedQueue,
+    /// The queue on disk could not be put back yet, as when the library was not there: it is
+    /// kept until the player has a queue of its own.
+    held: bool,
+    saved_at: Instant,
+    was_playing: bool,
+    listens: Vec<crate::listens::Listen>,
+}
+
+impl Keeper {
+    fn new(player: Arc<Player>, sources: Sources, dir: PathBuf, saved: SavedQueue) -> Keeper {
+        Keeper {
+            held: player.entries().is_empty() && !saved.tracks.is_empty(),
+            player,
+            sources,
+            dir,
+            shown: None,
+            saved,
+            saved_at: Instant::now(),
+            was_playing: false,
+            listens: Vec::new(),
+        }
+    }
+
+    fn run(mut self) {
+        loop {
+            std::thread::sleep(Duration::from_millis(500));
+            self.sleep_timer();
+            self.tell_session();
+            let playing = self.player.is_playing();
+            if playing != self.was_playing || self.saved_at.elapsed() > Duration::from_secs(15) {
+                self.was_playing = playing;
+                self.save();
+            }
+        }
+    }
+
+    fn sleep_timer(&self) {
+        let mut stop = STOP_AT.lock().unwrap_or_else(|e| e.into_inner());
+        if stop.is_some_and(|t| Instant::now() >= t) {
+            *stop = None;
+            self.player.pause();
+        }
+    }
+
+    fn tell_session(&mut self) {
+        let Some(entry) = self.player.current() else {
+            if self.shown.take().is_some() {
+                tell(jni_str!("hide"), jni_sig!("()V"), &[]);
+            }
+            return;
+        };
+        let (playing, position) = (self.player.is_playing(), self.player.position());
+        if (self.shown).is_some_and(|s| s.still(entry.uid, playing, position)) {
+            return;
+        }
+        let new_track = self.shown.is_none_or(|s| s.uid != entry.uid);
+        let cover = new_track
+            .then(|| small_cover(&self.sources, &entry.track))
+            .flatten();
+        let t = &entry.track;
+        let millis = |s: f64| (s.max(0.0) * 1000.0) as jlong;
+        java(|env, class| {
+            let title = env.new_string(&t.title)?;
+            let artist = env.new_string(&t.artist)?;
+            let album = env.new_string(&t.album)?;
+            let image: JObject = match &cover {
+                Some(bytes) => env.byte_array_from_slice(bytes)?.into(),
+                None => JObject::null(),
+            };
+            let args = [
+                JValue::Long(entry.uid as jlong),
+                (&title).into(),
+                (&artist).into(),
+                (&album).into(),
+                JValue::Long(millis(t.seconds)),
+                JValue::Long(millis(position)),
+                JValue::Bool(playing),
+                (&image).into(),
+            ];
+            let signature =
+                jni_sig!("(JLjava/lang/String;Ljava/lang/String;Ljava/lang/String;JJZ[B)V");
+            env.call_static_method(class, jni_str!("show"), signature, &args)
+                .map(drop)
+        });
+        self.shown = Some(Shown {
+            uid: entry.uid,
+            playing,
+            position,
+            at: Instant::now(),
+        });
+    }
+
+    /// The queue and the listens, which the screens may not be there to save.
+    fn save(&mut self) {
+        self.saved_at = Instant::now();
+        self.listens.extend(self.player.take_listens());
+        if !self.listens.is_empty() && crate::files::add_listens(&self.dir, &self.listens).is_ok() {
+            self.listens.clear();
+        }
+        if !self.player.entries().is_empty() {
+            self.held = false;
+        }
+        let queue = self.player.save();
+        if self.held || queue == self.saved {
+            return;
+        }
+        match crate::store::save(&self.dir, crate::store::QUEUE, &queue) {
+            Ok(()) => self.saved = queue,
+            Err(e) => crate::log::write(&format!("could not save the queue: {e}")),
+        }
+    }
+}
+
+/// The cover for the lock screen, as a JPEG of at most 512 pixels a side.
+fn small_cover(sources: &Sources, track: &crate::library::Track) -> Option<Vec<u8>> {
+    let raw = sources.cover(&track.id)?;
+    let image = image::load_from_memory(&raw)
+        .ok()?
+        .thumbnail(512, 512)
+        .to_rgb8();
+    let mut out = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 85)
+        .encode_image(&image)
+        .ok()?;
+    Some(out)
+}

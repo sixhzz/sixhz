@@ -1,0 +1,129 @@
+# Novidades
+
+## 0.7.2 (Android)
+
+- Corrige de vez o som no celular: o sixhz tomava por erro a resposta do Android que dizia que o som foi aceito.
+
+## 0.7.1 (Android)
+
+- Corrige o aviso "O som do celular parou de responder" ao dar play, que aparecia mais com as músicas do PC. Se o som falhar, o aviso agora diz a causa.
+
+## 0.7.0
+
+- Novo app sixhz para Android, que toca as músicas do celular e, pelo Wi-Fi, as do PC: ligue o controle pelo celular nos Ajustes do PC e digite no app o mesmo código de 6 números.
+
+## 0.6.0
+
+- O controle pelo celular agora também toca a música no próprio aparelho: ligue "Ouvir neste aparelho" na página, e o celular, o tablet ou o Switch passa a tocar a fila no lugar do PC.
+
+## 0.5.3
+
+- Mais leve: as músicas novas são analisadas aos poucos, sem pesar no computador, lendo cada arquivo uma vez só; a janela não se redesenha à toa tocando ou em pausa; e o programa abre sem carregar o que ainda não precisa.
+
+## 0.5.2
+
+- Logo nova: uma onda com as suas seis amostras, o desenho do som digital, em âmbar, rosa e violeta. Novo ícone do programa.
+
+## 0.5.1
+
+- O Discord agora mostra a capa do álbum, buscada no Deezer ou na Apple Music (dá para desligar nos Ajustes).
+
+## 0.5.0
+
+- Letra das músicas, sincronizada com a música, do arquivo .lrc, das etiquetas ou, se você permitir, de lrclib.net.
+- Organizar músicas novas: nos Ajustes, as músicas soltas numa pasta de música vão para Artista\Álbum, as repetidas para a Lixeira depois da sua revisão, e dá para desfazer.
+- Mostra no seu perfil do Discord a música que está tocando (opcional, com o seu próprio Application ID).
+- Timer para dormir: a lua na barra do player para a música em 15, 30, 45 min ou 1 hora (com o som baixando aos poucos), no fim da música ou do álbum.
+- Mini player: uma janela pequena sempre à frente das outras, com capa e controles (Ctrl+Shift+M).
+
+## 0.4.0
+
+- Taxa de saída nos Ajustes: quando o dispositivo recusa a taxa de uma faixa no modo exclusivo, o sixhz converte com alta qualidade para a melhor taxa que ele aceita, em vez de passar ao mixer do Windows; também dá para escolher sempre uma taxa.
+- Equalizador paramétrico com até 10 filtros (pico, graves e agudos) e importação de perfis do AutoEQ.
+- Crossfeed para fones (Suave, Padrão, Forte) na página Equalizador, baseado no bs2b.
+- Medidor de nível do som que sai, com aviso quando o som clipa na faixa.
+- Faixa dinâmica (DR) de cada álbum na página do álbum e janela "Detalhes do arquivo" no menu da faixa.
+
+## 0.3.4
+
+- Verificar arquivos nos Ajustes: lê a biblioteca inteira em segundo plano e aponta os arquivos danificados (assinatura MD5 do FLAC, erros de decodificação e arquivos cortados).
+- Controle pelo celular: navegadores que não guardam cookies, como o de um videogame, entram com o código de 6 números e continuam conectados.
+
+## 0.3.3
+
+- Filtros de qualidade em Faixas e Álbuns (alta resolução, sem perdas, com perdas), com a contagem de cada um, e etiqueta MP3/AAC nos álbuns com perdas.
+
+## 0.3.2
+
+- Caminho do sinal detalhado: ao clicar na qualidade, cada etapa do arquivo até a saída aparece com uma cor que diz se o som é alterado.
+
+## 0.3.1
+
+- Volume igual entre faixas, em Ajustes: por faixa, por álbum ou automático, pelas etiquetas ReplayGain ou por uma medição feita no seu computador.
+
+## 0.3.0
+
+- No modo exclusivo, músicas em 16 bits com volume abaixo do máximo, equalizador ou balanço saem com mais resolução e não perdem detalhes no volume baixo.
+- Controle pelo celular sem câmera: abra o endereço e digite o código de 6 dígitos que aparece em Ajustes.
+
+## 0.2.2
+
+- Toque nas caixas da casa: Google Home, Nest e outros aparelhos com Google Cast aparecem em Ajustes, em "Saída de áudio", no grupo "Caixas na rede". Escolha uma e a música continua nela, do mesmo ponto. Tocar, pausar, avançar, voltar, a posição e o volume funcionam pelo sixhz, pelo celular, pelas teclas de mídia e pela barra de tarefas. A barra do player mostra em qual caixa está tocando; escolher de novo uma saída do PC traz a música de volta.
+- O que toca na caixa conta na retrospectiva.
+
+## 0.2.1
+
+- Passe o mouse sobre o sixhz na barra de tarefas: embaixo da miniatura há botões para voltar, tocar ou pausar e avançar.
+- Cada nome de uma faixa com vários artistas é um artista de verdade: clique em qualquer um para abrir a página dele, que agora mostra também as participações.
+
+## 0.2.0
+
+**Controle pelo celular**
+- Troque a música pelo navegador de qualquer celular, tablet ou computador no mesmo Wi-Fi, sem instalar nada. Ligue em Ajustes e aponte a câmera para o código. Mostra a capa, o tempo, o volume, o que vem a seguir e tem busca.
+
+**Seus dados**
+- Uma cópia das playlists, favoritas e ajustes é guardada por dia, e as dez últimas ficam. Se o arquivo se estragar, o sixhz recupera o que der e avisa.
+- Músicas que mudaram de pasta ou de disco continuam nas playlists, nas favoritas, na fila e na retrospectiva.
+- Um disco desligado no meio da leitura não tira mais músicas da biblioteca.
+- "Procurar músicas novas" diz quantas entraram e saíram. Os arquivos que não puderam ser lidos aparecem em Ajustes, com o motivo.
+- Se algo der errado, fica anotado em `sixhz.log`, na pasta de dados.
+
+**Som**
+- Tirar o fone ou desligar o DAC pausa a música com um aviso, em vez de dar erro a cada clique. O "Padrão do Windows" segue quando você troca o dispositivo padrão.
+- Pausar, avançar e mudar o volume não fazem mais estalos.
+- Álbuns em AAC tocam sem pausa entre as faixas, e o ALAC é reconhecido como sem perdas.
+- Um arquivo com defeito é pulado sem derrubar o som. Músicas colocadas na fila nos últimos segundos da última faixa tocam.
+- O áudio tem prioridade no Windows, para não falhar com o computador ocupado.
+
+**Interface**
+- Desfazer ao esvaziar a fila, tirar uma faixa da fila ou da playlist, apagar uma playlist ou tirar uma pasta.
+- Arraste para reordenar a fila e as playlists. A fila abre na música que está tocando, separada em "Tocando agora", "A seguir" e "Músicas parecidas".
+- Renomeie playlists. Clique com o botão direito numa playlist do menu para tocar, renomear ou excluir.
+- Ordene as faixas por título, álbum, qualidade ou duração, e os álbuns por artista, título, ano ou data.
+- A busca mostra artistas. A página do artista mostra as mais ouvidas.
+- Atalhos novos: Shift+setas avançam 10 s, Ctrl+setas mudam o volume, Ctrl+M tira o som, F1 mostra todos. Esc limpa a busca, e o botão voltar do mouse volta.
+- O tamanho e o lugar da janela e o tamanho da interface ficam guardados.
+- Nome cortado mostra o nome inteiro ao parar o mouse em cima. Título e artista no player levam ao álbum e ao artista.
+- Ajustes tem "Sobre", com a versão e as licenças.
+
+**Programa**
+- Abra músicas pelo Explorador de Arquivos: clique com o botão direito em uma ou mais faixas e escolha "Abrir com" e o sixhz. Se ele já estiver aberto, as músicas tocam na janela que já existe. pelo Explorador de Arquivos: clique com o botão direito em uma ou mais faixas e escolha "Abrir com" e o sixhz. Se ele já estiver aberto, as músicas tocam na janela que já existe.
+- Arraste músicas ou pastas para a janela do sixhz para tocar. As pastas não entram na sua biblioteca: só tocam.
+- Funciona em um Windows recém-instalado, sem precisar instalar mais nada.
+- A lista dos componentes de outros autores usados no sixhz, com as licenças deles, vem junto com o programa.
+
+## 0.1.0
+
+- Toca FLAC, ALAC, WAV, AIFF, MP3, AAC e Ogg Vorbis.
+- Modo exclusivo (WASAPI): o áudio vai direto ao DAC, na resolução original de cada faixa.
+- Passa de uma faixa para outra sem pausa, quando as duas têm o mesmo formato.
+- Mostra o caminho real do som e só diz "bit-perfect" quando nada é alterado.
+- Biblioteca por álbum, artista e faixa, com busca que ignora acentos.
+- Fila, ordem aleatória, repetição, favoritas, playlists e histórico. Ao abrir, a fila volta pausada no ponto em que parou.
+- Retrospectiva: minutos ouvidos, músicas, artistas e álbuns mais tocados e as horas em que você mais ouve, por mês, por ano ou desde o começo.
+- Mesma vibe: escolha uma música e veja as que soam parecido na sua biblioteca. A análise do som é feita no seu computador, uma vez por música.
+- Continua sozinho: quando a fila está acabando, entram músicas na vibe da última que você escolheu. Dá para desligar em Ajustes.
+- Equalizador de 10 faixas, com predefinições, e balanço entre esquerda e direita. Desligado e no centro, o som não é alterado.
+- Oito temas de cores, em Ajustes.
+- Teclas de mídia do teclado e painel de mídia do Windows.
+- Conta Qobuz: mostra seus álbuns, faixas e artistas favoritos do Qobuz.
