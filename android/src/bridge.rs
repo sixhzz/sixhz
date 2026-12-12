@@ -7,18 +7,19 @@
 //! `app.sixhz.Bridge`. The keeper thread tells the session what plays and saves the queue and the
 //! listens, also while no screen of the app is drawn.
 
+use crate::outs::{self, Out};
 use crate::player::Player;
 use crate::queue::SavedQueue;
 use crate::source::Sources;
 use eframe::egui::Context;
-use jni::objects::{Global, JClass, JIntArray, JObject};
+use jni::objects::{Global, JClass, JIntArray, JObject, JString};
 use jni::signature::MethodSignature;
 use jni::strings::JNIStr;
-use jni::sys::{jint, jlong};
+use jni::sys::{jboolean, jint, jlong};
 use jni::{Env, EnvUnowned, JValue, JavaVM, jni_sig, jni_str};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -32,8 +33,24 @@ static PLAYER: OnceLock<Arc<Player>> = OnceLock::new();
 static SCREEN: OnceLock<Context> = OnceLock::new();
 /// Goes up with each answer to a permission, so that the app looks for the music again.
 static ANSWERS: AtomicU64 = AtomicU64::new(0);
+/// Goes up when an output of Android comes or goes.
+static OUTPUTS: AtomicU64 = AtomicU64::new(0);
+static VISIBLE: AtomicBool = AtomicBool::new(true);
+/// Told at once when the app comes on screen or leaves it: no frame is drawn to notice.
+static ON_SHOWN: Mutex<Option<Shown>> = Mutex::new(None);
+static PROFILE: Mutex<Option<Profile>> = Mutex::new(None);
 /// When the sleep timer stops the music, which may be with the screen off.
 static STOP_AT: Mutex<Option<Instant>> = Mutex::new(None);
+
+type Shown = Box<dyn Fn(bool) + Send>;
+
+/// The text of an equalizer profile that the listener chose or pasted.
+pub struct Profile {
+    /// Of the file; empty from the clipboard.
+    pub name: String,
+    /// None when it could not be read.
+    pub text: Option<String>,
+}
 
 /// What the session and the notification ask the player to do, as `Bridge.java` numbers them.
 const PLAY: jint = 1;
@@ -108,6 +125,60 @@ pub extern "system" fn Java_app_sixhz_Bridge_answered<'caller>(
     }
 }
 
+fn redraw() {
+    if let Some(ctx) = SCREEN.get() {
+        ctx.request_repaint();
+    }
+}
+
+/// An output of Android came or went.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_sixhz_Bridge_outputsChanged<'caller>(
+    _: EnvUnowned<'caller>,
+    _: JClass<'caller>,
+) {
+    OUTPUTS.fetch_add(1, SeqCst);
+    if let Some(player) = PLAYER.get() {
+        player.devices_changed();
+    }
+    redraw();
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_sixhz_Bridge_shown<'caller>(
+    _: EnvUnowned<'caller>,
+    _: JClass<'caller>,
+    visible: jboolean,
+) {
+    VISIBLE.store(visible, SeqCst);
+    if let Some(tell) = &*ON_SHOWN.lock().unwrap_or_else(|e| e.into_inner()) {
+        let _ = catch_unwind(AssertUnwindSafe(|| tell(visible)));
+    }
+    redraw();
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_sixhz_Bridge_profile<'caller>(
+    mut env: EnvUnowned<'caller>,
+    _: JClass<'caller>,
+    name: JString<'caller>,
+    text: JString<'caller>,
+) {
+    let profile = env
+        .with_env(|env| -> jni::errors::Result<Option<Profile>> {
+            let text = if text.is_null() {
+                None
+            } else {
+                Some(text.try_to_string(env)?)
+            };
+            let name = name.try_to_string(env)?;
+            Ok(Some(Profile { name, text }))
+        })
+        .resolve::<jni::errors::LogErrorAndDefault>();
+    *PROFILE.lock().unwrap_or_else(|e| e.into_inner()) = profile;
+    redraw();
+}
+
 /// Runs `work` with the bridge class, on any thread. Its local references go with it.
 fn java<T: Default>(work: impl FnOnce(&mut Env, &Global<JClass>) -> jni::errors::Result<T>) -> T {
     let Some(java) = JAVA.get() else {
@@ -157,6 +228,69 @@ pub fn keyboard(show: bool) {
     tell(jni_str!("keyboard"), jni_sig!("(Z)V"), &args);
 }
 
+/// How much larger than usual the listener wants the text of Android.
+pub fn font_scale() -> f32 {
+    let scale = java(|env, class| {
+        let scale = env.call_static_method(class, jni_str!("fontScale"), jni_sig!("()F"), &[]);
+        scale?.f()
+    });
+    if scale > 0.0 { scale } else { 1.0 }
+}
+
+/// The outputs of Android now. Asks Android each time: see [`output_changes`].
+pub fn outputs() -> Vec<Out> {
+    let list = java(|env, class| {
+        let signature = jni_sig!("()Ljava/lang/String;");
+        let list = env.call_static_method(class, jni_str!("outputs"), signature, &[]);
+        JString::cast_local(env, list?.l()?)?.try_to_string(env)
+    });
+    outs::read(&list)
+}
+
+/// Changes when an output comes or goes.
+pub fn output_changes() -> u64 {
+    OUTPUTS.load(SeqCst)
+}
+
+/// The rate of the mixer of Android, when it says.
+pub fn mixer_rate() -> Option<u32> {
+    let rate = java(|env, class| {
+        let rate = env.call_static_method(class, jni_str!("mixerRate"), jni_sig!("()I"), &[]);
+        rate?.i()
+    });
+    u32::try_from(rate).ok().filter(|r| *r > 0)
+}
+
+/// The number of the output that Android sends the music to, 0 when it does not say.
+pub fn routed() -> i32 {
+    crate::output::routed()
+}
+
+/// The output that the music goes to changed.
+pub fn rerouted() {
+    redraw();
+}
+
+/// Opens the document picker of Android. What is chosen comes through [`take_profile`].
+pub fn choose_profile() {
+    tell(jni_str!("chooseProfile"), jni_sig!("()V"), &[]);
+}
+
+/// Reads the clipboard, also into [`take_profile`].
+pub fn paste_profile() {
+    tell(jni_str!("pasteProfile"), jni_sig!("()V"), &[]);
+}
+
+pub fn take_profile() -> Option<Profile> {
+    PROFILE.lock().unwrap_or_else(|e| e.into_inner()).take()
+}
+
+/// Calls `tell` when the app comes on screen or leaves it, and once now. Replaces the one before.
+pub fn on_shown(tell: impl Fn(bool) + Send + 'static) {
+    tell(VISIBLE.load(SeqCst));
+    *ON_SHOWN.lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(tell));
+}
+
 /// Dark icons on the bars of the system for a light theme.
 pub fn bars(light: bool) {
     let args = [JValue::Bool(light)];
@@ -188,6 +322,7 @@ pub fn start_over() {
     }
     tell(jni_str!("startOver"), jni_sig!("()V"), &[]);
 }
+
 /// The sleep timer stops the music at `at`, or never.
 pub fn stop_at(at: Option<Instant>) {
     *STOP_AT.lock().unwrap_or_else(|e| e.into_inner()) = at;
@@ -195,7 +330,7 @@ pub fn stop_at(at: Option<Instant>) {
 
 /// What the session last showed.
 #[derive(Clone, Copy, PartialEq)]
-struct Shown {
+struct Told {
     uid: u64,
     playing: bool,
     /// Where it was, and when.
@@ -203,7 +338,7 @@ struct Shown {
     at: Instant,
 }
 
-impl Shown {
+impl Told {
     /// The session moves the position on by itself: it is told again only after a jump.
     fn still(&self, uid: u64, playing: bool, position: f64) -> bool {
         let moved = if self.playing {
@@ -231,7 +366,7 @@ struct Keeper {
     player: Arc<Player>,
     sources: Sources,
     dir: PathBuf,
-    shown: Option<Shown>,
+    shown: Option<Told>,
     saved: SavedQueue,
     /// The queue on disk could not be put back yet, as when the library was not there: it is
     /// kept until the player has a queue of its own.
@@ -317,7 +452,7 @@ impl Keeper {
             env.call_static_method(class, jni_str!("show"), signature, &args)
                 .map(drop)
         });
-        self.shown = Some(Shown {
+        self.shown = Some(Told {
             uid: entry.uid,
             playing,
             position,
@@ -339,7 +474,7 @@ impl Keeper {
         if self.held || queue == self.saved {
             return;
         }
-        match crate::store::save(&self.dir, crate::store::QUEUE, &queue) {
+        match crate::store::save_queue(&self.dir, &queue, &self.saved) {
             Ok(()) => self.saved = queue,
             Err(e) => crate::log::write(&format!("could not save the queue: {e}")),
         }

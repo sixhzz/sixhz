@@ -6,8 +6,10 @@ use crate::eq::Equalizer;
 pub use crate::files::{DYNAMICS_FILE, LOUDNESS_FILE, SOUNDS_FILE, load_at, replace};
 use crate::library::Track;
 use crate::loudness::Leveling;
+use crate::outs::{Chosen, Rate};
 use crate::queue::SavedQueue;
 use crate::source::TrackId;
+use crate::tuning::Preset;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value};
 use std::path::{Path, PathBuf};
@@ -17,14 +19,20 @@ const SETTINGS: &str = "settings.json";
 const LIBRARY: &str = "library.json";
 /// The PC's library as it was last read, so that its tracks in the queue come back without it.
 const PC_LIBRARY: &str = "pc-library.json";
-pub const QUEUE: &str = "queue.json";
+const QUEUE: &str = "queue.json";
+const PLACE: &str = "queue-place.json";
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     pub equalizer: Equalizer,
+    /// The equalizers the listener gave a name.
+    pub presets: Vec<Preset>,
     /// Evens out the loudness of tracks.
     pub leveling: Leveling,
+    /// Where the sound goes, and the rate it is handed over at.
+    pub output: Chosen,
+    pub rate: Rate,
     /// The id of one in `theme.rs`.
     pub theme: String,
     pub favorites: Vec<TrackId>,
@@ -46,6 +54,44 @@ pub fn save<T: Serialize>(dir: &Path, name: &str, value: &T) -> anyhow::Result<(
     std::fs::create_dir_all(dir)?;
     replace(&dir.join(name), &serde_json::to_vec(value)?)?;
     Ok(())
+}
+
+/// Where in the queue the music is. Written every few seconds while it plays, apart from the queue
+/// itself, which may name thousands of tracks and is written only when it changes.
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct Place {
+    /// Of the queue it belongs to.
+    seal: u64,
+    current: Option<usize>,
+    position: f64,
+}
+
+/// FNV-1a over the tracks and their order, the same in every version of the app.
+fn seal(queue: &SavedQueue) -> u64 {
+    let bytes = (queue.tracks.iter()).flat_map(|(id, ord)| {
+        let end = [0xff].into_iter().chain(ord.to_le_bytes());
+        id.as_str().bytes().chain(end)
+    });
+    bytes.fold(0xcbf2_9ce4_8422_2325, |h, b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+    })
+}
+
+/// Saves `new`, writing only what is not the same in `old`, which is already there.
+pub fn save_queue(dir: &Path, new: &SavedQueue, old: &SavedQueue) -> anyhow::Result<()> {
+    let same = new.tracks == old.tracks
+        && new.auto == old.auto
+        && (new.shuffle, new.repeat) == (old.shuffle, old.repeat);
+    if !same {
+        save(dir, QUEUE, new)?;
+    }
+    let place = Place {
+        seal: seal(new),
+        current: new.current,
+        position: new.position,
+    };
+    save(dir, PLACE, &place)
 }
 
 impl Store {
@@ -109,7 +155,13 @@ impl Store {
     }
 
     pub fn queue(&mut self) -> SavedQueue {
-        self.load(QUEUE)
+        let mut queue: SavedQueue = self.load(QUEUE);
+        // An older version wrote no place: then the one in the queue counts.
+        let (place, _): (Place, bool) = load_at(&self.dir, PLACE);
+        if place.seal == seal(&queue) {
+            (queue.current, queue.position) = (place.current, place.position);
+        }
+        queue
     }
 
     pub fn save_loudness(&self, saved: &crate::loudness::Saved) -> anyhow::Result<()> {

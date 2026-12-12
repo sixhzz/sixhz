@@ -11,12 +11,20 @@ use crate::eq::Equalizer;
 use crate::library::{self, Library, ScanEvent, Track};
 use crate::link::{self, Here, Listing};
 use crate::loudness::{Leveling, Levels};
+use crate::output::DeviceInfo;
+use crate::outs::{self, Chosen, Out, Rate};
+use crate::pc::Remote;
 use crate::player::Player;
 use crate::sleep::Sleep;
+use crate::som::Som;
 use crate::source::{LocalFiles, Sources, TrackId};
 use crate::store::{Settings, Store};
+use crate::touch::Start;
+use crate::tuning::Number;
+use crate::usb;
 use crate::widgets::*;
 use eframe::egui::{self, Context, Key};
+use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -50,7 +58,6 @@ pub enum Section {
 pub enum Page {
     Album(Shelf, usize),
     Artist(Shelf, usize),
-    Equalizer,
     Notices,
 }
 
@@ -61,6 +68,17 @@ pub enum Sheet {
     Queue,
     Path,
     Sleep,
+    /// The equalizer and all that goes with it.
+    Sound,
+    /// The keypad, for a number of the equalizer.
+    Number(Number),
+    /// The name of a preset.
+    Name,
+    /// Where the sound goes, and at what rate.
+    Output,
+    /// The player of the PC, and its queue.
+    Pc,
+    PcQueue,
 }
 
 /// Which field the keypad of the PC page types into.
@@ -86,6 +104,22 @@ pub struct PcLink {
     pub asked: bool,
 }
 
+/// Where the sound can go and where it goes.
+#[derive(Default)]
+pub struct Outputs {
+    pub outs: Vec<Out>,
+    pub dacs: Vec<DeviceInfo>,
+    /// The rate of the mixer of Android, when it says.
+    pub mixer: Option<u32>,
+    /// The changes already looked at.
+    seen: Option<(u64, u64)>,
+    /// What the player was last told.
+    device: Option<String>,
+    rate: Option<u32>,
+    /// A DAC that Android is asking the listener about.
+    asked: Option<Chosen>,
+}
+
 pub struct App {
     pub player: Arc<Player>,
     pub sleep: Sleep,
@@ -103,7 +137,14 @@ pub struct App {
     pub tab: Tab,
     /// Opened over the first page of the tab, the newest last.
     pub pages: Vec<Page>,
-    pub sheet: Option<Sheet>,
+    /// What covers the page, the newest last.
+    pub sheets: Vec<Sheet>,
+    /// The sheet in front is drawn for the first time.
+    pub fresh: bool,
+    front: Option<Sheet>,
+    pub out: Outputs,
+    pub som: Som,
+    pub remote: Remote,
     pub sections: [Section; 2],
     pub search: String,
     pub link: PcLink,
@@ -141,6 +182,17 @@ fn music_folders() -> Vec<PathBuf> {
         .flat_map(inside)
         .filter(|f| f.is_dir())
         .collect()
+}
+
+/// What the screens are made for at least, in points.
+const NARROWEST: f32 = 300.0;
+
+/// One of `n`, for the first track when they are shuffled.
+fn any_of(n: usize) -> usize {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.subsec_nanos() as usize);
+    nanos / 100 % n.max(1)
 }
 
 /// Bigger text and controls than on the PC, for a finger and a small screen.
@@ -201,7 +253,12 @@ impl App {
             library_unsaved: false,
             tab: Tab::Home,
             pages: Vec::new(),
-            sheet: None,
+            sheets: Vec::new(),
+            fresh: false,
+            front: None,
+            out: Outputs::default(),
+            som: Som::default(),
+            remote: Remote::default(),
             sections: [Section::Albums; 2],
             search: String::new(),
             link: PcLink::default(),
@@ -214,6 +271,8 @@ impl App {
             settings,
         };
         app.follow_levels();
+        app.follow_outputs();
+        app.follow_pc(ctx);
         app.start_scan();
         app
     }
@@ -326,8 +385,132 @@ impl App {
         self.player.set_leveling(self.settings.leveling, table);
     }
 
+    /// Plays `tracks` from `start` on, here or on the PC, wherever the music goes now.
     pub fn play(&mut self, tracks: Vec<Arc<Track>>, start: usize) {
+        if self.remote.on {
+            return self.play_on_pc(tracks, start, None);
+        }
         self.player.play(tracks, start);
+    }
+
+    /// The buttons "Tocar tudo" and "Aleatório".
+    pub fn play_all(&mut self, tracks: Vec<Arc<Track>>, how: Start) {
+        let shuffled = how == Start::Shuffled;
+        // Shuffled, the first one is any of them too.
+        let start = if shuffled { any_of(tracks.len()) } else { 0 };
+        if self.remote.on {
+            return self.play_on_pc(tracks, start, Some(shuffled));
+        }
+        self.player.set_shuffle(shuffled);
+        self.player.play(tracks, start);
+    }
+
+    /// Puts tracks in the queue that plays now, after the current one or at its end.
+    pub fn add(&mut self, tracks: Vec<Arc<Track>>, next: bool) {
+        if self.remote.on {
+            return self.add_on_pc(&tracks, next);
+        }
+        if next {
+            self.player.play_next(tracks);
+        } else {
+            self.player.enqueue(tracks);
+        }
+    }
+
+    pub fn open(&mut self, sheet: Sheet) {
+        self.sheets.push(sheet);
+    }
+
+    /// Closes the sheet in front.
+    pub fn close(&mut self) {
+        if self.sheets.pop() == Some(Sheet::Name) {
+            bridge::keyboard(false);
+        }
+    }
+
+    /// Looks again at what is plugged in, when Android says that something changed, and keeps the
+    /// player on what the listener chose.
+    fn follow_outputs(&mut self) {
+        let now = (bridge::output_changes(), usb::changes());
+        if self.out.seen == Some(now) {
+            return;
+        }
+        self.out.seen = Some(now);
+        let was_here = self.output_id().is_some();
+        self.out.outs = bridge::outputs();
+        self.out.dacs = usb::list();
+        self.out.mixer = bridge::mixer_rate();
+        if let Some(asked) = &self.out.asked
+            && asked.direct().is_some_and(usb::allowed)
+        {
+            let asked = asked.clone();
+            self.choose_output(asked);
+        }
+        if was_here && self.output_id().is_none() {
+            let name = self.settings.output.label(&self.out.dacs);
+            self.notify(format!("“{name}” foi desconectado."));
+        }
+        self.apply_output();
+    }
+
+    /// What was chosen, as the player knows it: None while it is not there or may not be used.
+    fn output_id(&self) -> Option<Option<String>> {
+        let chosen = &self.settings.output;
+        let id = chosen.engine_id(&self.out.outs, &self.out.dacs)?;
+        (chosen.direct().is_none_or(usb::allowed)).then_some(id)
+    }
+
+    /// Tells the player where to play and at what rate. While the chosen output is away the player
+    /// keeps its old number: that is how it knows that it went, and pauses.
+    fn apply_output(&mut self) {
+        let direct = self.settings.output.direct().is_some();
+        let rate = self.settings.rate.hertz(self.out.mixer, direct);
+        if rate != self.out.rate {
+            self.out.rate = rate;
+            self.player.set_out_rate(rate);
+        }
+        if let Some(id) = self.output_id()
+            && id != self.out.device
+        {
+            self.out.device = id.clone();
+            self.player.set_output(id, direct);
+        }
+    }
+
+    /// The listener chose where the sound goes. A DAC asks Android first.
+    pub fn choose_output(&mut self, chosen: Chosen) {
+        self.out.asked = None;
+        if let Some(id) = chosen.direct()
+            && !usb::allowed(id)
+        {
+            usb::ask(id);
+            self.out.asked = Some(chosen);
+            return;
+        }
+        self.settings.output = chosen;
+        self.changed();
+        self.apply_output();
+        if self.remote.on {
+            self.bring_back();
+        }
+    }
+
+    pub fn set_rate(&mut self, rate: Rate) {
+        self.settings.rate = rate;
+        self.changed();
+        self.apply_output();
+    }
+
+    /// The name of where the music goes now.
+    pub fn output_name(&self) -> String {
+        if self.remote.on {
+            return self.pc_name();
+        }
+        let chosen = &self.settings.output;
+        match outs::real(&self.out.outs, bridge::routed()) {
+            Some(out) if chosen.direct().is_none() => out.label(),
+            _ => chosen.label(&self.out.dacs),
+        }
     }
 
     /// The cover of `key`, or the blank one with the title while it loads.
@@ -405,16 +588,14 @@ impl App {
         let _ = self.store.save_pc_tracks(&[]);
         self.pages
             .retain(|p| !matches!(p, Page::Album(Shelf::Pc, _) | Page::Artist(Shelf::Pc, _)));
-        for entry in self.player.entries() {
-            if entry.track.id.as_str().starts_with(client::PREFIX) {
-                self.player.remove(entry.uid);
-            }
-        }
+        self.remote = Remote::default();
+        self.sheets.clear();
+        self.drop_pc_tracks();
         self.link = PcLink::default();
         self.changed();
     }
 
-    fn follow_link(&mut self) {
+    fn follow_link(&mut self, ctx: &Context) {
         if let Some(rx) = &self.link.finding {
             match rx.try_recv() {
                 Ok(found) => {
@@ -436,6 +617,7 @@ impl App {
                     *self.pc_files.0.write().unwrap_or_else(|e| e.into_inner()) = Some(pc.clone());
                     self.settings.pc = Some(pc);
                     self.link.code.clear();
+                    self.follow_pc(ctx);
                     self.changed();
                     self.load_pc();
                 }
@@ -460,6 +642,27 @@ impl App {
                 Err(TryRecvError::Disconnected) => self.link.loading = None,
                 Err(TryRecvError::Empty) => {}
             }
+        }
+    }
+
+    /// Its files can no longer be read. What is left goes on if it was what played.
+    fn drop_pc_tracks(&mut self) {
+        let of_pc = |id: &TrackId| id.as_str().starts_with(client::PREFIX);
+        let entries = self.player.entries();
+        if !entries.iter().any(|e| of_pc(&e.track.id)) {
+            return;
+        }
+        let own: HashMap<TrackId, Arc<Track>> = (entries.into_iter())
+            .filter(|e| !of_pc(&e.track.id))
+            .map(|e| (e.track.id.clone(), e.track))
+            .collect();
+        let goes_on = self.player.is_playing()
+            && (self.player.current()).is_some_and(|e| !of_pc(&e.track.id));
+        let saved = self.player.save();
+        let find = |id: &TrackId| own.get(id).cloned();
+        if !self.player.take_over(&saved, find, goes_on) {
+            self.player.pause();
+            self.player.clear_queue();
         }
     }
 
@@ -515,7 +718,10 @@ impl App {
         if self.tab == Tab::Pc && self.settings.pc.is_some() && !self.link.asked {
             self.load_pc();
         }
-        self.follow_link();
+        self.follow_link(ctx);
+        self.follow_outputs();
+        self.follow_profile();
+        self.tick_pc(ctx);
         if self.link.finding.is_some() || self.link.pairing.is_some() || self.link.loading.is_some()
         {
             ctx.request_repaint_after(Duration::from_millis(150));
@@ -555,7 +761,12 @@ impl App {
             .1
             .is_none_or(|t| t.elapsed() > Duration::from_secs(1));
         if stale {
-            let ppp = ctx.pixels_per_point();
+            // Larger text in Android makes everything larger here, as far as the screen allows.
+            let native = ctx.native_pixels_per_point().unwrap_or(1.0);
+            let width = ctx.content_rect().width() * ctx.pixels_per_point() / native;
+            let zoom = bridge::font_scale().min(width / NARROWEST).max(1.0);
+            ctx.set_zoom_factor(zoom);
+            let ppp = native * zoom;
             self.insets = (
                 bridge::insets().map(|px| px as f32 / ppp),
                 Some(Instant::now()),
@@ -569,7 +780,10 @@ impl App {
         if !ctx.input(|i| i.key_pressed(Key::BrowserBack)) {
             return;
         }
-        if self.sheet.take().is_some() || self.pages.pop().is_some() {
+        if !self.sheets.is_empty() {
+            return self.close();
+        }
+        if self.pages.pop().is_some() {
             return;
         }
         if self.tab != Tab::Home {
@@ -635,7 +849,13 @@ impl eframe::App for App {
             .show_separator_line(false)
             .frame(plain(theme().side, side(bottom)))
             .show(ui, |ui| crate::pages::tabs(self, ui));
-        if self.player.current().is_some() {
+        if self.remote.on {
+            egui::Panel::bottom("now-pc")
+                .exact_size(crate::pages::NOW)
+                .show_separator_line(false)
+                .frame(plain(theme().accent, side(0.0)))
+                .show(ui, |ui| crate::pc::bar(self, ui));
+        } else if self.player.current().is_some() {
             egui::Panel::bottom("now")
                 .exact_size(crate::pages::NOW)
                 .show_separator_line(false)
@@ -651,7 +871,10 @@ impl eframe::App for App {
         egui::CentralPanel::no_frame()
             .frame(plain(theme().bg, margin))
             .show(ui, |ui| crate::pages::page(self, ui));
-        if let Some(sheet) = self.sheet {
+        let front = self.sheets.last().copied();
+        self.fresh = front != self.front;
+        self.front = front;
+        if let Some(sheet) = front {
             crate::pages::sheet(self, &ctx, sheet, [left, top, right, bottom]);
         }
         self.toast(&ctx, bottom + crate::pages::TABS + crate::pages::NOW);

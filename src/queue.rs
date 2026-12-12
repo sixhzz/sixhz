@@ -50,6 +50,12 @@ pub struct Queue {
     rng: u64,
 }
 
+impl Entry {
+    pub fn ord(&self) -> u64 {
+        self.ord
+    }
+}
+
 impl Queue {
     pub fn new(seed: u64) -> Self {
         Queue {

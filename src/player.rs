@@ -441,6 +441,40 @@ impl Player {
         }
     }
 
+    /// Replaces the queue by one that another device was playing, and goes on from there, or waits
+    /// there paused. False when none of its tracks is known here, and then nothing changes.
+    pub fn take_over(
+        &self,
+        saved: &SavedQueue,
+        find: impl Fn(&TrackId) -> Option<Arc<Track>>,
+        play: bool,
+    ) -> bool {
+        if !saved.tracks.iter().any(|t| find(&t.0).is_some()) {
+            return false;
+        }
+        self.pause();
+        let start = {
+            let mut queue = self.shared.queue();
+            let at = queue.restore(saved, find);
+            at.or_else(|| Some((queue.entries.first()?.uid, 0.0)))
+        };
+        let Some((uid, position)) = start else {
+            return false;
+        };
+        let position = position.max(0.0);
+        if play {
+            self.start(uid, position);
+            self.resume();
+        } else {
+            let mut s = self.shared.state();
+            (s.playing, s.position) = (Some(uid), position);
+            s.links.clear();
+            // What is still on its way to the device belongs to the queue before.
+            self.shared.generation.fetch_add(1, AcqRel);
+        }
+        true
+    }
+
     /// Follows files that were moved. What is playing goes on: its file is already open.
     pub fn relink(&self, find: impl Fn(&TrackId) -> Option<Arc<Track>>) {
         for entry in &mut self.shared.queue().entries {
@@ -867,6 +901,13 @@ impl Player {
     /// Changes whenever another track starts.
     pub fn started(&self) -> u64 {
         self.shared.started.load(Relaxed)
+    }
+
+    /// A sound device came, went or changed: the output thread looks at them again.
+    #[cfg(target_os = "android")]
+    pub fn devices_changed(&self) {
+        self.shared.devices.fetch_add(1, AcqRel);
+        self.shared.wake();
     }
 
     /// Changes whenever the sound devices change.
@@ -1406,6 +1447,56 @@ mod tests {
             .expect("the PC did not take the music back");
         assert!(play.position >= 30.0);
         assert!(!shared.paused.load(Acquire));
+    }
+
+    #[test]
+    fn a_queue_from_another_device_goes_on_where_it_was() {
+        let (player, plays) = test_player();
+        let names = ["a", "b", "c", "d"];
+        let all = names.map(|n| track(std::path::Path::new(n)));
+        player.play(vec![all[3].clone()], 0);
+        while plays.try_recv().is_ok() {}
+        let find = |id: &TrackId| all.iter().find(|t| t.id == *id).cloned();
+        // Shuffled there: the order in which it plays, with the places from before.
+        let saved = SavedQueue {
+            tracks: vec![
+                (all[2].id.clone(), 2),
+                (TrackId::new("unknown"), 3),
+                (all[0].id.clone(), 0),
+                (all[1].id.clone(), 1),
+            ],
+            current: Some(2),
+            position: 61.5,
+            shuffle: true,
+            repeat: Repeat::All,
+            ..Default::default()
+        };
+        assert!(player.take_over(&saved, find, true));
+        let play = plays.try_recv().expect("it did not play");
+        assert_eq!(play.position, 61.5);
+        assert!(player.is_playing());
+        let titles = |p: &Player| -> Vec<String> {
+            p.entries().iter().map(|e| e.track.title.clone()).collect()
+        };
+        assert_eq!(titles(&player), ["c", "a", "b"]);
+        assert_eq!(player.current().unwrap().track.title, "a");
+        assert_eq!(player.repeat(), Repeat::All);
+        player.set_shuffle(false);
+        assert_eq!(titles(&player), ["a", "b", "c"]);
+
+        // Paused there, paused here.
+        while plays.try_recv().is_ok() {}
+        assert!(player.take_over(&saved, find, false));
+        assert!(!player.is_playing() && plays.try_recv().is_err());
+        assert_eq!(player.position(), 61.5);
+
+        // Nothing known: what was here stays.
+        let strange = SavedQueue {
+            tracks: vec![(TrackId::new("unknown"), 0)],
+            ..Default::default()
+        };
+        assert!(!player.take_over(&strange, find, true));
+        assert_eq!(player.entries().len(), 3);
     }
 
     #[test]

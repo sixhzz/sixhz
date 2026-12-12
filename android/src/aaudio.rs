@@ -1,5 +1,5 @@
 //! The engine's output on Android: one AAudio stream in shared mode, through the mixer of Android,
-//! which may resample. There is no exclusive mode. A part of [`crate::output`], so that it fills
+//! which may resample, to the output that Android or the listener chose. There is no exclusive mode. A part of [`crate::output`], so that it fills
 //! the same [`Stream`] as WASAPI does.
 
 use super::*;
@@ -9,15 +9,32 @@ use ndk::audio::{
 };
 use std::cell::RefCell;
 use std::ffi::c_void;
+use std::sync::atomic::AtomicI32;
 
-/// Android chooses where the sound goes, the speaker, headphones or Bluetooth: one device here.
+/// Android chooses where the sound goes, the speaker, headphones or Bluetooth.
 const PHONE: &str = "android";
+/// `AAUDIO_UNSPECIFIED`, for the same.
+const ANYWHERE: i32 = 0;
 /// A quarter of a second is kept in the stream: enough for a busy phone, little enough for the
 /// volume and the equalizer to follow at once.
 const BUFFER_PARTS: u32 = 4;
 const NANOS_PER_MS: i64 = 1_000_000;
 /// Between looks for more audio while the stream has none.
 const DRY: Duration = Duration::from_millis(5);
+
+/// The output the stream really goes to, as Android numbers them, 0 when it does not say or nothing
+/// plays. Android may ignore the one asked for, and moves the sound when something is plugged in.
+static ROUTED: AtomicI32 = AtomicI32::new(0);
+
+pub fn routed() -> i32 {
+    ROUTED.load(Relaxed)
+}
+
+fn now_goes_to(output: i32) {
+    if ROUTED.swap(output, Relaxed) != output {
+        crate::bridge::rerouted();
+    }
+}
 
 /// Runs for the life of the app on its own thread.
 pub fn run(control: Control, chunks: Receiver<Chunk>) {
@@ -35,33 +52,36 @@ impl Devices for Phone {
         Some(PHONE.into())
     }
 
-    fn is_active(&self, _: &str) -> bool {
+    /// Android is asked each time: this is wanted only after something came, went or failed.
+    fn is_active(&self, id: &str) -> bool {
+        match number(id) {
+            Some(n) => crate::bridge::outputs().iter().any(|o| o.id == n),
+            None => true,
+        }
+    }
+
+    fn shared_takes_rates(&self) -> bool {
         true
     }
 
     fn open(
         &self,
-        _: &str,
+        id: &str,
         format: PcmFormat,
         _: bool,
         _: bool,
-        _: &[u32],
+        rates: &[u32],
     ) -> Result<(Stream, SignalPath)> {
-        // Floats keep every bit of a 24-bit file; an old phone that refuses them gets 16 bits.
-        let (stream, layout) = match open_stream(format, AudioFormat::PCM_Float) {
-            Ok(stream) => (stream, Layout::Float32),
-            Err(_) => (
-                open_stream(format, AudioFormat::PCM_I16)?,
-                Layout::Int {
-                    store: 16,
-                    valid: 16,
-                },
-            ),
+        let (opened, fallback) = match open_first(format, rates, number(id)) {
+            // It is there and Android refuses it: the music goes on where Android sends it, and
+            // the screens say so. One that was just unplugged is an error, not the speaker.
+            Err(e) if number(id).is_some() && self.is_active(id) => {
+                crate::log::write(&format!("Android refused the output {id}: {e:#}"));
+                (open_first(format, rates, None)?, Some(format!("{e:#}")))
+            }
+            opened => (opened?, None),
         };
-        let rate = u32::try_from(stream.sample_rate()).unwrap_or(0);
-        if rate != format.rate {
-            return Err(anyhow!("o Android não aceitou {} kHz", khz(format.rate)));
-        }
+        let (stream, layout, rate) = opened;
         let bits = match layout {
             Layout::Float32 => 32,
             Layout::Int { valid, .. } => valid,
@@ -72,15 +92,56 @@ impl Devices for Phone {
             exclusive: false,
             out_bits: bits,
             out_rate: rate,
-            fallback: None,
+            fallback,
         };
-        Ok((finish(stream, format, layout), path))
+        let mut stream = finish(stream, PcmFormat { rate, ..format }, layout);
+        stream.format = format;
+        // It is tried again with another track.
+        stream.fallback = path.fallback.is_some();
+        Ok((stream, path))
     }
 }
 
-fn open_stream(format: PcmFormat, kind: AudioFormat) -> Result<AudioStream> {
+/// The output of Android in an id like `out:29`.
+fn number(id: &str) -> Option<i32> {
+    id.strip_prefix(crate::outs::PREFIX)?.parse().ok()
+}
+
+/// The first of `rates` that Android takes, with the first error when it takes none.
+fn open_first(
+    format: PcmFormat,
+    rates: &[u32],
+    output: Option<i32>,
+) -> Result<(AudioStream, Layout, u32)> {
+    // Floats keep every bit of a 24-bit file; an old phone that refuses them gets 16 bits.
+    let ints = Layout::Int {
+        store: 16,
+        valid: 16,
+    };
+    let kinds = [
+        (AudioFormat::PCM_Float, Layout::Float32),
+        (AudioFormat::PCM_I16, ints),
+    ];
+    let mut first = None;
+    for &rate in rates {
+        for (kind, layout) in kinds {
+            let refused = match open_stream(PcmFormat { rate, ..format }, kind, output) {
+                Ok(s) if u32::try_from(s.sample_rate()) == Ok(rate) => {
+                    return Ok((s, layout, rate));
+                }
+                Ok(_) => anyhow!("o Android não aceitou {} kHz", khz(rate)),
+                Err(e) => e,
+            };
+            first.get_or_insert(refused);
+        }
+    }
+    Err(first.unwrap_or_else(|| anyhow!("nenhuma taxa serve")))
+}
+
+fn open_stream(format: PcmFormat, kind: AudioFormat, output: Option<i32>) -> Result<AudioStream> {
     let wanted = (format.rate / BUFFER_PARTS) as i32;
     let stream = AudioStreamBuilder::new()?
+        .device_id(output.unwrap_or(ANYWHERE))
         .direction(AudioDirection::Output)
         .sharing_mode(AudioSharingMode::Shared)
         // Large buffers and fewer wake-ups: music needs no low latency, and the battery lasts.
@@ -145,11 +206,19 @@ impl Aaudio {
     }
 }
 
+impl Drop for Aaudio {
+    fn drop(&mut self) {
+        now_goes_to(ANYWHERE);
+    }
+}
+
 impl Port for Aaudio {
     /// Sleeps until half the buffer is free, or any of it while the mixer waits for a full one.
     /// False only when a full buffer stays full.
     fn wait(&self, ms: u32) -> bool {
         let end = Instant::now() + Duration::from_millis(ms.into());
+        // Some versions of Android know it only once the sound flows.
+        now_goes_to(self.stream.device_id());
         let mut pace = self.pace.borrow_mut();
         loop {
             // Some versions of Android notice that a stream began only when asked.

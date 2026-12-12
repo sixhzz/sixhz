@@ -1,0 +1,680 @@
+//! The "Som" sheet, with everything that shapes the sound: the equalizer with its bands or filters,
+//! the curve that is moved with the finger, the presets, the crossfeed, the balance and the even
+//! volume. And the "Saída" sheet, with where the sound goes and at what rate.
+
+use crate::app::{App, Sheet};
+use crate::bridge;
+use crate::crossfeed::Crossfeed;
+use crate::eq::{
+    self, BANDS, COUNT, Equalizer, Kind, LIMIT, Mode, decibels, hertz, kind_name, side,
+};
+use crate::icons::{self, Icon};
+use crate::loudness::Leveling;
+use crate::outs::{self, Rate};
+use crate::pages::{keys, rows_from};
+use crate::touch::{self, TOUCH, chip, choice, heading, icon_button, note, pill, row};
+use crate::tuning::{self, Number, Plot, Typed};
+use crate::usb;
+use crate::widgets::*;
+use eframe::egui::{self, Align2, Rect, RichText, Sense, Stroke, Ui, Vec2, pos2, vec2};
+
+/// What the "Som" sheet keeps while the app is open.
+#[derive(Default)]
+pub struct Som {
+    /// The filter that the controls under the curve change.
+    chosen: usize,
+    /// From the finger to the point it drags, so that the point does not jump.
+    grip: Vec2,
+    /// On the keypad, for the number it opened with.
+    typed: Typed,
+    /// The name of the preset being saved.
+    name: String,
+    /// What was wrong with the last profile.
+    error: Option<String>,
+}
+
+impl App {
+    /// Takes in the profile that the listener chose or pasted.
+    pub fn follow_profile(&mut self) {
+        let Some(profile) = bridge::take_profile() else {
+            return;
+        };
+        match tuning::import(&profile.name, profile.text.as_deref()) {
+            Ok(parametric) => {
+                let mut e = self.settings.equalizer.clone();
+                let name = parametric.name.clone();
+                (e.on, e.mode, e.parametric) = (true, Mode::Parametric, parametric);
+                self.som.chosen = 0;
+                self.som.error = None;
+                self.set_equalizer(e);
+                self.notify(format!("“{name}” importado"));
+            }
+            Err(error) => self.som.error = Some(error),
+        }
+    }
+
+    /// What becomes of the rate on the way, while something plays through Android.
+    pub fn rate_text(&self) -> Option<String> {
+        let path = self.player.path().filter(|p| !p.exclusive)?;
+        let out = outs::real(&self.out.outs, bridge::routed());
+        Some(outs::after(path.out_rate, self.out.mixer, out))
+    }
+}
+
+pub fn sound(app: &mut App, ui: &mut Ui) {
+    let mut e = app.settings.equalizer.clone();
+    ui.horizontal(|ui| {
+        touch::title(ui, "Som");
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let text = if e.on {
+                "Equalizador ligado"
+            } else {
+                "Equalizador desligado"
+            };
+            if chip(ui, text, e.on).clicked() {
+                e.on = !e.on;
+            }
+        });
+    });
+    curve(app, ui, &mut e);
+    egui::ScrollArea::vertical()
+        .id_salt("sound")
+        .auto_shrink(false)
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                for (mode, name) in [
+                    (Mode::Graphic, "Gráfico"),
+                    (Mode::Parametric, "Paramétrico"),
+                ] {
+                    if chip(ui, name, e.mode == mode).clicked() {
+                        e.mode = mode;
+                    }
+                }
+            });
+            match e.mode {
+                Mode::Graphic => bands(app, ui, &mut e),
+                Mode::Parametric => filters(app, ui, &mut e),
+            }
+            presets(app, ui, &mut e);
+            heading(ui, "Balanço");
+            balance(ui, &mut e);
+            heading(ui, "Crossfeed para fones");
+            ui.horizontal_wrapped(|ui| {
+                for mode in Crossfeed::ALL {
+                    if chip(ui, mode.name(), e.crossfeed == mode).clicked() {
+                        e.crossfeed = mode;
+                    }
+                }
+            });
+            note(
+                ui,
+                "Passa um pouco de cada lado para o outro, como em caixas de som, e cansa menos o \
+                 ouvido nos fones.",
+            );
+            heading(ui, "Volume igual");
+            ui.horizontal_wrapped(|ui| {
+                for (mode, name) in Leveling::CHOICES {
+                    if chip(ui, name, app.settings.leveling == mode).clicked() {
+                        app.set_leveling(mode);
+                    }
+                }
+            });
+            note(
+                ui,
+                "Iguala o volume de faixa para faixa pelo ReplayGain. As músicas do celular sem \
+                 ele são medidas uma vez, em segundo plano.",
+            );
+            heading(ui, "Saída");
+            let rate = app.settings.rate.label(app.out.mixer);
+            let place = app.output_name();
+            let rate = format!("Taxa: {rate}");
+            if choice(ui, Icon::Speaker, &place, &rate, false).clicked() {
+                app.open(Sheet::Output);
+            }
+            if app.remote.on {
+                note(
+                    ui,
+                    "O PC usa o equalizador dele: estes ajustes valem no celular.",
+                );
+            }
+            ui.add_space(24.0);
+        });
+    if e != app.settings.equalizer {
+        app.set_equalizer(e);
+    }
+}
+
+/// The curve of all that acts, with a point for each band or filter to move with the finger.
+fn curve(app: &mut App, ui: &mut Ui, e: &mut Equalizer) {
+    let height = (ui.available_height() * 0.3).clamp(130.0, 210.0);
+    let size = vec2(ui.available_width(), height);
+    let (panel, _) = ui.allocate_exact_size(size, Sense::hover());
+    ui.painter().rect_filled(panel, 12.0, theme().surface);
+    let plot = Plot(Rect::from_min_max(
+        panel.min + vec2(34.0, 14.0),
+        panel.max - vec2(16.0, 24.0),
+    ));
+    grid(ui, plot);
+    let acting = tuning::acting(e);
+    let at = |hz: f32| plot.at(hz, acting.decibels_at(f64::from(hz)) as f32);
+    let points: Vec<_> = (0..=120)
+        .map(|i| at(20.0 * 1000f32.powf(i as f32 / 120.0)))
+        .collect();
+    let ink = if e.on { theme().accent } else { theme().muted };
+    ui.painter()
+        .add(egui::Shape::line(points, Stroke::new(2.5, ink)));
+    let filters = acting.filters;
+    let parametric = e.mode == Mode::Parametric;
+    let last = filters.len().saturating_sub(1);
+    app.som.chosen = app.som.chosen.min(last);
+    // The chosen one last, so that it is on top of the others, also for the finger.
+    let chosen = app.som.chosen;
+    let order = (0..filters.len()).filter(|&i| i != chosen);
+    for i in order.chain((chosen < filters.len()).then_some(chosen)) {
+        let f = filters[i];
+        let spot = plot.at(f.hz, f.gain);
+        // The bands are closer together than a finger is wide: each gets its share.
+        let reach = if parametric {
+            TOUCH
+        } else {
+            plot.0.width() / 9.0
+        };
+        let grab = Rect::from_center_size(spot, vec2(reach, TOUCH)).intersect(panel);
+        let id = egui::Id::unique(("eq-point", parametric, i));
+        let response = ui.interact(grab, id, Sense::click_and_drag());
+        if let Some(finger) = response.interact_pointer_pos() {
+            if response.drag_started() || response.clicked() {
+                app.som.grip = spot - finger;
+                app.som.chosen = i;
+            }
+            if response.dragged() {
+                let (hz, db) = plot.value(finger + app.som.grip);
+                if parametric {
+                    Number::Hertz(i).write(e, hz);
+                    Number::Gain(i).write(e, db);
+                } else {
+                    Number::Band(i).write(e, (db * 2.0).round() / 2.0);
+                }
+            }
+        }
+        let held = parametric && i == app.som.chosen;
+        let fill = match (f.on, held) {
+            (false, _) => theme().surface,
+            (true, true) => theme().accent,
+            (true, false) => theme().text,
+        };
+        let p = ui.painter();
+        let radius = if held { 11.0 } else { 7.0 };
+        p.circle(spot, radius, fill, Stroke::new(1.5, theme().text));
+        if held {
+            let ink = if f.on {
+                theme().on_accent
+            } else {
+                theme().text
+            };
+            let number = (i + 1).to_string();
+            p.text(spot, Align2::CENTER_CENTER, number, bold(12.0), ink);
+        }
+    }
+}
+
+fn grid(ui: &Ui, plot: Plot) {
+    let p = ui.painter();
+    let small = body(11.5);
+    for db in [-12.0, -6.0, 0.0, 6.0, 12.0] {
+        let ink = if db == 0.0 {
+            theme().muted
+        } else {
+            theme().line
+        };
+        p.hline(plot.0.x_range(), plot.y(db), Stroke::new(1.0, ink));
+        let at = pos2(plot.0.left() - 6.0, plot.y(db));
+        let text = decibels(db);
+        p.text(at, Align2::RIGHT_CENTER, text, small.clone(), theme().muted);
+    }
+    for hz in [20.0, 100.0, 1000.0, 10_000.0, 20_000.0] {
+        let x = plot.x(hz);
+        p.vline(x, plot.0.y_range(), Stroke::new(1.0, theme().line));
+        // The last one has room only to its left.
+        let (x, align) = if hz == 20_000.0 {
+            (x + 12.0, Align2::RIGHT_TOP)
+        } else {
+            (x, Align2::CENTER_TOP)
+        };
+        let at = pos2(x, plot.0.bottom() + 5.0);
+        p.text(at, align, hertz(hz), small.clone(), theme().muted);
+    }
+}
+
+fn bands(app: &mut App, ui: &mut Ui, e: &mut Equalizer) {
+    ui.horizontal_wrapped(|ui| {
+        for (name, bands) in eq::PRESETS {
+            if chip(ui, name, e.on && e.bands == bands).clicked() {
+                (e.on, e.bands) = (true, bands);
+            }
+        }
+    });
+    ui.add_space(6.0);
+    for (k, hz) in BANDS.iter().enumerate() {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            let name = if *hz >= 1000.0 {
+                format!("{} kHz", hz / 1000.0)
+            } else {
+                format!("{hz} Hz")
+            };
+            let (label, _) = ui.allocate_exact_size(vec2(58.0, TOUCH), Sense::hover());
+            let at = label.left_center();
+            (ui.painter()).text(at, Align2::LEFT_CENTER, &name, body(14.5), theme().muted);
+            let width = ui.available_width() - 72.0;
+            let label = format!("Banda de {name}");
+            if let Some(part) = slide(ui, width, e.bands[k] / LIMIT, &label) {
+                // Half a decibel at a time, and zero is easy to hit.
+                let db = (part * LIMIT * 2.0).round() / 2.0;
+                let db = if db.abs() <= 0.5 { 0.0 } else { db };
+                Number::Band(k).write(e, db);
+            }
+            value(app, ui, e, Number::Band(k), 68.0);
+        });
+    }
+    protection(ui, e);
+}
+
+/// A slider from -1 to 1 with its zero in the middle. Gives where the finger puts it.
+fn slide(ui: &mut Ui, width: f32, at: f32, label: &str) -> Option<f32> {
+    let size = vec2(width.max(80.0), TOUCH);
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click_and_drag());
+    let track = Rect::from_center_size(rect.center(), vec2(rect.width() - 22.0, 4.0));
+    let (middle, half) = (track.center().x, track.width() / 2.0);
+    let moved = response.dragged() || response.clicked();
+    let new = (response.interact_pointer_pos().filter(|_| moved))
+        .map(|p| ((p.x - middle) / half).clamp(-1.0, 1.0));
+    let x = middle + new.unwrap_or(at).clamp(-1.0, 1.0) * half;
+    let p = ui.painter();
+    p.rect_filled(track, 2.0, theme().line);
+    let filled = Rect::from_min_max(
+        pos2(x.min(middle), track.top()),
+        pos2(x.max(middle), track.bottom()),
+    );
+    p.rect_filled(filled, 2.0, theme().accent);
+    let mark = Rect::from_center_size(track.center(), vec2(2.0, 12.0));
+    p.rect_filled(mark, 1.0, theme().muted);
+    p.circle_filled(pos2(x, track.center().y), 10.0, theme().text);
+    response.widget_info(|| egui::WidgetInfo::slider(true, f64::from(at), label));
+    new
+}
+
+/// A number in a box: tapped, the keypad changes it.
+fn value(app: &mut App, ui: &mut Ui, e: &Equalizer, number: Number, width: f32) {
+    let (rect, response) = ui.allocate_exact_size(vec2(width, TOUCH), Sense::click());
+    let inside = Rect::from_center_size(rect.center(), vec2(width, 36.0));
+    ui.painter().rect_filled(inside, 8.0, theme().surface);
+    let text = number.text(number.read(e));
+    touch::centered(ui, rect, &text, 14.5, theme().text);
+    let label = format!("{}: {text}", number.name());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &label));
+    if response.clicked() {
+        app.som.typed = Typed::default();
+        app.open(Sheet::Number(number));
+    }
+}
+
+/// The number between "−" and "+", with its name at the left.
+fn stepper(app: &mut App, ui: &mut Ui, e: &mut Equalizer, number: Number) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 2.0;
+        let width = (ui.available_width() - 2.0 * TOUCH - 90.0 - 6.0).max(40.0);
+        let (label, _) = ui.allocate_exact_size(vec2(width, TOUCH), Sense::hover());
+        let at = label.left_center() - vec2(0.0, 10.0);
+        let name = number.name();
+        line(ui.painter(), at, width, name, body(15.0), theme().text);
+        let less = format!("Diminuir: {name}");
+        if icon_button(ui, Icon::Minus, 16.0, theme().text, &less).clicked() {
+            number.step(e, false);
+        }
+        value(app, ui, e, number, 90.0);
+        let more = format!("Aumentar: {name}");
+        if icon_button(ui, Icon::Plus, 16.0, theme().text, &more).clicked() {
+            number.step(e, true);
+        }
+    });
+}
+
+fn filters(app: &mut App, ui: &mut Ui, e: &mut Equalizer) {
+    if !e.parametric.name.is_empty() {
+        note(ui, &format!("Perfil: {}", e.parametric.name));
+    }
+    ui.horizontal_wrapped(|ui| {
+        for (i, f) in e.parametric.filters.iter().enumerate() {
+            let off = if f.on { "" } else { " (desligado)" };
+            let text = format!("{} · {:.0} Hz{off}", i + 1, f.hz);
+            if chip(ui, &text, i == app.som.chosen).clicked() {
+                app.som.chosen = i;
+            }
+        }
+        if e.parametric.filters.len() < COUNT && chip(ui, "+ Filtro", false).clicked() {
+            app.som.chosen = tuning::add(e).unwrap_or(0);
+        }
+    });
+    let i = app.som.chosen;
+    if let Some(f) = e.parametric.filters.get(i).copied() {
+        ui.horizontal_wrapped(|ui| {
+            for kind in [Kind::Peak, Kind::LowShelf, Kind::HighShelf] {
+                if chip(ui, kind_name(kind), f.kind == kind).clicked() {
+                    e.parametric.filters[i].kind = kind;
+                }
+            }
+        });
+        for number in [Number::Hertz(i), Number::Gain(i), Number::Width(i)] {
+            stepper(app, ui, e, number);
+        }
+        ui.horizontal_wrapped(|ui| {
+            let text = if f.on {
+                "Desligar filtro"
+            } else {
+                "Ligar filtro"
+            };
+            if chip(ui, text, false).clicked() {
+                e.parametric.filters[i].on = !f.on;
+            }
+            if chip(ui, "Remover", false).clicked() {
+                app.som.chosen = tuning::remove(&mut e.parametric, i).unwrap_or(0);
+            }
+        });
+    } else {
+        note(
+            ui,
+            "Nenhum filtro ainda. Adicione um e mova o ponto na curva com o dedo, ou importe o \
+             perfil do seu fone.",
+        );
+    }
+    heading(ui, "Pré-amplificação");
+    stepper(app, ui, e, Number::Preamp);
+    protection(ui, e);
+    heading(ui, "Perfil de fone (AutoEQ)");
+    let gap = 10.0;
+    let width = ((ui.available_width() - gap) / 2.0).min(220.0);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = gap;
+        if touch::wide(ui, Icon::Folder, "Arquivo", false, width).clicked() {
+            app.som.error = None;
+            bridge::choose_profile();
+        }
+        if touch::wide(ui, Icon::Paste, "Colar", false, width).clicked() {
+            app.som.error = None;
+            bridge::paste_profile();
+        }
+    });
+    if let Some(error) = &app.som.error {
+        warning(ui, error);
+    }
+    note(
+        ui,
+        "Baixe o arquivo ParametricEQ.txt do seu fone no AutoEQ e escolha aqui, ou copie o texto \
+         dele e toque em Colar.",
+    );
+}
+
+fn protection(ui: &mut Ui, e: &Equalizer) {
+    let db = tuning::protection(&tuning::acting(e));
+    let text = if e.on && db >= 0.05 {
+        format!(
+            "Proteção contra distorção: o volume geral baixa {} dB para o que foi aumentado caber.",
+            eq::decimal(db.into(), 1)
+        )
+    } else {
+        "Se a soma passar do limite, o volume geral baixa o necessário para não distorcer.".into()
+    };
+    note(ui, &text);
+}
+
+fn presets(app: &mut App, ui: &mut Ui, e: &mut Equalizer) {
+    heading(ui, "Minhas predefinições");
+    let mut gone = None;
+    for (i, preset) in app.settings.presets.iter().enumerate() {
+        let what = match preset.mode {
+            Mode::Graphic => "Gráfico".to_string(),
+            Mode::Parametric => {
+                let filters = count(preset.parametric.filters.len(), "filtro", "filtros");
+                format!("Paramétrico, {filters}")
+            }
+        };
+        let (rect, response) = row(ui, 56.0);
+        let chosen = e.on && preset.is(e);
+        let ink = if chosen { theme().accent } else { theme().text };
+        let text = Rect::from_min_max(rect.min + vec2(6.0, 0.0), rect.max - vec2(TOUCH, 0.0));
+        touch::two_lines(ui, text, &preset.name, &what, ink);
+        let close = pos2(rect.right() - TOUCH / 2.0, rect.center().y);
+        let place = Rect::from_center_size(close, Vec2::splat(TOUCH));
+        let remove = ui.interact(place, egui::Id::unique(("preset", i)), Sense::click());
+        icons::paint(ui.painter(), close, 14.0, Icon::Close, theme().muted);
+        let label = format!("Excluir “{}”", preset.name);
+        remove.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &label));
+        if remove.clicked() {
+            gone = Some(i);
+        } else if response.clicked() {
+            preset.apply(e);
+            app.som.chosen = 0;
+        }
+    }
+    if let Some(i) = gone {
+        let preset = app.settings.presets.remove(i);
+        app.notify(format!("“{}” excluída", preset.name));
+        app.changed();
+    }
+    if pill(ui, "Salvar com um nome", false).clicked() {
+        app.som.name = match e.mode {
+            Mode::Parametric => e.parametric.name.clone(),
+            Mode::Graphic => String::new(),
+        };
+        app.open(Sheet::Name);
+    }
+}
+
+fn balance(ui: &mut Ui, e: &mut Equalizer) {
+    let width = ui.available_width();
+    if let Some(part) = slide(ui, width, e.balance, "Balanço") {
+        let new = (part * 20.0).round() / 20.0;
+        e.balance = if new.abs() <= 0.05 { 0.0 } else { new };
+    }
+    let (rect, _) = ui.allocate_exact_size(vec2(width, 22.0), Sense::hover());
+    let p = ui.painter();
+    let end = |at, align, text: &str| p.text(at, align, text, body(14.0), theme().muted);
+    end(rect.left_center(), Align2::LEFT_CENTER, "Esquerda");
+    end(rect.right_center(), Align2::RIGHT_CENTER, "Direita");
+    touch::centered(ui, rect, &side(e.balance), 14.5, theme().text);
+}
+
+/// The keypad for one number of the equalizer.
+pub fn number(app: &mut App, ui: &mut Ui, number: Number) {
+    let mut e = app.settings.equalizer.clone();
+    touch::title(ui, number.name());
+    let (low, high) = number.range().into_inner();
+    note(
+        ui,
+        &format!("De {} a {}", number.text(low), number.text(high)),
+    );
+    ui.add_space(8.0);
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 64.0), Sense::hover());
+    ui.painter().rect_filled(rect, 10.0, theme().surface);
+    let typed = app.som.typed.0.clone();
+    let (text, ink) = if typed.is_empty() {
+        (number.text(number.read(&e)), theme().muted)
+    } else {
+        (format!("{typed} {}", number.unit()), theme().text)
+    };
+    let center = rect.center();
+    (ui.painter()).text(center, Align2::CENTER_CENTER, text, bold(26.0), ink);
+    ui.add_space(8.0);
+    let last: &[&str] = if number.can_be_negative() {
+        &["±", "0", ",", "⌫"]
+    } else {
+        &["0", ",", "⌫"]
+    };
+    if let Some(key) = keys(ui, last) {
+        app.som.typed.key(key);
+    }
+    ui.add_space(12.0);
+    ui.horizontal(|ui| {
+        if pill(ui, "Pronto", true).clicked() {
+            if let Some(value) = app.som.typed.value() {
+                number.write(&mut e, value);
+            }
+            app.close();
+        }
+        if number.can_be_negative() && pill(ui, "Zerar", false).clicked() {
+            number.write(&mut e, 0.0);
+            app.close();
+        }
+    });
+    if e != app.settings.equalizer {
+        app.set_equalizer(e);
+    }
+}
+
+/// The name for the preset, typed on the keyboard of the system.
+pub fn name(app: &mut App, ui: &mut Ui) {
+    touch::title(ui, "Salvar predefinição");
+    ui.add_space(8.0);
+    let field = egui::TextEdit::singleline(&mut app.som.name)
+        .hint_text("Nome, como “Carro”")
+        .char_limit(40)
+        .font(body(18.0))
+        .margin(vec2(14.0, 12.0))
+        .desired_width(f32::INFINITY);
+    let response = ui.add(field);
+    if app.fresh {
+        response.request_focus();
+        bridge::keyboard(true);
+    } else if response.gained_focus() {
+        bridge::keyboard(true);
+    }
+    let entered = response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+    ui.add_space(10.0);
+    if pill(ui, "Salvar", true).clicked() || entered {
+        let (name, e) = (app.som.name.clone(), app.settings.equalizer.clone());
+        if tuning::keep(&mut app.settings.presets, &name, &e) {
+            app.changed();
+            app.close();
+            app.notify(format!("“{}” salva", name.trim()));
+        }
+    }
+    ui.add_space(8.0);
+    note(
+        ui,
+        "Guarda as bandas ou os filtros de agora. Um nome que já existe é substituído.",
+    );
+}
+
+/// Where the sound goes, and the rate it is handed over at.
+pub fn output(app: &mut App, ui: &mut Ui) {
+    touch::title(ui, "Saída");
+    rows_from(ui, "output", None).show(ui, |ui| {
+        places(app, ui);
+        if app.remote.on {
+            note(
+                ui,
+                "O som sai no PC, na saída e na taxa escolhidas no sixhz de lá. Escolha uma saída \
+                 do celular para trazer a música de volta.",
+            );
+        } else {
+            rates(app, ui);
+        }
+        ui.add_space(24.0);
+    });
+}
+
+fn places(app: &mut App, ui: &mut Ui) {
+    let chosen = app.settings.output.clone();
+    let real = outs::real(&app.out.outs, bridge::routed()).cloned();
+    for l in outs::lines(&app.out.outs, &app.out.dacs, &chosen) {
+        let here = !app.remote.on && outs::same(&l.chosen, &chosen);
+        let icon = match l.chosen.kind.as_str() {
+            "" => Icon::Phone,
+            "bluetooth" => Icon::Bluetooth,
+            "wired" => Icon::Headphones,
+            "usb" | "direct" => Icon::Usb,
+            _ => Icon::Speaker,
+        };
+        let about = match &real {
+            Some(out) if here && l.chosen.is_automatic() => format!("Agora: {}", out.label()),
+            _ if l.chosen.direct().is_some_and(|id| !usb::allowed(id)) => {
+                "O Android vai perguntar se o sixhz pode usar".into()
+            }
+            _ => l.about.clone(),
+        };
+        if choice(ui, icon, &l.name, &about, here).clicked() && !here {
+            app.choose_output(l.chosen);
+        }
+    }
+    if app.settings.pc.is_some() {
+        let about = if app.remote.moving() {
+            "Passando a música…"
+        } else {
+            "Ele toca a fila, e o celular controla"
+        };
+        let name = app.pc_name();
+        if choice(ui, Icon::Pc, &name, about, app.remote.on).clicked() {
+            app.hand_over();
+        }
+    } else {
+        note(ui, "Para tocar também no PC, conecte-o em “No PC”.");
+    }
+    if app.remote.on {
+        return;
+    }
+    let path = app.player.path();
+    if let Some(why) = path.as_ref().and_then(|p| p.fallback.as_ref()) {
+        let text = format!(
+            "O Android não aceitou tocar nesta saída, e o som foi para onde ele manda. ({why})"
+        );
+        warning(ui, &text);
+    } else if let Some(out) = real
+        && !chosen.is_automatic()
+        && chosen.direct().is_none()
+        && chosen.find(&app.out.outs) != Some(&out)
+    {
+        let text = format!("O Android está mandando o som para: {}.", out.label());
+        warning(ui, &text);
+    }
+}
+
+fn warning(ui: &mut Ui, text: &str) {
+    let text = RichText::new(text).color(theme().accent).size(15.0);
+    ui.add(egui::Label::new(text).wrap());
+}
+
+fn rates(app: &mut App, ui: &mut Ui) {
+    heading(ui, "Taxa de saída");
+    let direct = app.settings.output.direct().map(usb::rates);
+    let now = app.settings.rate;
+    let mixer = app.out.mixer;
+    let mut choices = outs::rates(direct.as_deref());
+    // Chosen for another output, it is still what counts.
+    if !choices.contains(&now) {
+        choices.push(now);
+    }
+    ui.horizontal_wrapped(|ui| {
+        for rate in choices {
+            if chip(ui, &rate.label(mixer), rate == now).clicked() {
+                app.set_rate(rate);
+            }
+        }
+    });
+    let text = match (now, direct.is_some(), mixer) {
+        (Rate::Android, true, _) => "Direto no DAC não há mixer: cada música sai na própria taxa.",
+        (Rate::Android, false, None) => {
+            "O Android não informou a taxa dele: cada música sai na própria taxa."
+        }
+        (Rate::Android, ..) => {
+            "O sixhz reamostra com mais cuidado do que o Android e entrega na taxa dele."
+        }
+        (Rate::Fixed(_), ..) => "As músicas em outra taxa são reamostradas pelo sixhz.",
+        (Rate::Auto, ..) => "Cada música sai do sixhz na taxa do arquivo.",
+    };
+    note(ui, text);
+    if let Some(text) = app.rate_text() {
+        ui.add_space(6.0);
+        note(ui, &text);
+    }
+}

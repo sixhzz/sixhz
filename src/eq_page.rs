@@ -4,7 +4,7 @@ use crate::app::App;
 use crate::crossfeed::Crossfeed;
 use crate::eq::{
     BANDS, COUNT, Equalizer, Filter, HERTZ, Kind, LIMIT, Mode, PREAMP, PRESETS, Parametric, Q,
-    read_autoeq,
+    decibels, decimal, hertz, kind_name, parse_decimal, profile_name, read_autoeq, side,
 };
 use crate::widgets::*;
 use eframe::egui::{
@@ -61,13 +61,6 @@ fn load(path: &Path) -> Result<Parametric, String> {
     })?;
     p.name = name;
     Ok(p)
-}
-
-/// "Sennheiser HD 600 ParametricEQ.txt" is "Sennheiser HD 600".
-fn profile_name(path: &Path) -> String {
-    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
-    let short = stem.trim_end_matches("ParametricEQ").trim();
-    if short.is_empty() { &stem } else { short }.to_string()
 }
 
 impl App {
@@ -174,25 +167,6 @@ fn presets(ui: &mut Ui, e: &mut Equalizer) {
     });
 }
 
-fn hertz(hz: f32) -> String {
-    if hz >= 1000.0 {
-        format!("{:.0}k", hz / 1000.0)
-    } else {
-        format!("{hz:.0}")
-    }
-}
-
-fn decibels(value: f32) -> String {
-    if value == 0.0 {
-        "0".into()
-    } else {
-        format!("{value:+.1}")
-            .replace(".0", "")
-            .replace('.', ",")
-            .replace('-', "−")
-    }
-}
-
 /// The import button, and where the filters came from. True when the button was clicked.
 fn profile(ui: &mut Ui, e: &Equalizer, error: Option<&str>) -> bool {
     let mut import = false;
@@ -266,28 +240,6 @@ fn curve(ui: &mut Ui, e: &Equalizer) {
     {
         p.circle_filled(at(f.hz), 4.5, theme().text);
     }
-}
-
-fn kind_name(kind: Kind) -> &'static str {
-    match kind {
-        Kind::Peak => "Pico",
-        Kind::LowShelf => "Tudo abaixo",
-        Kind::HighShelf => "Tudo acima",
-    }
-}
-
-/// A number written the Brazilian way, with a comma.
-fn decimal(value: f64, places: usize) -> String {
-    format!("{value:.places$}")
-        .replace('.', ",")
-        .replace('-', "−")
-}
-
-fn parse_decimal(text: &str) -> Option<f64> {
-    let text = text.trim().replace(',', ".").replace('−', "-");
-    text.trim_end_matches(|c: char| c.is_alphabetic() || c == ' ')
-        .parse()
-        .ok()
 }
 
 fn filters(ui: &mut Ui, e: &mut Equalizer) {
@@ -507,15 +459,6 @@ fn crossfeed(ui: &mut Ui, e: &mut Equalizer) {
     let text = "Passa um pouco de cada lado para o outro, como nas caixas de som, e cansa menos \
                 o ouvido nos fones.";
     ui.add(Label::new(RichText::new(text).color(theme().muted)).wrap());
-}
-
-fn side(balance: f32) -> String {
-    let percent = (balance.abs() * 100.0).round();
-    match balance {
-        b if b < 0.0 => format!("{percent}% à esquerda"),
-        b if b > 0.0 => format!("{percent}% à direita"),
-        _ => "No centro".into(),
-    }
 }
 
 #[cfg(test)]

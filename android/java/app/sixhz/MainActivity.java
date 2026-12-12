@@ -1,6 +1,7 @@
 package app.sixhz;
 
 import android.app.NativeActivity;
+import android.content.Intent;
 import android.graphics.Color;
 import android.os.Build;
 import android.os.Bundle;
@@ -25,6 +26,7 @@ public class MainActivity extends NativeActivity {
         Bridge.activity = this;
         Bridge.app = getApplicationContext();
         Bridge.nativeInit();
+        Bridge.watchOutputs(Bridge.app);
         super.onCreate(saved);
         Window window = getWindow();
         window.setStatusBarColor(Color.TRANSPARENT);
@@ -45,6 +47,28 @@ public class MainActivity extends NativeActivity {
             Bridge.cover(insets);
             return view.onApplyWindowInsets(insets);
         });
+    }
+
+    @Override
+    protected void onStart() {
+        super.onStart();
+        Bridge.shown(true);
+    }
+
+    @Override
+    protected void onStop() {
+        Bridge.shown(false);
+        super.onStop();
+    }
+
+    /** The document picker answered; nothing when the listener left it without choosing. */
+    @Override
+    protected void onActivityResult(int request, int result, Intent data) {
+        if (request != Profiles.REQUEST) {
+            super.onActivityResult(request, result, data);
+        } else if (result == RESULT_OK && data != null && data.getData() != null) {
+            Profiles.chosen(this, data.getData());
+        }
     }
 
     @Override

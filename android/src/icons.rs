@@ -25,6 +25,20 @@ pub enum Icon {
     Close,
     Path,
     Refresh,
+    Plus,
+    Minus,
+    Check,
+    Equalizer,
+    Speaker,
+    Headphones,
+    Bluetooth,
+    Usb,
+    Phone,
+    Volume,
+    Heart,
+    HeartFull,
+    Folder,
+    Paste,
 }
 
 /// Draws `icon` in a square of `size` around `center`.
@@ -137,6 +151,111 @@ pub fn paint(painter: &Painter, center: Pos2, size: f32, icon: Icon, color: Colo
                 .collect();
             painter.add(Shape::line(points, line));
         }
+        Icon::Plus | Icon::Minus => {
+            segment(p(-0.7, 0.0), p(0.7, 0.0));
+            if icon == Icon::Plus {
+                segment(p(0.0, -0.7), p(0.0, 0.7));
+            }
+        }
+        Icon::Check => {
+            segment(p(-0.75, 0.05), p(-0.2, 0.6));
+            segment(p(-0.2, 0.6), p(0.8, -0.55));
+        }
+        Icon::Equalizer => {
+            for (x, knob) in [(-0.6, 0.3), (0.0, -0.4), (0.6, 0.1)] {
+                segment(p(x, -0.85), p(x, 0.85));
+                painter.circle_filled(p(x, knob), 0.24 * s, color);
+            }
+        }
+        Icon::Speaker => {
+            let case = Rect::from_min_max(p(-0.55, -0.85), p(0.55, 0.85));
+            painter.rect_stroke(case, 0.15 * s, line, StrokeKind::Middle);
+            painter.circle_stroke(p(0.0, 0.28), 0.3 * s, line);
+            painter.circle_filled(p(0.0, -0.45), 0.12 * s, color);
+        }
+        Icon::Headphones => {
+            let points = (0..=20)
+                .map(|i| {
+                    let a = TAU / 2.0 + i as f32 * TAU / 40.0;
+                    p(0.75 * a.cos(), 0.1 + 0.85 * a.sin())
+                })
+                .collect();
+            painter.add(Shape::line(points, line));
+            for x in [-0.68, 0.68] {
+                let cup = Rect::from_center_size(p(x, 0.42), vec2(0.34, 0.75) * s);
+                painter.rect_filled(cup, 0.12 * s, color);
+            }
+        }
+        Icon::Bluetooth => {
+            let points = [
+                (-0.45, -0.42),
+                (0.42, 0.42),
+                (0.0, 0.88),
+                (0.0, -0.88),
+                (0.42, -0.42),
+                (-0.45, 0.42),
+            ];
+            painter.add(Shape::line(points.map(|(x, y)| p(x, y)).into(), line));
+        }
+        Icon::Usb => {
+            let plug = Rect::from_min_max(p(-0.4, -0.2), p(0.4, 0.85));
+            painter.rect_stroke(plug, 0.12 * s, line, StrokeKind::Middle);
+            let tip = Rect::from_min_max(p(-0.25, -0.85), p(0.25, -0.2));
+            painter.rect_stroke(tip, 0.0, line, StrokeKind::Middle);
+        }
+        Icon::Phone => {
+            let case = Rect::from_min_max(p(-0.5, -0.88), p(0.5, 0.88));
+            painter.rect_stroke(case, 0.16 * s, line, StrokeKind::Middle);
+            segment(p(-0.15, 0.62), p(0.15, 0.62));
+        }
+        Icon::Volume => {
+            let back = Rect::from_min_max(p(-0.85, -0.28), p(-0.4, 0.28));
+            painter.rect_filled(back, 0.0, color);
+            filled(vec![
+                p(-0.5, -0.28),
+                p(0.0, -0.7),
+                p(0.0, 0.7),
+                p(-0.5, 0.28),
+            ]);
+            for r in [0.4f32, 0.75] {
+                let points = (0..=10)
+                    .map(|i| {
+                        let a = (-50.0 + i as f32 * 10.0).to_radians();
+                        p(0.1 + r * a.cos(), r * a.sin())
+                    })
+                    .collect();
+                painter.add(Shape::line(points, line));
+            }
+        }
+        Icon::Folder => {
+            let points = [
+                (-0.85, 0.7),
+                (-0.85, -0.65),
+                (-0.25, -0.65),
+                (-0.05, -0.35),
+                (0.85, -0.35),
+                (0.85, 0.7),
+            ];
+            painter.add(Shape::closed_line(
+                points.map(|(x, y)| p(x, y)).into(),
+                line,
+            ));
+        }
+        Icon::Paste => {
+            let board = Rect::from_min_max(p(-0.65, -0.7), p(0.65, 0.88));
+            painter.rect_stroke(board, 0.14 * s, line, StrokeKind::Middle);
+            let clip = Rect::from_min_max(p(-0.3, -0.92), p(0.3, -0.5));
+            painter.rect_filled(clip, 0.1 * s, color);
+        }
+        Icon::Heart => {
+            let points = (0..=36).map(|i| p_heart(&p, i)).collect();
+            painter.add(Shape::closed_line(points, line));
+        }
+        Icon::HeartFull => {
+            // Each half is convex on its own.
+            filled((0..=18).map(|i| p_heart(&p, i)).collect());
+            filled((18..=36).map(|i| p_heart(&p, i)).collect());
+        }
         Icon::Refresh => {
             let points = (0..=24)
                 .map(|i| {
@@ -148,6 +267,14 @@ pub fn paint(painter: &Painter, center: Pos2, size: f32, icon: Icon, color: Colo
             arrow_head(painter, p(0.33, -0.56), vec2(-0.5, -0.86), s, line);
         }
     }
+}
+
+/// A point of a heart, from its notch around and back in 36 steps.
+fn p_heart(p: &impl Fn(f32, f32) -> Pos2, i: usize) -> Pos2 {
+    let t = i as f32 * TAU / 36.0;
+    let x = t.sin().powi(3);
+    let y = 13.0 * t.cos() - 5.0 * (2.0 * t).cos() - 2.0 * (3.0 * t).cos() - (4.0 * t).cos();
+    p(0.92 * x, -0.08 - y / 17.0)
 }
 
 /// Two short strokes that make the head of an arrow pointing along `towards`.

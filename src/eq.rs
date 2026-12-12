@@ -5,6 +5,7 @@ use crate::crossfeed::{Crossfeed, Crossfeeder};
 use serde::{Deserialize, Serialize};
 use std::f64::consts::{PI, SQRT_2, TAU};
 use std::ops::RangeInclusive;
+use std::path::Path;
 
 pub const COUNT: usize = 10;
 /// The middle of each band, in hertz, one octave apart.
@@ -60,6 +61,8 @@ pub enum Kind {
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Filter {
+    /// Turned off it stays in the list and does nothing.
+    pub on: bool,
     pub kind: Kind,
     pub hz: f32,
     /// In decibels.
@@ -70,6 +73,7 @@ pub struct Filter {
 impl Default for Filter {
     fn default() -> Self {
         Filter {
+            on: true,
             kind: Kind::Peak,
             hz: 1000.0,
             gain: 0.0,
@@ -184,10 +188,12 @@ impl Parametric {
 
 impl Filter {
     fn cleaned(&self) -> Filter {
+        let gain = if self.on { self.gain } else { 0.0 };
         Filter {
+            on: true,
             kind: self.kind,
             hz: clean(self.hz, HERTZ, 1000.0),
-            gain: clean(self.gain, -LIMIT..=LIMIT, 0.0),
+            gain: clean(gain, -LIMIT..=LIMIT, 0.0),
             q: clean(self.q, Q, 0.71),
         }
     }
@@ -544,7 +550,13 @@ fn autoeq_filter(rest: &str) -> Option<Filter> {
     } else {
         Filter::default().q
     };
-    (hz > 0.0 && q > 0.0).then_some(Filter { kind, hz, gain, q })
+    (hz > 0.0 && q > 0.0).then_some(Filter {
+        on: true,
+        kind,
+        hz,
+        gain,
+        q,
+    })
 }
 
 fn number(word: &str) -> Option<f32> {
@@ -552,6 +564,63 @@ fn number(word: &str) -> Option<f32> {
         .parse::<f32>()
         .ok()
         .filter(|v| v.is_finite())
+}
+
+pub fn hertz(hz: f32) -> String {
+    if hz >= 1000.0 {
+        format!("{:.0}k", hz / 1000.0)
+    } else {
+        format!("{hz:.0}")
+    }
+}
+
+pub fn decibels(value: f32) -> String {
+    if value == 0.0 {
+        "0".into()
+    } else {
+        format!("{value:+.1}")
+            .replace(".0", "")
+            .replace('.', ",")
+            .replace('-', "−")
+    }
+}
+
+pub fn kind_name(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Peak => "Pico",
+        Kind::LowShelf => "Tudo abaixo",
+        Kind::HighShelf => "Tudo acima",
+    }
+}
+
+/// A number written the Brazilian way, with a comma.
+pub fn decimal(value: f64, places: usize) -> String {
+    format!("{value:.places$}")
+        .replace('.', ",")
+        .replace('-', "−")
+}
+
+pub fn parse_decimal(text: &str) -> Option<f64> {
+    let text = text.trim().replace(',', ".").replace('−', "-");
+    text.trim_end_matches(|c: char| c.is_alphabetic() || c == ' ')
+        .parse()
+        .ok()
+}
+
+pub fn side(balance: f32) -> String {
+    let percent = (balance.abs() * 100.0).round();
+    match balance {
+        b if b < 0.0 => format!("{percent}% à esquerda"),
+        b if b > 0.0 => format!("{percent}% à direita"),
+        _ => "No centro".into(),
+    }
+}
+
+/// "Sennheiser HD 600 ParametricEQ.txt" is "Sennheiser HD 600".
+pub fn profile_name(path: &Path) -> String {
+    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+    let short = stem.trim_end_matches("ParametricEQ").trim();
+    if short.is_empty() { &stem } else { short }.to_string()
 }
 
 #[cfg(test)]
@@ -612,7 +681,13 @@ mod tests {
     }
 
     fn filter(kind: Kind, hz: f32, gain: f32, q: f32) -> Filter {
-        Filter { kind, hz, gain, q }
+        Filter {
+            on: true,
+            kind,
+            hz,
+            gain,
+            q,
+        }
     }
 
     fn decibels(power: f64) -> f64 {
@@ -811,6 +886,19 @@ mod tests {
         assert!(!e.is_flat());
         e.on = false;
         assert!(e.is_flat());
+    }
+
+    #[test]
+    fn a_filter_turned_off_does_nothing_and_older_ones_are_on() {
+        let off = Filter {
+            on: false,
+            ..filter(Kind::Peak, 1000.0, 9.0, 1.0)
+        };
+        let e = parametric(0.0, &[off]);
+        assert!(e.is_flat());
+        assert_eq!(e.parametric.decibels_at(1000.0), 0.0);
+        let old = r#"{"kind":"Peak","hz":100.0,"gain":3.0,"q":1.0}"#;
+        assert!(serde_json::from_str::<Filter>(old).unwrap().on);
     }
 
     #[test]

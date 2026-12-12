@@ -74,6 +74,58 @@ pub fn pill(ui: &mut Ui, text: &str, filled: bool) -> Response {
     named(response, text)
 }
 
+/// A button `width` wide with a picture and words.
+pub fn wide(ui: &mut Ui, icon: Icon, text: &str, filled: bool, width: f32) -> Response {
+    let (rect, response) = ui.allocate_exact_size(vec2(width, TOUCH), Sense::click());
+    let radius = TOUCH / 2.0;
+    let (fill, ink) = if filled {
+        (theme().accent, theme().on_accent)
+    } else {
+        (theme().surface, theme().text)
+    };
+    ui.painter().rect_filled(rect, radius, fill);
+    pressed(ui, &response, rect, radius);
+    let room = width - 16.0 - 18.0 - 8.0 - 12.0;
+    let mut job = egui::text::LayoutJob::simple_singleline(text.into(), bold(15.5), ink);
+    job.wrap = egui::text::TextWrapping::truncate_at_width(room.max(0.0));
+    let galley = ui.painter().layout_job(job);
+    let left = rect.center().x - (galley.size().x + 26.0) / 2.0;
+    let middle = rect.center().y;
+    icons::paint(
+        ui.painter(),
+        egui::pos2(left + 9.0, middle),
+        17.0,
+        icon,
+        ink,
+    );
+    let at = egui::pos2(left + 26.0, middle - galley.size().y / 2.0);
+    ui.painter().galley(at, galley, ink);
+    named(response, text)
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Start {
+    InOrder,
+    Shuffled,
+}
+
+/// "Tocar tudo" and "Aleatório" side by side, across the page.
+pub fn play_all(ui: &mut Ui, text: &str) -> Option<Start> {
+    let gap = 10.0;
+    let width = ((ui.available_width() - gap) / 2.0).min(220.0);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = gap;
+        let all = wide(ui, Icon::Play, text, true, width).clicked();
+        let shuffled = wide(ui, Icon::Shuffle, "Aleatório", false, width).clicked();
+        match (all, shuffled) {
+            (true, _) => Some(Start::InOrder),
+            (_, true) => Some(Start::Shuffled),
+            _ => None,
+        }
+    })
+    .inner
+}
+
 /// One choice of several side by side, lit when chosen.
 pub fn chip(ui: &mut Ui, text: &str, chosen: bool) -> Response {
     let galley = ui
@@ -101,6 +153,31 @@ pub fn row(ui: &mut Ui, height: f32) -> (Rect, Response) {
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
     pressed(ui, &response, rect, 8.0);
     (rect, response)
+}
+
+/// A row that leads somewhere or chooses something, with its picture at the left and, when chosen,
+/// a tick at the right.
+pub fn choice(ui: &mut Ui, icon: Icon, title: &str, under: &str, chosen: bool) -> Response {
+    let (rect, response) = row(ui, 64.0);
+    let ink = if chosen { theme().accent } else { theme().text };
+    let middle = rect.center().y;
+    icons::paint(
+        ui.painter(),
+        egui::pos2(rect.left() + 20.0, middle),
+        22.0,
+        icon,
+        ink,
+    );
+    let mut text = rect;
+    text.min.x += 46.0;
+    text.max.x -= if chosen { 36.0 } else { 6.0 };
+    two_lines(ui, text, title, under, ink);
+    if chosen {
+        let at = egui::pos2(rect.right() - 18.0, middle);
+        icons::paint(ui.painter(), at, 18.0, Icon::Check, ink);
+    }
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, chosen, title));
+    response
 }
 
 /// A title and a line under it, cut to `width`, as in the lists.

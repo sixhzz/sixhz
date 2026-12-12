@@ -47,6 +47,15 @@ public final class Bridge {
 
     static native void answered();
 
+    /** An output of Android came or went. */
+    static native void outputsChanged();
+
+    /** The app came on screen, or left it. */
+    static native void shown(boolean visible);
+
+    /** The text of an equalizer profile; null when it could not be read. */
+    static native void profile(String name, String text);
+
     private static String permission(int what) {
         if (what == MUSIC) {
             return Build.VERSION.SDK_INT >= 33
@@ -102,6 +111,40 @@ public final class Bridge {
                 insets.getSystemWindowInsetBottom(),
             };
         }
+    }
+
+    /** How much larger than usual the listener wants the text of Android. */
+    static float fontScale() {
+        Context context = app;
+        return context == null ? 1f : context.getResources().getConfiguration().fontScale;
+    }
+
+    static String outputs() {
+        Context context = app;
+        return context == null ? "" : Outputs.list(context);
+    }
+
+    static int mixerRate() {
+        Context context = app;
+        return context == null ? 0 : Outputs.mixerRate(context);
+    }
+
+    static void chooseProfile() {
+        MainActivity a = activity;
+        if (a != null) {
+            MAIN.post(() -> Profiles.choose(a));
+        }
+    }
+
+    static void pasteProfile() {
+        MainActivity a = activity;
+        if (a != null) {
+            MAIN.post(() -> Profiles.paste(a));
+        }
+    }
+
+    static void watchOutputs(Context context) {
+        Outputs.watch(context, MAIN);
     }
 
     /** Dark icons on the bars for a light theme, light ones for a dark theme. */

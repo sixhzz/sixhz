@@ -2,17 +2,23 @@
 //! the library and opens its files over HTTP, in byte ranges, so that the decoder reads them as if
 //! from a disk. Plain HTTP on the local network, with the same key checks as the browser page.
 //!
+//! It also controls the player of the PC: a [`Follower`] keeps up with what plays there and sends
+//! the orders, and [`outgoing`] and [`incoming`] move the play queue from one to the other.
+//!
 //! The Android app is built with this file; the Windows tests build it too, against the real
 //! server of [`crate::remote`].
 
 use crate::library::Track;
-use crate::link::{self, Here, Listing};
+use crate::link::{self, Here, Listing, Queued};
+use crate::queue::{Repeat, SavedQueue};
 use crate::source::{Media, MusicSource, TrackId};
 use anyhow::{Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::net::{SocketAddr, TcpStream, UdpSocket};
-use std::sync::{Arc, RwLock};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock};
 use std::time::{Duration, Instant};
 use symphonia::core::io::MediaSource;
 
@@ -20,7 +26,14 @@ use symphonia::core::io::MediaSource;
 pub const PREFIX: &str = "pc:";
 const CONNECT: Duration = Duration::from_secs(4);
 const READ: Duration = Duration::from_secs(15);
+/// Longer than the PC waits for news before it answers that there are none.
+const NEWS: Duration = Duration::from_secs(25);
 const MAX_HEAD: usize = 16 * 1024;
+/// Between tries to reach a PC that stopped answering, twice as long each time.
+const FIRST_RETRY: Duration = Duration::from_secs(1);
+const LAST_RETRY: Duration = Duration::from_secs(20);
+/// A version before 0.8.0, without the queue.
+pub const OLD_PC: &str = "Atualize o sixhz do PC para usar isto";
 
 /// A PC the phone paired with.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -77,7 +90,13 @@ pub fn pair(address: SocketAddr, code: &str) -> Result<String> {
     let digits: String = code.chars().filter(|c| !c.is_whitespace()).collect();
     let body = format!("code={digits}");
     let extra = "Content-Type: application/x-www-form-urlencoded\r\n";
-    let mut answer = ask(address, "POST", "/", None, extra, body.as_bytes())?;
+    let request = Request {
+        method: "POST",
+        extra,
+        body: body.as_bytes(),
+        ..Request::get("/")
+    };
+    let mut answer = request.send(address)?;
     match answer.status {
         303 => {
             let location = answer.header("location").unwrap_or_default();
@@ -106,7 +125,70 @@ impl Pc {
     }
 
     fn get(&self, path: &str, extra: &str) -> Result<Answer> {
-        ask(self.socket()?, "GET", path, Some(&self.key), extra, &[])
+        let request = Request {
+            key: Some(&self.key),
+            extra,
+            ..Request::get(path)
+        };
+        request.send(self.socket()?)
+    }
+
+    /// What plays on the PC, at once, or when it is no longer `known`.
+    pub fn state(&self, known: Option<u64>) -> Result<Playing> {
+        self.state_on(known, None)
+    }
+
+    fn state_on(&self, known: Option<u64>, line: Option<&Line>) -> Result<Playing> {
+        let path = match known {
+            Some(v) => format!("{}?v={v}", link::STATE),
+            None => link::STATE.to_string(),
+        };
+        let request = Request {
+            key: Some(&self.key),
+            wait: NEWS,
+            line,
+            ..Request::get(&path)
+        };
+        let mut answer = request.send(self.socket()?)?;
+        answer.expect(200)?;
+        Ok(serde_json::from_slice(&answer.body()?)?)
+    }
+
+    /// The play queue of the PC, and where it is.
+    pub fn queue(&self) -> Result<link::Queue> {
+        let mut answer = self.get(link::QUEUE, "")?;
+        if answer.status == 404 {
+            bail!(OLD_PC);
+        }
+        answer.expect(200)?;
+        Ok(serde_json::from_slice(&answer.body()?)?)
+    }
+
+    /// The PC goes on with this queue from where it is.
+    pub fn hand_over(&self, queue: &link::Queue) -> Result<()> {
+        self.post(link::QUEUE, &serde_json::to_vec(queue)?)
+    }
+
+    pub fn order(&self, order: &Order) -> Result<()> {
+        self.post(&order.path(), &[])
+    }
+
+    fn post(&self, path: &str, body: &[u8]) -> Result<()> {
+        let request = Request {
+            method: "POST",
+            key: Some(&self.key),
+            extra: "Content-Type: application/json\r\n",
+            body,
+            ..Request::get(path)
+        };
+        let mut answer = request.send(self.socket()?)?;
+        match answer.status {
+            404 => bail!(OLD_PC),
+            400 if path == link::QUEUE => bail!("o PC não tem mais estas músicas"),
+            _ => answer.expect(200)?,
+        }
+        answer.skip();
+        Ok(())
     }
 
     /// The whole library, each track named by its token.
@@ -317,18 +399,53 @@ impl Answer {
     }
 }
 
-/// One request on its own connection.
-fn ask(
-    address: SocketAddr,
-    method: &str,
-    path: &str,
-    key: Option<&str>,
-    extra: &str,
-    body: &[u8],
-) -> Result<Answer> {
+/// One request, on its own connection.
+struct Request<'a> {
+    method: &'a str,
+    path: &'a str,
+    key: Option<&'a str>,
+    /// More headers, each with its line end.
+    extra: &'a str,
+    body: &'a [u8],
+    /// How long the answer may take.
+    wait: Duration,
+    /// Where the connection is kept while it lasts, so that it can be cut.
+    line: Option<&'a Line<'a>>,
+}
+
+impl<'a> Request<'a> {
+    fn get(path: &'a str) -> Request<'a> {
+        Request {
+            method: "GET",
+            path,
+            key: None,
+            extra: "",
+            body: &[],
+            wait: READ,
+            line: None,
+        }
+    }
+
+    fn send(&self, address: SocketAddr) -> Result<Answer> {
+        ask(address, self)
+    }
+}
+
+fn ask(address: SocketAddr, request: &Request) -> Result<Answer> {
+    let Request {
+        method,
+        path,
+        key,
+        extra,
+        body,
+        ..
+    } = *request;
     let unreachable = |_| anyhow!("o PC não respondeu. Ele precisa estar ligado e na mesma rede");
     let stream = TcpStream::connect_timeout(&address, CONNECT).map_err(unreachable)?;
-    stream.set_read_timeout(Some(READ))?;
+    if let Some(line) = request.line {
+        line.hold(&stream)?;
+    }
+    stream.set_read_timeout(Some(request.wait))?;
     stream.set_write_timeout(Some(READ))?;
     let _ = stream.set_nodelay(true);
     let cookie = key.map_or(String::new(), |k| {
@@ -382,9 +499,567 @@ fn read_head(reader: &mut impl BufRead) -> Result<Head> {
     Ok((status, headers))
 }
 
+/// What plays on the PC, as [`link::STATE`] says it. A field an older PC does not have is empty.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct Playing {
+    pub v: u64,
+    pub track: Option<Now>,
+    pub playing: bool,
+    /// Seconds into the track when this arrived.
+    pub position: f64,
+    /// Of the slider, from 0 to 1.
+    pub volume: f32,
+    pub shuffle: bool,
+    repeat: String,
+    /// Changes with the play queue; None on a PC before 0.8.0, which has no routes for it.
+    pub queue: Option<u64>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct Now {
+    pub uid: u64,
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub duration: f64,
+    /// The address of its cover, with the token in it.
+    cover: String,
+    pub favorite: bool,
+}
+
+impl Now {
+    /// The id by which [`PcFiles`] gives the cover.
+    pub fn cover_id(&self) -> TrackId {
+        let token = self.cover.strip_prefix(link::COVER).unwrap_or_default();
+        let token = token.split('?').next().unwrap_or_default();
+        TrackId::new(format!("{PREFIX}{token}"))
+    }
+}
+
+impl Playing {
+    pub fn repeat(&self) -> Repeat {
+        match self.repeat.as_str() {
+            "all" => Repeat::All,
+            "one" => Repeat::One,
+            _ => Repeat::Off,
+        }
+    }
+
+    /// Shows what `order` will do before the PC says that it did.
+    fn expect(&mut self, order: &Order) {
+        match order {
+            Order::Toggle => self.playing = !self.playing && self.track.is_some(),
+            Order::Pause => self.playing = false,
+            Order::Seek(at) => self.position = *at,
+            Order::Volume(v) => self.volume = *v,
+            Order::Shuffle(on) => self.shuffle = *on,
+            Order::Repeat(repeat) => self.repeat = repeat_name(*repeat).into(),
+            Order::Favorite => {
+                if let Some(t) = &mut self.track {
+                    t.favorite = !t.favorite;
+                }
+            }
+            Order::Next | Order::Previous | Order::Entry(_) | Order::Add(_) | Order::After(_) => {}
+        }
+    }
+}
+
+fn repeat_name(repeat: Repeat) -> &'static str {
+    match repeat {
+        Repeat::Off => "off",
+        Repeat::All => "all",
+        Repeat::One => "one",
+    }
+}
+
+/// What the phone asks of the player of the PC.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Order {
+    Toggle,
+    Pause,
+    Next,
+    Previous,
+    Seek(f64),
+    Volume(f32),
+    Shuffle(bool),
+    Repeat(Repeat),
+    Favorite,
+    /// Plays this entry of its queue.
+    Entry(u64),
+    /// Puts the track with this token at the end of the queue, or after the one that plays.
+    Add(String),
+    After(String),
+}
+
+impl Order {
+    fn path(&self) -> String {
+        let what = match self {
+            Order::Toggle => "toggle".into(),
+            Order::Pause => "pause".into(),
+            Order::Next => "next".into(),
+            Order::Previous => "previous".into(),
+            Order::Seek(at) => format!("seek?to={at:.3}"),
+            Order::Volume(v) => format!("volume?to={v:.3}"),
+            Order::Shuffle(on) => format!("shuffle?on={}", u8::from(*on)),
+            Order::Repeat(repeat) => format!("repeat?mode={}", repeat_name(*repeat)),
+            Order::Favorite => "favorite".into(),
+            Order::Entry(uid) => format!("play?uid={uid}"),
+            Order::Add(token) => format!("track?how=add&id={token}"),
+            Order::After(token) => format!("track?how=next&id={token}"),
+        };
+        format!("/api/{what}")
+    }
+
+    /// True when `next` makes this one pointless, as while a slider is dragged.
+    fn replaced_by(&self, next: &Order) -> bool {
+        matches!(
+            (self, next),
+            (Order::Seek(_), Order::Seek(_)) | (Order::Volume(_), Order::Volume(_))
+        )
+    }
+}
+
+/// What the phone knows of the player of the PC.
+#[derive(Clone, Default)]
+pub struct News {
+    /// None until the PC answered.
+    pub playing: Option<Playing>,
+    /// When that arrived.
+    at: Option<Instant>,
+    pub queue: Arc<link::Queue>,
+    /// The PC does not answer, and why. It is tried again.
+    pub trouble: Option<String>,
+    /// An order the PC refused, to be told once.
+    pub refused: Option<String>,
+}
+
+impl News {
+    /// Where the track is now: the PC says it only now and then.
+    pub fn position(&self) -> f64 {
+        let Some(p) = &self.playing else { return 0.0 };
+        let moved = match self.at {
+            Some(at) if p.playing && self.trouble.is_none() => at.elapsed().as_secs_f64(),
+            _ => 0.0,
+        };
+        let end = p.track.as_ref().map_or(0.0, |t| t.duration);
+        let at = p.position + moved;
+        if end > 0.0 { at.min(end) } else { at }
+    }
+}
+
+/// What the screens want of the PC.
+#[derive(Default)]
+struct Wish {
+    follow: bool,
+    queue: bool,
+    /// The app is on screen. Nothing is asked of the PC while it is not.
+    visible: bool,
+    quit: bool,
+    /// Goes up with each change, so that an answer to an older wish is known.
+    round: u64,
+    /// The connection that waits for news.
+    line: Option<TcpStream>,
+}
+
+impl Wish {
+    fn wanted(&self) -> bool {
+        self.follow && self.visible
+    }
+
+    /// Cuts the connection that waits for news, so that the new wish counts at once.
+    fn changed(&mut self) {
+        self.round += 1;
+        if let Some(line) = self.line.take() {
+            let _ = line.shutdown(std::net::Shutdown::Both);
+        }
+    }
+}
+
+struct Following {
+    pc: Pc,
+    wish: Mutex<Wish>,
+    woken: Condvar,
+    news: Mutex<News>,
+    wake: Box<dyn Fn() + Send + Sync>,
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Keeps the connection of one request where a change of the wish can cut it.
+struct Line<'a> {
+    of: &'a Following,
+    round: u64,
+}
+
+impl Line<'_> {
+    fn hold(&self, stream: &TcpStream) -> Result<()> {
+        let mut wish = lock(&self.of.wish);
+        if wish.round != self.round {
+            bail!("no longer wanted");
+        }
+        wish.line = Some(stream.try_clone()?);
+        Ok(())
+    }
+}
+
+/// Keeps up with the player of a PC, on threads of its own: one waits for news while the screens
+/// show them, another sends the orders one by one.
+pub struct Follower {
+    shared: Arc<Following>,
+    orders: Sender<Order>,
+}
+
+impl Follower {
+    /// `wake` is called when there is something new to show.
+    pub fn start(pc: Pc, wake: impl Fn() + Send + Sync + 'static) -> Follower {
+        let shared = Arc::new(Following {
+            pc,
+            wish: Mutex::new(Wish {
+                visible: true,
+                ..Wish::default()
+            }),
+            woken: Condvar::new(),
+            news: Mutex::default(),
+            wake: Box::new(wake),
+        });
+        let (orders, rx) = mpsc::channel();
+        let s = shared.clone();
+        let _ = std::thread::Builder::new()
+            .name("pc news".into())
+            .spawn(move || s.follow());
+        let s = shared.clone();
+        let _ = std::thread::Builder::new()
+            .name("pc orders".into())
+            .spawn(move || s.send(&rx));
+        Follower { shared, orders }
+    }
+
+    fn wish(&self, change: impl FnOnce(&mut Wish)) {
+        let mut wish = lock(&self.shared.wish);
+        let before = (wish.wanted(), wish.queue, wish.quit);
+        change(&mut wish);
+        if before != (wish.wanted(), wish.queue, wish.quit) {
+            wish.changed();
+            self.shared.woken.notify_all();
+        }
+    }
+
+    /// What the screens show now: the player of the PC, and its queue too.
+    pub fn want(&self, follow: bool, queue: bool) {
+        self.wish(|w| (w.follow, w.queue) = (follow, queue));
+    }
+
+    /// Whether the app is on screen.
+    pub fn show(&self, visible: bool) {
+        self.wish(|w| w.visible = visible);
+    }
+
+    pub fn news(&self) -> News {
+        lock(&self.shared.news).clone()
+    }
+
+    /// The order the PC refused since the last call.
+    pub fn take_refused(&self) -> Option<String> {
+        lock(&self.shared.news).refused.take()
+    }
+
+    pub fn order(&self, order: Order) {
+        let mut news = lock(&self.shared.news);
+        let position = news.position();
+        if let Some(p) = &mut news.playing {
+            p.position = position;
+            p.expect(&order);
+            news.at = Some(Instant::now());
+        }
+        drop(news);
+        let _ = self.orders.send(order);
+    }
+}
+
+impl Drop for Follower {
+    fn drop(&mut self) {
+        self.wish(|w| w.quit = true);
+    }
+}
+
+impl Following {
+    fn follow(&self) {
+        let mut known: Option<u64> = None;
+        let mut queue: Option<u64> = None;
+        let mut pause = FIRST_RETRY;
+        let mut seen = 0;
+        loop {
+            let (round, wants_queue) = {
+                let wish = lock(&self.wish);
+                let idle = |w: &mut Wish| !w.wanted() && !w.quit;
+                let wish = (self.woken.wait_while(wish, idle)).unwrap_or_else(|e| e.into_inner());
+                if wish.quit {
+                    return;
+                }
+                (wish.round, wish.queue)
+            };
+            if round != seen {
+                // It may have been away for long: what it knows is asked for again.
+                (known, queue, pause, seen) = (None, None, FIRST_RETRY, round);
+            }
+            let line = Line { of: self, round };
+            let news = self.pc.state_on(known, Some(&line)).and_then(|state| {
+                let new = state.queue.filter(|q| wants_queue && Some(*q) != queue);
+                let list = new.map(|_| self.pc.queue()).transpose()?;
+                Ok((state, new, list))
+            });
+            let mut wish = lock(&self.wish);
+            wish.line = None;
+            if wish.round != round {
+                continue;
+            }
+            match news {
+                Ok((state, new, list)) => {
+                    drop(wish);
+                    known = Some(state.v);
+                    queue = new.or(queue);
+                    pause = FIRST_RETRY;
+                    let mut news = lock(&self.news);
+                    news.playing = Some(state);
+                    news.at = Some(Instant::now());
+                    news.trouble = None;
+                    if let Some(list) = list {
+                        news.queue = Arc::new(list);
+                    }
+                    drop(news);
+                    (self.wake)();
+                }
+                Err(e) => {
+                    drop(wish);
+                    (known, queue) = (None, None);
+                    let mut news = lock(&self.news);
+                    let position = news.position();
+                    if let Some(p) = &mut news.playing {
+                        p.position = position;
+                    }
+                    news.trouble = Some(e.to_string());
+                    drop(news);
+                    (self.wake)();
+                    let wish = lock(&self.wish);
+                    let same = |w: &mut Wish| w.round == round;
+                    drop(self.woken.wait_timeout_while(wish, pause, same));
+                    pause = (pause * 2).min(LAST_RETRY);
+                }
+            }
+        }
+    }
+
+    fn send(&self, orders: &Receiver<Order>) {
+        while let Ok(first) = orders.recv() {
+            let mut waiting = vec![first];
+            waiting.extend(orders.try_iter());
+            for (i, order) in waiting.iter().enumerate() {
+                if waiting.get(i + 1).is_some_and(|n| order.replaced_by(n)) {
+                    continue;
+                }
+                if let Err(e) = self.pc.order(order) {
+                    lock(&self.news).refused = Some(e.to_string());
+                    (self.wake)();
+                }
+            }
+        }
+    }
+}
+
+/// The phone's queue for the PC, in the same order and at the same place, without the tracks that
+/// only the phone has, and how many those are.
+pub fn outgoing(saved: &SavedQueue, playing: bool) -> (link::Queue, usize) {
+    let mut queue = link::Queue {
+        playing,
+        shuffle: saved.shuffle,
+        repeat: saved.repeat,
+        ..link::Queue::default()
+    };
+    for (i, (id, ord)) in saved.tracks.iter().enumerate() {
+        let Some(token) = token(id) else { continue };
+        // If the current one stays here, the next one takes its place, from its beginning.
+        if queue.current.is_none() && saved.current.is_some_and(|c| i >= c) {
+            queue.current = Some(queue.tracks.len());
+            if saved.current == Some(i) {
+                queue.position = saved.position.max(0.0);
+            }
+        }
+        queue.tracks.push(Queued {
+            id: token.to_string(),
+            ord: *ord,
+            ..Queued::default()
+        });
+    }
+    let left = saved.tracks.len() - queue.tracks.len();
+    (queue, left)
+}
+
+/// The queue of the PC for the phone. `sent` is the whole queue of the phone when it was handed
+/// over: if the PC still has it, the tracks that only the phone has come back to their places.
+pub fn incoming(queue: &link::Queue, sent: Option<&SavedQueue>) -> SavedQueue {
+    let ids = |token: &str| TrackId::new(format!("{PREFIX}{token}"));
+    let mut back = SavedQueue {
+        tracks: (queue.tracks.iter().filter(|t| !t.id.is_empty()))
+            .map(|t| (ids(&t.id), t.ord))
+            .collect(),
+        current: None,
+        position: queue.position,
+        shuffle: queue.shuffle,
+        repeat: queue.repeat,
+        auto: Vec::new(),
+    };
+    let known = |i: &usize| queue.tracks.get(*i).is_some_and(|t| !t.id.is_empty());
+    if let Some(at) = queue.current {
+        back.current = Some(
+            queue.tracks[..at.min(queue.tracks.len())]
+                .iter()
+                .filter(|t| !t.id.is_empty())
+                .count(),
+        );
+        if !known(&at) {
+            back.position = 0.0;
+        }
+    }
+    let Some(sent) = sent else { return back };
+    let of_pc: Vec<usize> = (0..sent.tracks.len())
+        .filter(|&i| token(&sent.tracks[i].0).is_some())
+        .collect();
+    let same = of_pc.len() == queue.tracks.len()
+        && sent.shuffle == queue.shuffle
+        && (of_pc.iter().zip(&queue.tracks))
+            .all(|(&i, t)| token(&sent.tracks[i].0) == Some(t.id.as_str()));
+    if !same {
+        return back;
+    }
+    SavedQueue {
+        tracks: sent.tracks.clone(),
+        current: queue.current.and_then(|at| of_pc.get(at).copied()),
+        ..back
+    }
+}
+
+/// The tracks of the queue of the PC that are not in `lib`, made from what the PC says of them, so
+/// that the phone can show and play them all the same.
+pub fn strangers(
+    queue: &link::Queue,
+    known: impl Fn(&TrackId) -> bool,
+) -> HashMap<TrackId, Arc<Track>> {
+    (queue.tracks.iter())
+        .filter(|t| !t.id.is_empty())
+        .map(|t| (TrackId::new(format!("{PREFIX}{}", t.id)), t))
+        .filter(|(id, _)| !known(id))
+        .map(|(id, t)| {
+            let track = Track {
+                id: id.clone(),
+                title: t.title.clone(),
+                artist: t.artist.clone(),
+                ..Track::default()
+            };
+            (id, Arc::new(track))
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn saved(ids: &[&str], current: usize, position: f64) -> SavedQueue {
+        SavedQueue {
+            tracks: (ids.iter().enumerate())
+                .map(|(i, id)| (TrackId::new(*id), i as u64))
+                .collect(),
+            current: Some(current),
+            position,
+            ..Default::default()
+        }
+    }
+
+    const A: &str = "pc:00000000000000aa";
+    const B: &str = "pc:00000000000000bb";
+    const OWN: &str = "/storage/emulated/0/Music/a.flac";
+
+    #[test]
+    fn only_the_tracks_of_the_pc_go_to_the_pc() {
+        let (queue, left) = outgoing(&saved(&[OWN, A, OWN, B], 1, 33.0), true);
+        let ids: Vec<&str> = queue.tracks.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(ids, ["00000000000000aa", "00000000000000bb"]);
+        assert_eq!((left, queue.current, queue.position), (2, Some(0), 33.0));
+        assert!(queue.playing);
+        // The one that plays stays on the phone: the next one starts from its beginning.
+        let (queue, _) = outgoing(&saved(&[A, OWN, B], 1, 33.0), true);
+        assert_eq!((queue.current, queue.position), (Some(1), 0.0));
+        // Nothing after it is on the PC.
+        let (queue, _) = outgoing(&saved(&[A, OWN], 1, 33.0), true);
+        assert_eq!((queue.tracks.len(), queue.current), (1, None));
+        assert_eq!(outgoing(&saved(&[OWN], 0, 3.0), true).0.tracks, []);
+    }
+
+    #[test]
+    fn the_queue_comes_back_with_what_had_stayed_on_the_phone() {
+        let before = saved(&[OWN, A, OWN, B], 1, 33.0);
+        let (mut queue, _) = outgoing(&before, true);
+        (queue.current, queue.position) = (Some(1), 12.0);
+        let back = incoming(&queue, Some(&before));
+        assert_eq!(back.tracks, before.tracks);
+        assert_eq!((back.current, back.position), (Some(3), 12.0));
+        // Another queue was played on the PC meanwhile: that one comes.
+        queue.tracks.swap(0, 1);
+        let back = incoming(&queue, Some(&before));
+        let ids: Vec<&str> = back.tracks.iter().map(|t| t.0.as_str()).collect();
+        assert_eq!(ids, [B, A]);
+        assert_eq!(back.current, Some(1));
+    }
+
+    #[test]
+    fn a_file_outside_the_library_of_the_pc_stays_there() {
+        let named = |id: &str, title: &str| Queued {
+            id: id.into(),
+            title: title.into(),
+            ..Default::default()
+        };
+        let queue = link::Queue {
+            tracks: vec![
+                named("", "aberta"),
+                named("00000000000000aa", "A"),
+                named("", "outra"),
+                named("00000000000000bb", "B"),
+            ],
+            current: Some(2),
+            position: 50.0,
+            ..Default::default()
+        };
+        let back = incoming(&queue, None);
+        assert_eq!(back.tracks.len(), 2);
+        assert_eq!((back.current, back.position), (Some(1), 0.0));
+        let unknown = strangers(&queue, |id| id.as_str() == A);
+        assert_eq!(unknown.len(), 1);
+        assert_eq!(unknown[&TrackId::new(B)].title, "B");
+    }
+
+    #[test]
+    fn dragging_a_slider_sends_only_where_it_is_now() {
+        let drag = [Order::Volume(0.1), Order::Volume(0.2)];
+        assert!(drag[0].replaced_by(&drag[1]));
+        assert!(!drag[0].replaced_by(&Order::Next));
+        assert!(!Order::Next.replaced_by(&Order::Next));
+        assert_eq!(drag[1].path(), "/api/volume?to=0.200");
+        assert_eq!(Order::Repeat(Repeat::All).path(), "/api/repeat?mode=all");
+    }
+
+    #[test]
+    fn an_older_pc_is_understood_and_known_by_the_missing_queue() {
+        let old = r##"{"v":3,"track":{"uid":4,"title":"T","cover":"/cover/00000000000000aa?r=0"},
+            "playing":true,"position":5.5,"volume":0.5,"shuffle":false,"repeat":"one","next":[],
+            "colors":{"bg":"#000000"},"out":{"tab":""}}"##;
+        let state: Playing = serde_json::from_str(old).unwrap();
+        assert_eq!((state.queue, state.repeat()), (None, Repeat::One));
+        assert_eq!(state.track.unwrap().cover_id(), TrackId::new(A));
+    }
 
     #[test]
     fn only_a_well_formed_key_is_taken_from_the_answer_to_the_code() {

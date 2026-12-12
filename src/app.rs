@@ -1169,6 +1169,15 @@ impl App {
         self.player.play(tracks, start);
     }
 
+    /// Goes on with a queue that the phone was playing. See [`Player::take_over`].
+    pub fn take_over(&mut self, saved: &SavedQueue, play: bool) {
+        let lib = self.lib.clone();
+        let taken = (self.player).take_over(saved, |id| lib.track(id).cloned(), play);
+        if taken && let Some((_, _, Undo::Queue(..))) = self.undo {
+            self.undo = None;
+        }
+    }
+
     fn undo(&mut self) {
         let Some((_, _, undo)) = self.undo.take() else {
             return;

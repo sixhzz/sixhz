@@ -30,7 +30,7 @@ use wasapi::{
 #[path = "../android/src/aaudio.rs"]
 mod aaudio;
 #[cfg(target_os = "android")]
-pub use aaudio::run;
+pub use aaudio::{routed, run};
 
 /// The mixer of the system, which every sound goes through outside exclusive mode.
 const MIXER: &str = if cfg!(target_os = "android") {
@@ -50,6 +50,9 @@ pub struct DeviceInfo {
     pub name: String,
 }
 
+/// On Android the player itself changes the rate, when one is chosen, also without exclusive mode.
+const OWN_RATE: bool = cfg!(target_os = "android");
+
 /// What is really happening between the file and the DAC, for the quality panel.
 #[derive(Clone, PartialEq, Debug)]
 pub struct SignalPath {
@@ -59,7 +62,7 @@ pub struct SignalPath {
     /// Bits and rate handed to the device (exclusive) or to the Windows mixer (shared).
     pub out_bits: u32,
     pub out_rate: u32,
-    /// Why exclusive mode was asked for and not used.
+    /// Why exclusive mode was asked for and not used, or the chosen output on Android.
     pub fallback: Option<String>,
 }
 
@@ -75,7 +78,7 @@ impl SignalPath {
 
     /// True when the player changes the rate for a device that does not take the file's own.
     pub fn resampled(&self) -> bool {
-        self.exclusive && self.out_rate != self.source.rate
+        (self.exclusive || OWN_RATE) && self.out_rate != self.source.rate
     }
 }
 
@@ -267,6 +270,11 @@ const NO_DEVICE: &str = "Nenhum dispositivo de som foi encontrado.";
 trait Devices {
     fn default_id(&self) -> Option<String>;
     fn is_active(&self, id: &str) -> bool;
+    /// True when shared mode too plays at the first of the rates asked for that it can, so that
+    /// other files are resampled for it here. Windows leaves that to its mixer.
+    fn shared_takes_rates(&self) -> bool {
+        false
+    }
     /// `wide` asks exclusive mode for a container wider than a 16-bit source. Exclusive mode
     /// takes the first of `rates` that the device accepts; see [`rates`].
     fn open(
@@ -1217,7 +1225,7 @@ impl Engine {
         let (mut stream, path) = self
             .devices
             .open(&wanted, format, exclusive, wide, &rates)?;
-        if path.exclusive {
+        if path.exclusive || self.devices.shared_takes_rates() {
             self.learned.retain(|l| l.0 != format.rate);
             self.learned.push((format.rate, stream.rate));
             // With a chosen rate even a file at that rate gets one, for the next file's sake.
@@ -2075,6 +2083,8 @@ mod tests {
         fallback: bool,
         /// Rates taken in exclusive mode; none for shared mode only.
         rates: Vec<u32>,
+        /// They are taken in shared mode, as on Android.
+        shared: bool,
         /// Asked for a wide container, by stream opened.
         wide: Vec<bool>,
     }
@@ -2114,6 +2124,10 @@ mod tests {
             self.0.borrow().active.contains(&id)
         }
 
+        fn shared_takes_rates(&self) -> bool {
+            self.0.borrow().shared
+        }
+
         fn open(
             &self,
             id: &str,
@@ -2126,7 +2140,7 @@ mod tests {
             let taken = self.0.borrow().rates.clone();
             let accepts = |_, _, _, rate| taken.contains(&rate).then_some(());
             let chosen = choose(format, wide, rates, accepts);
-            let exclusive = chosen.is_some();
+            let exclusive = chosen.is_some() && !self.0.borrow().shared;
             let rate = chosen.map_or(format.rate, |c| c.3);
             let wide = chosen.is_some_and(|c| c.0 > 16) && format.bits == Some(16);
             self.0.borrow_mut().wide.push(wide);
@@ -2510,6 +2524,40 @@ mod tests {
             .map(|i| (f64::from(heard[i]) - f64::from(ideal[i])).abs())
             .fold(0.0, f64::max);
         assert!(worst < 2e-4 * 2_147_483_648.0, "{worst}");
+    }
+
+    #[test]
+    fn a_chosen_rate_also_counts_in_the_shared_mode_of_android() {
+        let sound = Fake::with(&["a"], "a");
+        sound.set(|s| (s.rates, s.shared) = (vec![44_100, 48_000, 96_000], true));
+        let (mut e, tx, _commands) = engine(&sound);
+        // Each file at its own rate: nothing is resampled here.
+        tx.send(tone_chunk(0, 1, 44_100, 8_820)).unwrap();
+        play_until(&mut e, &sound, 2 * 8_000);
+        assert!(e.stream.as_ref().unwrap().resampler.is_none());
+        assert_eq!(e.path.clone().unwrap().out_rate, 44_100);
+
+        e.shared.set_out_rate(Some(48_000));
+        e.shared.config_version.fetch_add(1, AcqRel);
+        let again = e.shared.generation.fetch_add(1, AcqRel) + 1;
+        e.turn();
+        sound.set(|s| s.heard.clear());
+        tx.send(tone_chunk(again, 1, 44_100, 8_820)).unwrap();
+        tx.send(tone_chunk(again, 2, 96_000, 19_200)).unwrap();
+        let heard = play_until(&mut e, &sound, 2 * 18_000);
+        assert_eq!(
+            sound.opened(),
+            ["a", "a"],
+            "opened again between the tracks"
+        );
+        let path = e.path.clone().unwrap();
+        assert!(!path.exclusive);
+        assert_eq!((path.source.rate, path.out_rate), (96_000, 48_000));
+        let ideal = tone(48_000, 18_000);
+        let worst = (2 * 480..2 * 18_000)
+            .map(|i| (f64::from(heard[i]) - f64::from(ideal[i])).abs())
+            .fold(0.0, f64::max);
+        assert!(worst < 0.01 * 2_147_483_648.0, "{worst}");
     }
 
     #[test]

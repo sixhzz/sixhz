@@ -40,7 +40,9 @@ pub mod loudness;
 pub mod meter;
 #[path = "../../src/output.rs"]
 pub mod output;
+pub mod outs;
 pub mod pages;
+pub mod pc;
 #[path = "../../src/player.rs"]
 pub mod player;
 #[path = "../../src/queue.rs"]
@@ -51,6 +53,7 @@ pub mod resample;
 pub mod signal;
 #[path = "../../src/sleep.rs"]
 pub mod sleep;
+pub mod som;
 #[path = "../../src/sound.rs"]
 pub mod sound;
 #[path = "../../src/source.rs"]
@@ -59,6 +62,8 @@ pub mod store;
 #[path = "../../src/theme.rs"]
 pub mod theme;
 pub mod touch;
+pub mod tuning;
+pub mod usb;
 #[path = "../../src/widgets.rs"]
 pub mod widgets;
 

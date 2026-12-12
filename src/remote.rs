@@ -9,7 +9,8 @@
 //!
 //! The sixhz app for Android pairs with the same code, finds this PC by a broadcast that
 //! [`answer_finders`] answers, reads the whole library at once and fetches the files themselves,
-//! which it decodes on the phone. What both sides say is in [`crate::link`].
+//! which it decodes on the phone. It also controls this player, and moves the whole play queue from
+//! one to the other. What both sides say is in [`crate::link`].
 
 use crate::app::{Action, App};
 use crate::cast::{Cast, Device, Event, Order};
@@ -18,7 +19,7 @@ use crate::library::{Library, Track};
 use crate::link;
 use crate::pages::note;
 use crate::qobuz::QobuzCovers;
-use crate::queue::Repeat;
+use crate::queue::{Entry, Repeat, SavedQueue};
 use crate::source::{LocalFiles, Sources, TrackId};
 use crate::widgets::*;
 use eframe::egui::{self, Color32, Context, Rect, RichText, Sense, Ui, Vec2, pos2, vec2};
@@ -49,6 +50,8 @@ const MAX_HEAD: usize = 8 * 1024;
 const MAX_TARGET: usize = 2048;
 const MAX_HEADERS: usize = 40;
 const MAX_BODY: usize = 4 * 1024;
+/// For a play queue, which only a device with the key may send.
+const MAX_QUEUE: usize = 2 * 1024 * 1024;
 const MAX_REQUESTS: usize = 1000;
 const UPCOMING: usize = 8;
 /// A device that asked for nothing in this long no longer counts as connected.
@@ -185,6 +188,7 @@ enum How {
 #[derive(Debug, PartialEq)]
 enum Command {
     Toggle,
+    Pause,
     Next,
     Previous,
     Seek(f64),
@@ -193,6 +197,8 @@ enum Command {
     Repeat(Repeat),
     /// Plays this queue entry.
     Entry(u64),
+    /// Takes the queue of the phone over, and plays it or waits there.
+    Queue(SavedQueue, bool),
     Favorite,
     /// An album, named by its cover key.
     Album(TrackId, How),
@@ -218,6 +224,7 @@ fn run(app: &mut App, command: Command) -> bool {
     let player = &mut app.player;
     match command {
         Command::Toggle => player.toggle(),
+        Command::Pause => player.pause(),
         Command::Next => player.next(),
         Command::Previous => player.previous(),
         Command::Seek(at) => player.seek(at),
@@ -232,6 +239,7 @@ fn run(app: &mut App, command: Command) -> bool {
                 player.play_entry(uid);
             }
         }
+        Command::Queue(saved, play) => app.take_over(&saved, play),
         Command::Favorite => return favorite(app),
         Command::Album(id, how) => {
             let lib = app.lib.clone();
@@ -318,6 +326,8 @@ struct State {
     shuffle: bool,
     repeat: &'static str,
     next: Vec<Upcoming>,
+    /// Changes with the play queue, which the phone then reads again.
+    queue: u64,
     colors: Colors,
 }
 
@@ -377,8 +387,7 @@ fn cover_key(lib: &Library, track: &Track) -> TrackId {
 }
 
 /// The state as the devices see it, and the ids its covers name.
-fn snapshot(app: &App, shared: &Shared) -> (State, Vec<(u64, TrackId)>) {
-    let entries = app.player.entries();
+fn snapshot(app: &App, shared: &Shared, entries: &[Entry]) -> (State, Vec<(u64, TrackId)>) {
     let current = app.player.current();
     let at = current
         .as_ref()
@@ -422,6 +431,7 @@ fn snapshot(app: &App, shared: &Shared) -> (State, Vec<(u64, TrackId)>) {
         shuffle: app.player.shuffle(),
         repeat,
         next,
+        queue: 0,
         colors: colors(),
     };
     (state, ids)
@@ -429,9 +439,13 @@ fn snapshot(app: &App, shared: &Shared) -> (State, Vec<(u64, TrackId)>) {
 
 /// Tells the devices, only when something changed or the position is not where they think.
 fn publish(app: &App, shared: &Shared) {
-    let (state, ids) = snapshot(app, shared);
-    {
+    let entries = app.player.entries();
+    let (mut state, ids) = snapshot(app, shared, &entries);
+    let moved = {
         let news = lock(&shared.news);
+        let same = |(a, b): (&Entry, &Entry)| a.uid == b.uid && Arc::ptr_eq(&a.track, &b.track);
+        let moved = news.queue.len() != entries.len() || !news.queue.iter().zip(&entries).all(same);
+        state.queue = news.state.queue + u64::from(moved);
         let same = State {
             position: news.state.position,
             ..state.clone()
@@ -440,13 +454,17 @@ fn publish(app: &App, shared: &Shared) {
         if same && !drift && Arc::ptr_eq(&news.lib, &app.lib) {
             return;
         }
-    }
+        moved
+    };
     shared.register(ids.iter().cloned());
     let mut news = lock(&shared.news);
     news.version += 1;
     news.state = state;
     news.at = Some(Instant::now());
     news.lib = app.lib.clone();
+    if moved {
+        news.queue = entries.into();
+    }
     news.cover = ids.into_iter().next();
     drop(news);
     shared.changed.notify_all();
@@ -477,6 +495,7 @@ struct Published {
     /// When `state.position` was true.
     at: Option<Instant>,
     lib: Arc<Library>,
+    queue: Arc<[Entry]>,
     /// The cover of the current track, which is always known.
     cover: Option<(u64, TrackId)>,
     out: Out,
@@ -1176,7 +1195,12 @@ fn connection(mut stream: TcpStream, peer: SocketAddr, shared: &Shared) {
     let mut buffer = Vec::new();
     let stop = &shared.stop;
     for _ in 0..MAX_REQUESTS {
-        let head = match next_request(&mut stream, &mut buffer, &shared.limits, stop) {
+        // A long body is read only from a device that may send it.
+        let trusted = |head: &Head| {
+            head.header("x-sixhz") == Some("1")
+                && head.cookie().is_some_and(|k| shared.key_matches(k))
+        };
+        let head = match next_request(&mut stream, &mut buffer, &shared.limits, stop, &trusted) {
             Ok(head) => head,
             Err(End::Bad(status)) => {
                 let bad = Response::text(status, "Pedido inválido");
@@ -1255,12 +1279,16 @@ fn next_request(
     buffer: &mut Vec<u8>,
     limits: &Limits,
     stop: &AtomicBool,
+    trusted: &dyn Fn(&Head) -> bool,
 ) -> Result<Head, End> {
     // A request that trickles in byte by byte still has to end in time.
     let mut deadline = (!buffer.is_empty()).then(|| Instant::now() + limits.request);
     let idle = Instant::now() + limits.idle;
     loop {
         if let Some((mut head, used)) = parse(buffer).map_err(End::Bad)? {
+            if head.length > MAX_BODY && !trusted(&head) {
+                return Err(End::Bad(403));
+            }
             let end = used + head.length;
             while buffer.len() < end {
                 let until = deadline.unwrap_or_else(|| Instant::now() + limits.request);
@@ -1397,7 +1425,8 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<Option<(Head, usize)>, u16> {
         head.headers.push((name, value));
     }
     head.length = length.unwrap_or(0);
-    if head.length > MAX_BODY {
+    let queue = method == "POST" && target == link::QUEUE;
+    if head.length > if queue { MAX_QUEUE } else { MAX_BODY } {
         return Err(413);
     }
     if head.headers.iter().filter(|h| h.0 == "host").count() != 1 {
@@ -1730,7 +1759,8 @@ fn route(head: &Head, local: SocketAddr, peer: IpAddr, shared: &Shared) -> Respo
     match (head.method.as_str(), head.path.as_str()) {
         ("GET", "/") => page(shared, by_link),
         ("GET", "/manifest.webmanifest") => manifest(shared),
-        ("GET", "/api/state") => state(head, shared),
+        ("GET", link::STATE) => state(head, shared),
+        ("GET", link::QUEUE) => Response::json(&whole_queue(shared)),
         ("GET", "/api/search") => search(head, shared),
         ("GET", link::LIBRARY) => Response::json(&shared.catalog().listing()),
         ("GET", path) if path.starts_with(link::FILE) => file(head, shared),
@@ -1831,6 +1861,70 @@ fn state(head: &Head, shared: &Shared) -> Response {
         };
     }
     Response::json(&news.sent())
+}
+
+/// The play queue for the phone app, which can go on with it from where it is. Tracks are named as
+/// in [`Catalog`], and one that is not in the library only by its title.
+fn whole_queue(shared: &Shared) -> link::Queue {
+    let catalog = shared.catalog();
+    let news = lock(&shared.news);
+    let entries = news.queue.clone();
+    let uid = news.state.track.as_ref().map(|t| t.uid);
+    let mut queue = link::Queue {
+        tracks: Vec::with_capacity(entries.len()),
+        current: entries.iter().position(|e| Some(e.uid) == uid),
+        position: news.position(),
+        playing: news.state.playing,
+        shuffle: news.state.shuffle,
+        repeat: match news.state.repeat {
+            "all" => Repeat::All,
+            "one" => Repeat::One,
+            _ => Repeat::Off,
+        },
+    };
+    drop(news);
+    for e in entries.iter() {
+        let token = lasting_token(&catalog.key, &e.track.id);
+        let known = catalog.tracks.contains_key(&token);
+        queue.tracks.push(link::Queued {
+            id: if known {
+                format!("{token:016x}")
+            } else {
+                String::new()
+            },
+            ord: e.ord(),
+            uid: e.uid,
+            title: e.track.title.clone(),
+            artist: e.track.artist.clone(),
+        });
+    }
+    queue
+}
+
+/// The queue the phone sent, with the files its tokens name. Those of no file of the library are
+/// left out when it is put to use. None when it makes no sense or names nothing.
+fn taken_queue(body: &[u8], shared: &Shared) -> Option<Command> {
+    let queue: link::Queue = serde_json::from_slice(body).ok()?;
+    let catalog = shared.catalog();
+    let file = |token: &str| {
+        let token = u64::from_str_radix(token, 16).ok()?;
+        Some(catalog.tracks.get(&token)?.id.clone())
+    };
+    // Far more than any place in a queue, and far from overflowing.
+    let place = |ord: u64| ord.min(u32::MAX.into());
+    let tracks: Vec<(TrackId, u64)> = (queue.tracks.iter())
+        .map(|t| (file(&t.id).unwrap_or_default(), place(t.ord)))
+        .collect();
+    let known = tracks.iter().any(|t| t.0 != TrackId::default());
+    let saved = SavedQueue {
+        tracks,
+        current: queue.current,
+        position: queue.position,
+        shuffle: queue.shuffle,
+        repeat: queue.repeat,
+        auto: Vec::new(),
+    };
+    (known && queue.position.is_finite()).then_some(Command::Queue(saved, queue.playing))
 }
 
 #[derive(Serialize)]
@@ -1981,6 +2075,8 @@ fn command(head: &Head, name: &str, peer: IpAddr, shared: &Shared) -> Response {
     };
     let command = match name {
         "toggle" => Some(Command::Toggle),
+        "pause" => Some(Command::Pause),
+        "queue" => taken_queue(&head.body, shared),
         "next" => Some(Command::Next),
         "previous" => Some(Command::Previous),
         "seek" => number("to").map(|s| Command::Seek(s.max(0.0))),
@@ -2472,7 +2568,7 @@ mod tests {
         });
         let start = Instant::now();
         let mut buffer = Vec::new();
-        let result = next_request(&mut server, &mut buffer, &limits, &stop);
+        let result = next_request(&mut server, &mut buffer, &limits, &stop, &|_| true);
         assert_eq!(result.err(), Some(End::Slow));
         assert!(start.elapsed() < Duration::from_millis(900));
         drop(server);
@@ -2481,7 +2577,7 @@ mod tests {
         // Silent: the connection is closed after the idle time.
         let (_client, mut server) = pair();
         let start = Instant::now();
-        let result = next_request(&mut server, &mut Vec::new(), &limits, &stop);
+        let result = next_request(&mut server, &mut Vec::new(), &limits, &stop, &|_| true);
         assert_eq!(result.err(), Some(End::Closed));
         assert!(start.elapsed() < Duration::from_millis(800));
 
@@ -2491,8 +2587,8 @@ mod tests {
             .write_all(b"GET /a HTTP/1.1\r\nHost: h\r\n\r\nGET /b HTTP/1.1\r\nHost: h\r\n\r\n")
             .unwrap();
         let mut buffer = Vec::new();
-        let first = next_request(&mut server, &mut buffer, &limits, &stop).unwrap();
-        let second = next_request(&mut server, &mut buffer, &limits, &stop).unwrap();
+        let first = next_request(&mut server, &mut buffer, &limits, &stop, &|_| true).unwrap();
+        let second = next_request(&mut server, &mut buffer, &limits, &stop, &|_| true).unwrap();
         assert_eq!((first.path.as_str(), second.path.as_str()), ("/a", "/b"));
     }
 
@@ -3066,8 +3162,12 @@ mod tests {
 
     /// A server whose library has two short WAV files, one with a cover beside it.
     fn server_with_library(name: &str) -> (Server, u16, Vec<std::path::PathBuf>) {
+        library_server(name, LIMITS)
+    }
+
+    fn library_server(name: &str, limits: Limits) -> (Server, u16, Vec<std::path::PathBuf>) {
         let sources = Sources::new(vec![Box::new(LocalFiles)]);
-        let (server, port) = test_server_with(LIMITS, sources);
+        let (server, port) = test_server_with(limits, sources);
         let dir = temp(&format!("{name}-{}", to_hex(&random_key().unwrap())));
         std::fs::create_dir_all(&dir).unwrap();
         let paths: Vec<_> = ["a.wav", "b.wav"].map(|f| dir.join(f)).into();
@@ -3264,6 +3364,266 @@ mod tests {
         std::thread::sleep(Duration::from_millis(300));
         let gone = files.open(&id).err().unwrap().to_string();
         assert!(gone.contains("o PC não respondeu"), "{gone}");
+    }
+
+    /// Puts these files in the queue that the server shows, the second one playing.
+    fn publish_queue(server: &Server, paths: &[std::path::PathBuf]) -> Vec<u64> {
+        let mut queue = crate::queue::Queue::new(1);
+        let track = |p: &std::path::PathBuf| {
+            Arc::new(Track {
+                title: p.file_stem().unwrap().to_string_lossy().into(),
+                ..crate::library::read(p).unwrap()
+            })
+        };
+        queue.replace(paths.iter().map(track).collect(), 0);
+        let uids: Vec<u64> = queue.entries.iter().map(|e| e.uid).collect();
+        let mut news = lock(&server.shared.news);
+        news.version += 1;
+        news.state = State {
+            track: Some(Now {
+                uid: uids[1],
+                title: "Agora".into(),
+                duration: 200.0,
+                cover: server.shared.cover_url(0xaa, false),
+                ..Default::default()
+            }),
+            position: 42.0,
+            volume: 0.5,
+            repeat: "all",
+            queue: news.state.queue + 1,
+            ..Default::default()
+        };
+        news.queue = queue.entries.into();
+        drop(news);
+        server.shared.changed.notify_all();
+        uids
+    }
+
+    #[test]
+    fn the_phone_controls_the_player_and_reads_its_queue() {
+        use crate::client::Order;
+        let (server, port, mut paths) = server_with_library("phone-control");
+        // A file opened by hand, outside the library.
+        let outside = temp("phone-control-outside.wav");
+        write_wav(&outside, &noise(4410, 16), 44_100, 2, 16);
+        paths.push(outside);
+        let uids = publish_queue(&server, &paths);
+        let phone = phone(port);
+
+        let state = phone.state(None).unwrap();
+        let now = state.track.clone().unwrap();
+        assert_eq!((now.title.as_str(), now.uid), ("Agora", uids[1]));
+        assert_eq!(now.cover_id().as_str(), "pc:00000000000000aa");
+        assert_eq!((state.volume, state.repeat()), (0.5, Repeat::All));
+        assert_eq!(state.queue, Some(1));
+
+        let queue = phone.queue().unwrap();
+        let ids: Vec<&str> = queue.tracks.iter().map(|t| t.id.as_str()).collect();
+        let tokens = [&paths[0], &paths[1]].map(|p| token_of(&server, p));
+        assert_eq!(ids, [tokens[0].as_str(), tokens[1].as_str(), ""]);
+        assert_eq!(queue.tracks[2].title, "phone-control-outside");
+        assert_eq!((queue.current, queue.position), (Some(1), 42.0));
+        assert_eq!(queue.tracks[0].uid, uids[0]);
+
+        let orders = [
+            (Order::Toggle, Command::Toggle),
+            (Order::Pause, Command::Pause),
+            (Order::Next, Command::Next),
+            (Order::Previous, Command::Previous),
+            (Order::Seek(61.5), Command::Seek(61.5)),
+            (Order::Volume(0.25), Command::Volume(0.25)),
+            (Order::Shuffle(true), Command::Shuffle(true)),
+            (Order::Repeat(Repeat::One), Command::Repeat(Repeat::One)),
+            (Order::Favorite, Command::Favorite),
+            (Order::Entry(uids[0]), Command::Entry(uids[0])),
+            (
+                Order::Add(tokens[0].clone()),
+                Command::Track(TrackId::local(&paths[0]), How::Add),
+            ),
+            (
+                Order::After(tokens[1].clone()),
+                Command::Track(TrackId::local(&paths[1]), How::Next),
+            ),
+        ];
+        for (order, command) in orders {
+            phone.order(&order).unwrap();
+            assert_eq!(server.commands.try_recv(), Ok(command), "{order:?}");
+        }
+    }
+
+    #[test]
+    fn the_phone_hands_its_queue_over_by_tokens_alone() {
+        let (server, port, paths) = server_with_library("phone-queue");
+        let phone = phone(port);
+        let saved = SavedQueue {
+            tracks: vec![
+                (TrackId::new("/storage/emulated/0/Music/own.flac"), 0),
+                (
+                    TrackId::new(format!("pc:{}", token_of(&server, &paths[1]))),
+                    1,
+                ),
+                (TrackId::new("pc:0000000000000001"), 2),
+                (
+                    TrackId::new(format!("pc:{}", token_of(&server, &paths[0]))),
+                    3,
+                ),
+            ],
+            current: Some(1),
+            position: 12.5,
+            shuffle: true,
+            repeat: Repeat::All,
+            auto: Vec::new(),
+        };
+        let (queue, left) = client::outgoing(&saved, true);
+        assert_eq!(left, 1);
+        phone.hand_over(&queue).unwrap();
+        let Ok(Command::Queue(got, true)) = server.commands.try_recv() else {
+            panic!("the queue did not arrive");
+        };
+        let ids: Vec<&TrackId> = got.tracks.iter().map(|t| &t.0).collect();
+        let local = [&paths[1], &paths[0]].map(|p| TrackId::local(p));
+        assert_eq!(ids, [&local[0], &TrackId::default(), &local[1]]);
+        assert_eq!((got.current, got.position), (Some(0), 12.5));
+        assert!(got.shuffle && got.repeat == Repeat::All);
+
+        // A queue of thousands passes, and one that names nothing here does not.
+        let many = link::Queue {
+            tracks: vec![queue.tracks[0].clone(); 6000],
+            ..Default::default()
+        };
+        phone.hand_over(&many).unwrap();
+        assert!(
+            matches!(server.commands.try_recv(), Ok(Command::Queue(q, false)) if q.tracks.len() == 6000)
+        );
+        let strange = link::Queue {
+            tracks: vec![queue.tracks[1].clone()],
+            ..Default::default()
+        };
+        let refused = phone.hand_over(&strange).unwrap_err().to_string();
+        assert!(refused.contains("não tem mais"), "{refused}");
+
+        // Without the key, or without the header, not even the body is read.
+        let path = paths[0].to_string_lossy().replace('\\', "/");
+        let post = |headers: &str, length: usize, body: &str| {
+            let request = format!(
+                "POST /api/queue HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{headers}\
+                 Content-Length: {length}\r\nConnection: close\r\n\r\n{body}"
+            );
+            ask(port, &request).0
+        };
+        let cookie = format!("Cookie: {COOKIE}={KEY}\r\n");
+        let both = format!("{cookie}X-Sixhz: 1\r\n");
+        assert_eq!(post("X-Sixhz: 1\r\n", 100_000, ""), 403);
+        assert_eq!(post(&cookie, 100_000, ""), 403);
+        assert_eq!(post(&cookie, 2, "{}"), 403);
+        assert_eq!(post(&both, MAX_QUEUE + 1, ""), 413);
+        for body in [
+            "nada".to_string(),
+            "{}".into(),
+            format!(r#"{{"tracks":[{{"id":"{path}"}}]}}"#),
+            r#"{"tracks":[{"id":"../../windows/win.ini"}]}"#.into(),
+        ] {
+            assert_eq!(post(&both, body.len(), &body), 400, "{body}");
+        }
+        assert_eq!(get(port, link::QUEUE, false).0, 403);
+        assert!(server.commands.try_recv().is_err());
+    }
+
+    fn until(what: &str, done: impl Fn() -> bool) {
+        let start = Instant::now();
+        while !done() {
+            assert!(start.elapsed() < Duration::from_secs(10), "{what}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn the_phone_follows_the_player_only_while_it_shows_it() {
+        use crate::client::{Follower, Order};
+        // On Windows a connection that waits for news is not cut from the phone's side, as it is
+        // on Android: here the PC soon ends the wait by itself.
+        let limits = Limits {
+            poll: Duration::from_millis(100),
+            ..LIMITS
+        };
+        let (server, port, paths) = library_server("phone-follow", limits);
+        publish_queue(&server, &paths);
+        let follower = Follower::start(phone(port), || {});
+        std::thread::sleep(Duration::from_millis(150));
+        assert!(follower.news().playing.is_none(), "nothing showed it yet");
+
+        follower.want(true, false);
+        until("the state", || follower.news().playing.is_some());
+        assert!(follower.news().queue.tracks.is_empty());
+        assert!((follower.news().position() - 42.0).abs() < 0.01, "paused");
+        // Opening the queue does not wait for the next news.
+        follower.want(true, true);
+        until("the queue", || follower.news().queue.tracks.len() == 2);
+        // A change there is heard of at once, with the queue that came with it.
+        publish_queue(
+            &server,
+            &[paths[0].clone(), paths[1].clone(), paths[0].clone()],
+        );
+        until("the change", || follower.news().queue.tracks.len() == 3);
+
+        // Off screen nothing is asked any more, and back on screen it goes on.
+        follower.show(false);
+        let seen = |s: &Server| lock(&s.shared.seen).values().max().copied();
+        std::thread::sleep(Duration::from_millis(300));
+        let last = seen(&server);
+        publish_queue(&server, &paths);
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(seen(&server), last);
+        follower.show(true);
+        until("the news missed", || {
+            follower.news().queue.tracks.len() == 2
+        });
+
+        follower.order(Order::Toggle);
+        assert!(follower.news().playing.unwrap().playing, "shown at once");
+        until("the order", || {
+            server.commands.try_recv() == Ok(Command::Toggle)
+        });
+
+        // The PC goes away and comes back.
+        drop(server);
+        until("the trouble", || follower.news().trouble.is_some());
+        follower.order(Order::Next);
+        until("the refusal", || follower.take_refused().is_some());
+        let again = Server::start(Config {
+            address: Ipv4Addr::LOCALHOST,
+            ports: vec![port],
+            finder: 0,
+            key: key_from_hex(KEY).unwrap(),
+            code: *b"123456",
+            ctx: None,
+            sources: Sources::new(Vec::new()),
+            limits: LIMITS,
+        });
+        until("the PC again", || follower.news().trouble.is_none());
+        drop(again);
+    }
+
+    #[test]
+    fn a_pc_without_the_queue_is_asked_to_be_updated() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let _ = (&stream).read(&mut [0; 4096]);
+                let _ = send(
+                    &mut &stream,
+                    &Response::text(404, "Não encontrado"),
+                    false,
+                    &AtomicBool::new(false),
+                );
+            }
+        });
+        let phone = phone(port);
+        let queue = link::Queue::default();
+        for answer in [phone.queue().map(drop), phone.hand_over(&queue)] {
+            assert_eq!(answer.unwrap_err().to_string(), client::OLD_PC);
+        }
     }
 
     #[test]

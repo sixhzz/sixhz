@@ -4,12 +4,14 @@
 use crate::app::{App, Field, Page, Section, Sheet, Shelf, Tab};
 use crate::bridge::{self, Permission};
 use crate::crossfeed::Crossfeed;
-use crate::eq::{self, Mode};
 use crate::icons::{self, Icon};
 use crate::library::{Library, Track};
-use crate::loudness::Leveling;
 use crate::queue::Repeat;
-use crate::touch::{self, TOUCH, card, chip, heading, icon_button, note, pill, round_button, row};
+use crate::source::TrackId;
+use crate::touch::{
+    self, Start, TOUCH, card, chip, choice, heading, icon_button, note, pill, play_all,
+    round_button, row,
+};
 use crate::widgets::*;
 use eframe::egui::{self, Align2, Rect, RichText, Sense, Ui, UiBuilder, pos2, vec2};
 use std::sync::Arc;
@@ -17,7 +19,9 @@ use std::sync::Arc;
 /// The height of the tabs and of the bar of what plays.
 pub const TABS: f32 = 64.0;
 pub const NOW: f32 = 68.0;
-const ROW: f32 = 64.0;
+pub const ROW: f32 = 64.0;
+/// Tracks listed for a search; the buttons play all that were found.
+const SHOWN: usize = 40;
 const NOTICES: &str = include_str!("../THIRD-PARTY-NOTICES.txt");
 
 pub fn tabs(app: &mut App, ui: &mut Ui) {
@@ -84,7 +88,7 @@ pub fn now_bar(app: &mut App, ui: &mut Ui) {
     if tapped.clicked() {
         app.player.toggle();
     } else if response.clicked() {
-        app.sheet = Some(Sheet::Player);
+        app.open(Sheet::Player);
     }
 }
 
@@ -105,12 +109,11 @@ pub fn page(app: &mut App, ui: &mut Ui) {
     match page {
         Page::Album(shelf, i) => album(app, ui, shelf, i),
         Page::Artist(shelf, i) => artist(app, ui, shelf, i),
-        Page::Equalizer => equalizer(app, ui),
         Page::Notices => notices(ui),
     }
 }
 
-fn spinner(ui: &mut Ui, text: &str) {
+pub fn spinner(ui: &mut Ui, text: &str) {
     ui.horizontal(|ui| {
         ui.add(egui::Spinner::new().size(18.0).color(theme().accent));
         ui.label(RichText::new(text).color(theme().muted));
@@ -170,8 +173,12 @@ fn shelf(app: &mut App, ui: &mut Ui, shelf: Shelf) {
             }
         }
     });
-    ui.add_space(6.0);
+    ui.add_space(2.0);
     let lib = app.library(shelf).clone();
+    if let Some(how) = play_all(ui, "Tocar tudo") {
+        app.play_all(lib.tracks.clone(), how);
+    }
+    ui.add_space(4.0);
     match app.sections[at] {
         Section::Albums => album_grid(app, ui, shelf, &lib),
         Section::Artists => artist_list(app, ui, shelf, &lib),
@@ -185,7 +192,7 @@ fn shelf(app: &mut App, ui: &mut Ui, shelf: Shelf) {
                         let t = &lib.tracks[i];
                         let under = format!("{} · {}", t.artist, t.album);
                         let response = track_row(ui, t, &under, None);
-                        track_menu(app, &response, t);
+                        track_menu(app, &response, || vec![t.clone()]);
                         if response.clicked() {
                             app.play(lib.tracks.clone(), i);
                         }
@@ -242,6 +249,7 @@ fn album_tile(app: &mut App, ui: &mut Ui, shelf: Shelf, lib: &Library, i: usize,
         body(13.5),
         theme().muted,
     );
+    track_menu(app, &response, || album.tracks.clone());
     if response.clicked() {
         app.pages.push(Page::Album(shelf, i));
     }
@@ -260,6 +268,7 @@ fn artist_list(app: &mut App, ui: &mut Ui, shelf: Shelf, lib: &Arc<Library>) {
                 let text = Rect::from_min_max(pos2(picture.right() + 14.0, rect.top()), rect.max);
                 let albums = count(artist.albums.len(), "álbum", "álbuns");
                 touch::two_lines(ui, text, &artist.name, &albums, theme().text);
+                track_menu(app, &response, || artist.tracks(lib));
                 if response.clicked() {
                     app.pages.push(Page::Artist(shelf, i));
                 }
@@ -292,15 +301,18 @@ fn track_row(ui: &mut Ui, track: &Arc<Track>, under: &str, number: Option<u32>) 
     response
 }
 
-/// What can be done with a track that is held.
-fn track_menu(app: &App, response: &egui::Response, track: &Arc<Track>) {
+/// What can be done with a track, an album or an artist that is held.
+fn track_menu(app: &mut App, response: &egui::Response, tracks: impl Fn() -> Vec<Arc<Track>>) {
     response.context_menu(|ui| {
         ui.spacing_mut().button_padding = vec2(18.0, 14.0);
+        if ui.button("Tocar agora").clicked() {
+            app.play_all(tracks(), Start::InOrder);
+        }
         if ui.button("Tocar a seguir").clicked() {
-            app.player.play_next(vec![track.clone()]);
+            app.add(tracks(), true);
         }
         if ui.button("Adicionar à fila").clicked() {
-            app.player.enqueue(vec![track.clone()]);
+            app.add(tracks(), false);
         }
     });
 }
@@ -336,20 +348,13 @@ fn album(app: &mut App, ui: &mut Ui, shelf: Shelf, i: usize) {
             }
             note(ui, &facts.join(" · "));
             ui.add_space(12.0);
-            ui.horizontal(|ui| {
-                if pill(ui, "Tocar", true).clicked() {
-                    app.player.set_shuffle(false);
-                    app.play(album.tracks.clone(), 0);
-                }
-                if pill(ui, "Aleatório", false).clicked() {
-                    app.player.set_shuffle(true);
-                    app.play(album.tracks.clone(), 0);
-                }
-            });
+            if let Some(how) = play_all(ui, "Tocar") {
+                app.play_all(album.tracks.clone(), how);
+            }
             ui.add_space(8.0);
             for (k, t) in album.tracks.iter().enumerate() {
                 let response = track_row(ui, t, &t.artist, Some(t.number));
-                track_menu(app, &response, t);
+                track_menu(app, &response, || vec![t.clone()]);
                 if response.clicked() {
                     app.play(album.tracks.clone(), k);
                 }
@@ -369,8 +374,8 @@ fn artist(app: &mut App, ui: &mut Ui, shelf: Shelf, i: usize) {
         .show(ui, |ui| {
             touch::title(ui, &artist.name);
             ui.add_space(10.0);
-            if pill(ui, "Tocar tudo", true).clicked() {
-                app.play(artist.tracks(&lib), 0);
+            if let Some(how) = play_all(ui, "Tocar tudo") {
+                app.play_all(artist.tracks(&lib), how);
             }
             heading(ui, "Álbuns");
             for &a in &artist.albums {
@@ -388,7 +393,9 @@ fn artist(app: &mut App, ui: &mut Ui, shelf: Shelf, i: usize) {
             if !artist.guest.is_empty() {
                 heading(ui, "Participações");
                 for (k, t) in artist.guest.iter().enumerate() {
-                    if track_row(ui, t, &t.album, None).clicked() {
+                    let response = track_row(ui, t, &t.album, None);
+                    track_menu(app, &response, || vec![t.clone()]);
+                    if response.clicked() {
                         app.play(artist.guest.clone(), k);
                     }
                 }
@@ -467,13 +474,26 @@ fn found(app: &mut App, ui: &mut Ui, shelf: Shelf, lib: &Library, query: &str, n
             app.pages.push(Page::Album(shelf, i));
         }
     }
-    let tracks: Vec<Arc<Track>> = tracks.into_iter().take(40).collect();
-    for (k, t) in tracks.iter().enumerate() {
+    if tracks.is_empty() {
+        return;
+    }
+    ui.add_space(6.0);
+    ui.push_id(shelf as usize, |ui| {
+        if let Some(how) = play_all(ui, "Tocar tudo") {
+            app.play_all(tracks.clone(), how);
+        }
+    });
+    let more = tracks.len().saturating_sub(SHOWN);
+    for (k, t) in tracks.iter().take(SHOWN).enumerate() {
         let response = track_row(ui, t, &t.artist, None);
-        track_menu(app, &response, t);
+        track_menu(app, &response, || vec![t.clone()]);
         if response.clicked() {
             app.play(tracks.clone(), k);
         }
+    }
+    if more > 0 {
+        let left = count(more, "outra música", "outras músicas");
+        note(ui, &format!("E mais {left}, que “Tocar tudo” também toca."));
     }
 }
 
@@ -517,7 +537,9 @@ fn pc(app: &mut App, ui: &mut Ui) {
                      e “Controlar o sixhz pelo celular” ligado, na mesma rede que o celular.",
                 );
             }
-            ui.add_space(6.0);
+            ui.add_space(4.0);
+            crate::pc::card(app, ui);
+            ui.add_space(4.0);
             if app.pc_lib.tracks.is_empty() {
                 if app.link.loading.is_none() {
                     note(ui, "O PC ainda não tem músicas na biblioteca do sixhz.");
@@ -627,14 +649,21 @@ fn field(ui: &mut Ui, text: &str, empty: &str, chosen: bool) -> bool {
 }
 
 fn keypad(app: &mut App, ui: &mut Ui) {
-    let address = app.link.field == Field::Address;
-    let last: &[&str] = if address {
+    let last: &[&str] = if app.link.field == Field::Address {
         &[".", "0", ":", "⌫"]
     } else {
         &["0", "⌫"]
     };
-    let rows: [&[&str]; 4] = [&["1", "2", "3"], &["4", "5", "6"], &["7", "8", "9"], last];
+    if let Some(key) = keys(ui, last) {
+        type_key(app, key);
+    }
+}
+
+/// The digits and, under them, the `last` row. Gives the key that was tapped.
+pub fn keys<'a>(ui: &mut Ui, last: &[&'a str]) -> Option<&'a str> {
+    let rows: [&[&'a str]; 4] = [&["1", "2", "3"], &["4", "5", "6"], &["7", "8", "9"], last];
     let gap = 8.0;
+    let mut tapped = None;
     for keys in rows {
         let width = (ui.available_width() - gap * (keys.len() - 1) as f32) / keys.len() as f32;
         ui.horizontal(|ui| {
@@ -649,11 +678,12 @@ fn keypad(app: &mut App, ui: &mut Ui) {
                 ui.painter().rect_filled(rect, 10.0, fill);
                 touch::centered(ui, rect, key, 22.0, theme().text);
                 if response.clicked() {
-                    type_key(app, key);
+                    tapped = Some(*key);
                 }
             }
         });
     }
+    tapped
 }
 
 fn type_key(app: &mut App, key: &str) {
@@ -700,43 +730,19 @@ fn settings(app: &mut App, ui: &mut Ui) {
                 }
             });
             heading(ui, "Som");
-            let (rect, response) = row(ui, ROW);
             let state = if app.settings.equalizer.changes_sound() {
-                "Ligado"
+                "Equalizador, crossfeed e volume igual · ligado"
             } else {
-                "Desligado"
+                "Equalizador, crossfeed e volume igual"
             };
-            let text = rect.shrink2(vec2(6.0, 0.0));
-            touch::two_lines(
-                ui,
-                text,
-                "Equalizador, balanço e crossfeed",
-                state,
-                theme().text,
-            );
-            if response.clicked() {
-                app.pages.push(Page::Equalizer);
+            if choice(ui, Icon::Equalizer, "Som", state, false).clicked() {
+                app.open(Sheet::Sound);
             }
-            heading(ui, "Volume igual");
-            ui.horizontal_wrapped(|ui| {
-                for (mode, name) in Leveling::CHOICES {
-                    if chip(ui, name, app.settings.leveling == mode).clicked() {
-                        app.set_leveling(mode);
-                    }
-                }
-            });
-            note(
-                ui,
-                "Iguala o volume de faixa para faixa pelo ReplayGain. As músicas do celular sem \
-                 ele são medidas uma vez, em segundo plano.",
-            );
-            ui.add_space(10.0);
-            note(
-                ui,
-                "O Android mistura o som de todos os apps e pode reamostrar a música para a taxa \
-                 do aparelho: no celular não há modo exclusivo. O caminho do som, no player, \
-                 mostra cada etapa.",
-            );
+            let rate = app.settings.rate.label(app.out.mixer);
+            let state = format!("{} · taxa: {rate}", app.output_name());
+            if choice(ui, Icon::Speaker, "Saída", &state, false).clicked() {
+                app.open(Sheet::Output);
+            }
             heading(ui, "Sobre");
             let version = env!("CARGO_PKG_VERSION");
             note(
@@ -775,84 +781,6 @@ fn permissions(ui: &mut Ui) {
     }
 }
 
-fn equalizer(app: &mut App, ui: &mut Ui) {
-    let mut eq = app.settings.equalizer.clone();
-    egui::ScrollArea::vertical()
-        .auto_shrink(false)
-        .show(ui, |ui| {
-            touch::title(ui, "Equalizador");
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                if chip(ui, "Ligado", eq.on).clicked() {
-                    eq.on = true;
-                }
-                if chip(ui, "Desligado", !eq.on).clicked() {
-                    eq.on = false;
-                }
-            });
-            if eq.mode == Mode::Parametric {
-                note(
-                    ui,
-                    "Um perfil de fone está em uso. Escolha uma predefinição para usar as bandas.",
-                );
-            }
-            heading(ui, "Predefinições");
-            ui.horizontal_wrapped(|ui| {
-                for (name, bands) in eq::PRESETS {
-                    let chosen = eq.on && eq.mode == Mode::Graphic && eq.bands == bands;
-                    if chip(ui, name, chosen).clicked() {
-                        (eq.on, eq.mode, eq.bands) = (true, Mode::Graphic, bands);
-                    }
-                }
-            });
-            heading(ui, "Bandas");
-            ui.spacing_mut().slider_width = (ui.available_width() - 150.0).max(120.0);
-            for (k, hz) in eq::BANDS.iter().enumerate() {
-                ui.horizontal(|ui| {
-                    let name = if *hz >= 1000.0 {
-                        format!("{} kHz", hz / 1000.0)
-                    } else {
-                        format!("{hz} Hz")
-                    };
-                    ui.add_sized(vec2(64.0, TOUCH), egui::Label::new(name));
-                    let slider = egui::Slider::new(&mut eq.bands[k], -eq::LIMIT..=eq::LIMIT)
-                        .step_by(0.5)
-                        .show_value(false);
-                    if ui.add(slider).changed() {
-                        (eq.on, eq.mode) = (true, Mode::Graphic);
-                    }
-                    let db = format!("{:+.1} dB", eq.bands[k]).replace('.', ",");
-                    ui.label(RichText::new(db).color(theme().muted).size(14.0));
-                });
-            }
-            heading(ui, "Balanço");
-            ui.horizontal(|ui| {
-                ui.add_sized(vec2(64.0, TOUCH), egui::Label::new("E · D"));
-                let slider = egui::Slider::new(&mut eq.balance, -1.0..=1.0).show_value(false);
-                ui.add(slider);
-                if eq.balance != 0.0 && ui.button("Centro").clicked() {
-                    eq.balance = 0.0;
-                }
-            });
-            heading(ui, "Crossfeed para fones");
-            ui.horizontal_wrapped(|ui| {
-                for mode in Crossfeed::ALL {
-                    if chip(ui, mode.name(), eq.crossfeed == mode).clicked() {
-                        eq.crossfeed = mode;
-                    }
-                }
-            });
-            note(
-                ui,
-                "Passa um pouco de cada lado para o outro, como em caixas de som.",
-            );
-            ui.add_space(24.0);
-        });
-    if eq != app.settings.equalizer {
-        app.set_equalizer(eq);
-    }
-}
-
 fn notices(ui: &mut Ui) {
     egui::ScrollArea::vertical()
         .auto_shrink(false)
@@ -883,8 +811,15 @@ pub fn sheet(app: &mut App, ctx: &egui::Context, sheet: Sheet, insets: [f32; 4])
             );
             ui.scope_builder(UiBuilder::new().max_rect(inside), |ui| {
                 ui.set_clip_rect(inside.expand(8.0));
-                if icon_button(ui, Icon::Down, 24.0, theme().text, "Fechar").clicked() {
-                    app.sheet = None;
+                let ink = if sheet == Sheet::Pc || sheet == Sheet::PcQueue {
+                    crate::pc::dress(ui, screen, top);
+                    theme().on_accent
+                } else {
+                    theme().text
+                };
+                let close = icon_button(ui, Icon::Down, 24.0, ink, "Fechar");
+                if close.clicked() {
+                    app.close();
                     return;
                 }
                 match sheet {
@@ -892,6 +827,12 @@ pub fn sheet(app: &mut App, ctx: &egui::Context, sheet: Sheet, insets: [f32; 4])
                     Sheet::Queue => queue(app, ui),
                     Sheet::Path => path(app, ui),
                     Sheet::Sleep => sleep(app, ui),
+                    Sheet::Sound => crate::som::sound(app, ui),
+                    Sheet::Number(number) => crate::som::number(app, ui, number),
+                    Sheet::Name => crate::som::name(app, ui),
+                    Sheet::Output => crate::som::output(app, ui),
+                    Sheet::Pc => crate::pc::player(app, ui),
+                    Sheet::PcQueue => crate::pc::queue(app, ui),
                 }
             });
         });
@@ -899,60 +840,139 @@ pub fn sheet(app: &mut App, ctx: &egui::Context, sheet: Sheet, insets: [f32; 4])
 
 fn big_player(app: &mut App, ui: &mut Ui) {
     let Some(entry) = app.player.current() else {
-        app.sheet = None;
+        app.close();
         return;
     };
     let track = entry.track.clone();
-    let side = ui
-        .available_width()
-        .min(ui.available_height() * 0.48)
-        .max(120.0);
-    ui.vertical_centered(|ui| {
-        let (rect, _) = ui.allocate_exact_size(vec2(side, side), Sense::hover());
-        app.cover(ui, rect, 14.0, &track.id, &track.album);
-        ui.add_space(18.0);
-        let title = RichText::new(&track.title).font(bold(22.0));
-        ui.add(egui::Label::new(title).wrap());
-        ui.label(
-            RichText::new(&track.artist)
-                .size(16.0)
-                .color(theme().accent),
-        );
-        ui.label(RichText::new(&track.album).size(14.0).color(theme().muted));
-    });
-    ui.add_space(14.0);
-    seek_bar(app, ui, track.seconds);
+    ui.spacing_mut().item_spacing.y = 4.0;
+    let words = [&*track.title, &*track.artist, &*track.album];
+    cover_and_words(app, ui, &track.id, words, 370.0);
+    let (rect, response) = row(ui, TOUCH);
+    let quality = short_quality(&track);
+    let shown = format!("{quality} · Caminho do som");
+    let left = rect.center().x - text_width(ui, &shown, 14.0) / 2.0;
+    let wave = pos2(left - 6.0, rect.center().y);
+    icons::paint(ui.painter(), wave, 18.0, Icon::Path, theme().muted);
+    let at = pos2(left + 10.0, rect.center().y);
+    (ui.painter()).text(at, Align2::LEFT_CENTER, shown, body(14.0), theme().muted);
+    if response.clicked() {
+        app.open(Sheet::Path);
+    }
+    let at = app.player.position();
+    if let Some(to) = seek_bar(ui, &mut app.seeking, at, track.seconds) {
+        app.player.seek(to);
+    }
+    ui.add_space(4.0);
+    let now = Transport {
+        playing: app.player.is_playing(),
+        shuffle: app.player.shuffle(),
+        repeat: app.player.repeat(),
+    };
+    match transport(ui, now) {
+        Some(Tap::Toggle) => app.player.toggle(),
+        Some(Tap::Next) => app.player.next(),
+        Some(Tap::Previous) => app.player.previous(),
+        Some(Tap::Shuffle(on)) => app.player.set_shuffle(on),
+        Some(Tap::Repeat(repeat)) => app.player.set_repeat(repeat),
+        None => {}
+    }
     ui.add_space(10.0);
-    transport(app, ui);
-    ui.add_space(14.0);
     ui.horizontal(|ui| {
-        let moon = if app.sleep.timer().is_some() {
-            theme().accent
-        } else {
-            theme().text
-        };
-        if icon_button(ui, Icon::Moon, 22.0, moon, "Timer para dormir").clicked() {
-            app.sheet = Some(Sheet::Sleep);
+        ui.spacing_mut().item_spacing.x = 0.0;
+        output_button(app, ui, TOUCH * 3.0);
+        let lit = |on| if on { theme().accent } else { theme().text };
+        let tuned = lit(app.settings.equalizer.changes_sound());
+        if icon_button(ui, Icon::Equalizer, 22.0, tuned, "Som").clicked() {
+            app.open(Sheet::Sound);
         }
-        let quality = short_quality(&track);
-        let width = ui.available_width() - TOUCH - 8.0;
-        let (rect, response) = ui.allocate_exact_size(vec2(width, TOUCH), Sense::click());
-        icons::paint(
-            ui.painter(),
-            rect.left_center() + vec2(20.0, 0.0),
-            18.0,
-            Icon::Path,
-            theme().muted,
-        );
-        let at = rect.left_center() + vec2(40.0, 0.0);
-        (ui.painter()).text(at, Align2::LEFT_CENTER, quality, body(14.0), theme().muted);
-        if response.clicked() {
-            app.sheet = Some(Sheet::Path);
+        let moon = lit(app.sleep.timer().is_some());
+        if icon_button(ui, Icon::Moon, 22.0, moon, "Timer para dormir").clicked() {
+            app.open(Sheet::Sleep);
         }
         if icon_button(ui, Icon::Queue, 22.0, theme().text, "Fila").clicked() {
-            app.sheet = Some(Sheet::Queue);
+            app.open(Sheet::Queue);
         }
     });
+}
+
+fn text_width(ui: &Ui, text: &str, size: f32) -> f32 {
+    let galley = (ui.painter()).layout_no_wrap(text.into(), body(size), theme().text);
+    galley.size().x
+}
+
+/// Where the sound goes, in what the line has left beside `others`: tapped, the list of outputs.
+pub fn output_button(app: &mut App, ui: &mut Ui, others: f32) {
+    let width = (ui.available_width() - others).max(TOUCH);
+    let (rect, response) = ui.allocate_exact_size(vec2(width, TOUCH), Sense::click());
+    let inner = Rect::from_center_size(rect.center(), vec2(width, 40.0));
+    ui.painter().rect_filled(inner, 20.0, theme().surface);
+    let icon = if app.remote.on {
+        Icon::Pc
+    } else {
+        Icon::Speaker
+    };
+    let middle = rect.center().y;
+    icons::paint(
+        ui.painter(),
+        pos2(rect.left() + 22.0, middle),
+        18.0,
+        icon,
+        theme().accent,
+    );
+    let name = app.output_name();
+    let at = pos2(rect.left() + 40.0, middle - 10.0);
+    line(
+        ui.painter(),
+        at,
+        width - 50.0,
+        &name,
+        body(14.5),
+        theme().text,
+    );
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::Role::Button, true, format!("Saída: {name}"))
+    });
+    if response.clicked() {
+        app.open(Sheet::Output);
+    }
+}
+
+/// The cover, as large as what comes below it in `rest` points allows, and the names under it.
+pub fn cover_and_words(app: &mut App, ui: &mut Ui, cover: &TrackId, words: [&str; 3], rest: f32) {
+    let width = ui.available_width();
+    let side = (ui.available_height() - rest).clamp(88.0, width);
+    ui.vertical_centered(|ui| {
+        let (rect, _) = ui.allocate_exact_size(vec2(side, side), Sense::hover());
+        app.cover(ui, rect, 14.0, cover, words[2]);
+    });
+    let [title, artist, album] = words;
+    let (rect, _) = ui.allocate_exact_size(vec2(width, 82.0), Sense::hover());
+    let p = ui.painter();
+    let left = rect.left();
+    centered_line(
+        p,
+        pos2(left, rect.top() + 8.0),
+        width,
+        title,
+        bold(21.0),
+        theme().text,
+    );
+    centered_line(
+        p,
+        pos2(left, rect.top() + 36.0),
+        width,
+        artist,
+        body(16.0),
+        theme().accent,
+    );
+    centered_line(
+        p,
+        pos2(left, rect.top() + 60.0),
+        width,
+        album,
+        body(14.0),
+        theme().muted,
+    );
 }
 
 fn short_quality(track: &Track) -> String {
@@ -962,23 +982,20 @@ fn short_quality(track: &Track) -> String {
     }
 }
 
-/// The bar to seek with; the music jumps when the finger lifts.
-fn seek_bar(app: &mut App, ui: &mut Ui, seconds: f64) {
-    let size = vec2(ui.available_width(), 36.0);
+/// The bar to seek with, `at` of `seconds`. Gives where to jump when the finger lifts; until then
+/// `seeking` says where it is.
+pub fn seek_bar(ui: &mut Ui, seeking: &mut Option<f64>, at: f64, seconds: f64) -> Option<f64> {
+    let size = vec2(ui.available_width(), TOUCH);
     let (rect, response) = ui.allocate_exact_size(size, Sense::click_and_drag());
     let track = rect.shrink2(vec2(8.0, 0.0));
     if let Some(p) = response.interact_pointer_pos() {
         let part = ((p.x - track.left()) / track.width()).clamp(0.0, 1.0);
-        app.seeking = Some(f64::from(part) * seconds);
+        *seeking = Some(f64::from(part) * seconds);
     }
-    if (response.drag_stopped() || response.clicked())
-        && let Some(at) = app.seeking.take()
-    {
-        app.player.seek(at);
-    }
-    let at = app.seeking.unwrap_or_else(|| app.player.position());
+    let done = response.drag_stopped() || response.clicked();
+    let at = seeking.unwrap_or(at);
     let part = (at / seconds.max(1.0)).clamp(0.0, 1.0) as f32;
-    let y = track.center().y;
+    let y = track.center().y - 4.0;
     let painter = ui.painter();
     let bar = |from: f32, to: f32, ink| {
         let line = Rect::from_min_max(pos2(from, y - 2.0), pos2(to, y + 2.0));
@@ -988,59 +1005,93 @@ fn seek_bar(app: &mut App, ui: &mut Ui, seconds: f64) {
     bar(track.left(), track.right(), theme().line);
     bar(track.left(), knob, theme().accent);
     painter.circle_filled(pos2(knob, y), 8.0, theme().accent);
-    ui.horizontal(|ui| {
-        ui.label(RichText::new(clock(at)).size(13.0).color(theme().muted));
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let left = clock(seconds);
-            ui.label(RichText::new(left).size(13.0).color(theme().muted));
-        });
-    });
+    let time = |x, align, s| {
+        let at = pos2(x, rect.bottom() - 14.0);
+        painter.text(at, align, clock(s), body(13.0), theme().muted);
+    };
+    time(track.left(), Align2::LEFT_TOP, at);
+    time(track.right(), Align2::RIGHT_TOP, seconds);
+    ui.add_space(6.0);
+    if done { seeking.take() } else { None }
 }
 
-fn transport(app: &mut App, ui: &mut Ui) {
-    let big = 76.0;
-    let gap = 10.0;
-    let total = TOUCH * 4.0 + big + gap * 4.0;
+/// What the buttons of a player show.
+#[derive(Clone, Copy)]
+pub struct Transport {
+    pub playing: bool,
+    pub shuffle: bool,
+    pub repeat: Repeat,
+}
+
+#[derive(Clone, Copy)]
+pub enum Tap {
+    Toggle,
+    Next,
+    Previous,
+    Shuffle(bool),
+    Repeat(Repeat),
+}
+
+/// The five buttons of a player, of this phone or of the PC.
+pub fn transport(ui: &mut Ui, now: Transport) -> Option<Tap> {
+    let big = 72.0;
+    let spare = ui.available_width() - TOUCH * 4.0 - big;
+    let gap = (spare / 4.0).clamp(0.0, 10.0);
+    let mut tap = None;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = gap;
-        ui.add_space(((ui.available_width() - total) / 2.0).max(0.0));
-        let shuffle = app.player.shuffle();
-        let ink = if shuffle {
-            theme().accent
-        } else {
-            theme().muted
-        };
-        if icon_button(ui, Icon::Shuffle, 22.0, ink, "Aleatório").clicked() {
-            app.player.set_shuffle(!shuffle);
+        ui.add_space(((spare - gap * 5.0) / 2.0).max(0.0));
+        let lit = |on| if on { theme().accent } else { theme().muted };
+        let shuffle = lit(now.shuffle);
+        if icon_button(ui, Icon::Shuffle, 22.0, shuffle, "Aleatório").clicked() {
+            tap = Some(Tap::Shuffle(!now.shuffle));
         }
         if icon_button(ui, Icon::Previous, 26.0, theme().text, "Anterior").clicked() {
-            app.player.previous();
+            tap = Some(Tap::Previous);
         }
-        let (icon, label) = if app.player.is_playing() {
+        let (icon, label) = if now.playing {
             (Icon::Pause, "Pausar")
         } else {
             (Icon::Play, "Tocar")
         };
         if round_button(ui, icon, big, label).clicked() {
-            app.player.toggle();
+            tap = Some(Tap::Toggle);
         }
         if icon_button(ui, Icon::Next, 26.0, theme().text, "Próxima").clicked() {
-            app.player.next();
+            tap = Some(Tap::Next);
         }
-        let (icon, ink, next) = match app.player.repeat() {
-            Repeat::Off => (Icon::Repeat, theme().muted, Repeat::All),
-            Repeat::All => (Icon::Repeat, theme().accent, Repeat::One),
-            Repeat::One => (Icon::RepeatOne, theme().accent, Repeat::Off),
+        let (icon, next) = match now.repeat {
+            Repeat::Off => (Icon::Repeat, Repeat::All),
+            Repeat::All => (Icon::Repeat, Repeat::One),
+            Repeat::One => (Icon::RepeatOne, Repeat::Off),
         };
+        let ink = lit(now.repeat != Repeat::Off);
         if icon_button(ui, icon, 22.0, ink, "Repetir").clicked() {
-            app.player.set_repeat(next);
+            tap = Some(Tap::Repeat(next));
         }
     });
+    tap
+}
+
+/// A list of rows that, when it opens, shows the one at `first` with a row above it.
+pub fn rows_from(ui: &Ui, name: &str, first: Option<usize>) -> egui::ScrollArea {
+    let list = egui::ScrollArea::vertical()
+        .id_salt(name)
+        .auto_shrink(false);
+    match first {
+        Some(i) => {
+            let step = ROW + ui.spacing().item_spacing.y;
+            list.vertical_scroll_offset(i.saturating_sub(1) as f32 * step)
+        }
+        None => list,
+    }
 }
 
 fn queue(app: &mut App, ui: &mut Ui) {
     let entries = app.player.entries();
     let playing = app.player.current().map(|e| e.uid);
+    let at = entries.iter().position(|e| Some(e.uid) == playing);
+    let opened = app.fresh;
     ui.horizontal(|ui| {
         touch::title(ui, "Fila");
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1049,7 +1100,7 @@ fn queue(app: &mut App, ui: &mut Ui) {
             }
         });
     });
-    egui::ScrollArea::vertical().auto_shrink(false).show_rows(
+    rows_from(ui, "queue", opened.then_some(at).flatten()).show_rows(
         ui,
         ROW,
         entries.len(),
@@ -1115,22 +1166,47 @@ fn path(app: &mut App, ui: &mut Ui) {
                     gain: 1.0,
                     cast: None,
                 };
-                crate::signal::signal_chain(ui, app.player.path().as_ref(), &chain);
+                let mut path = app.player.path();
+                if let Some(path) = path.as_mut().filter(|p| !p.exclusive) {
+                    path.device = app.output_name();
+                }
+                crate::signal::signal_chain(ui, path.as_ref(), &chain);
                 let readout = app.player.readout();
                 crate::meter::panel(ui, readout.read(), readout.clips(entry.uid));
             }
             ui.add_space(12.0);
-            note(
-                ui,
-                "O Android mistura o som de todos os apps antes do fone ou do alto-falante, e pode \
-                 reamostrar a música para a taxa do aparelho. No celular não há modo exclusivo: o \
-                 caminho mostra o que o sixhz faz até entregar o som ao Android. O volume é o do \
-                 celular.",
-            );
-            if (app.player.current()).is_some_and(|e| e.track.id.as_str().starts_with(crate::client::PREFIX)) {
-                ui.add_space(8.0);
-                note(ui, "Esta faixa vem do PC pelo Wi-Fi, como está no arquivo, e é decodificada no celular.");
+            if app.player.path().is_some_and(|p| p.exclusive) {
+                note(
+                    ui,
+                    "O sixhz fala direto com o DAC, sem o mixer do Android e sem outros apps no \
+                     meio.",
+                );
+            } else {
+                if let Some(rate) = app.rate_text() {
+                    note(ui, &rate);
+                    ui.add_space(8.0);
+                }
+                note(
+                    ui,
+                    "O Android mistura o som de todos os apps antes do fone ou do alto-falante: o \
+                     caminho mostra o que o sixhz faz até entregar o som a ele. O volume é o do \
+                     celular.",
+                );
             }
+            ui.add_space(10.0);
+            if pill(ui, "Saída e taxa", false).clicked() {
+                app.open(Sheet::Output);
+            }
+            let of_pc = |id: &TrackId| id.as_str().starts_with(crate::client::PREFIX);
+            if (app.player.current()).is_some_and(|e| of_pc(&e.track.id)) {
+                ui.add_space(8.0);
+                note(
+                    ui,
+                    "Esta faixa vem do PC pelo Wi-Fi, como está no arquivo, e é decodificada no \
+                     celular.",
+                );
+            }
+            ui.add_space(24.0);
         });
 }
 
@@ -1139,6 +1215,6 @@ fn sleep(app: &mut App, ui: &mut Ui) {
     ui.spacing_mut().button_padding = vec2(18.0, 14.0);
     crate::sleep::menu(app, ui, "Parar de tocar");
     if app.sleep.timer() != before {
-        app.sheet = Some(Sheet::Player);
+        app.close();
     }
 }

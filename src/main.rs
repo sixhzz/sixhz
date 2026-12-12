@@ -5,7 +5,8 @@ mod analysis;
 mod app;
 mod cast;
 mod cast_media;
-// The phone's side of the remote control, built here to be tested against the server.
+// The phone's side of the remote control, and more of the phone below that needs no Android: built
+// here to be tested, the first against the real server.
 #[cfg(test)]
 mod client;
 mod cover_url;
@@ -29,6 +30,9 @@ mod mini;
 mod open;
 mod organize;
 mod output;
+#[cfg(test)]
+#[path = "../android/src/outs.rs"]
+mod outs;
 mod pages;
 mod player;
 mod qobuz;
@@ -43,6 +47,9 @@ mod source;
 mod store;
 mod taskbar;
 mod theme;
+#[cfg(test)]
+#[path = "../android/src/tuning.rs"]
+mod tuning;
 #[cfg(test)]
 mod ui_tests;
 mod verify;
