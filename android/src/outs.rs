@@ -6,6 +6,7 @@
 
 use crate::output::{DeviceInfo, RATES, khz};
 use serde::{Deserialize, Serialize};
+use std::time::Duration;
 
 /// The ids of the outputs of Android for the player start with this, then their number.
 pub const PREFIX: &str = "out:";
@@ -238,6 +239,38 @@ pub fn real(outs: &[Out], routed: i32) -> Option<&Out> {
     outs.iter().find(|o| o.id == routed)
 }
 
+/// Notices an output that Android opens when asked and then takes away at once, time after time.
+/// Without this the player would give up, though the sound can go somewhere else.
+#[derive(Clone, Copy, Default, Debug)]
+pub struct Drops {
+    output: i32,
+    times: u32,
+}
+
+impl Drops {
+    const AT_ONCE: Duration = Duration::from_secs(3);
+    const MOST: u32 = 2;
+
+    /// The stream to `output` was lost `after` it opened.
+    pub fn lost(&mut self, output: i32, after: Duration) {
+        if self.output != output || after > Drops::AT_ONCE {
+            *self = Drops { output, times: 0 };
+        }
+        if after <= Drops::AT_ONCE {
+            self.times += 1;
+        }
+    }
+
+    /// True when `output` was lost too often. After that it gets one chance at a time.
+    pub fn refuses(&mut self, output: i32) -> bool {
+        let refused = self.output == output && self.times >= Drops::MOST;
+        if refused {
+            self.times = Drops::MOST - 1;
+        }
+        refused
+    }
+}
+
 /// The rate the player hands the sound over at.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Rate {
@@ -391,6 +424,25 @@ mod tests {
         let outs = read(LIST);
         assert_eq!(real(&outs, 29).unwrap().label(), "WH-1000XM5");
         assert_eq!(real(&outs, 0), None);
+    }
+
+    #[test]
+    fn an_output_lost_at_once_twice_is_left_alone_for_now() {
+        let (soon, late) = (Duration::from_millis(200), Duration::from_secs(60));
+        let mut drops = Drops::default();
+        assert!(!drops.refuses(29));
+        drops.lost(29, soon);
+        assert!(!drops.refuses(29), "once may be anything");
+        drops.lost(29, soon);
+        assert!(!drops.refuses(30), "another one is not to blame");
+        assert!(drops.refuses(29));
+        assert!(!drops.refuses(29), "it is tried again later");
+        drops.lost(29, soon);
+        assert!(drops.refuses(29));
+        // One that played for a while was not refused.
+        drops.lost(29, late);
+        drops.lost(29, soon);
+        assert!(!drops.refuses(29));
     }
 
     #[test]

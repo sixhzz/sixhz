@@ -235,8 +235,12 @@ impl App {
 
     fn tell_left(&mut self, left: usize) {
         if left > 0 {
-            let some = count(left, "música ficou de fora", "músicas ficaram de fora");
-            self.notify(format!("{some}, por só existir no celular."));
+            let some = count(
+                left,
+                "música que só existe no celular ficou",
+                "músicas que só existem no celular ficaram",
+            );
+            self.notify(format!("{some} de fora."));
         }
     }
 
@@ -261,7 +265,11 @@ impl App {
                 if resume && !self.player.is_playing() {
                     self.player.toggle();
                 }
-                self.notify(format!("A música não passou para o PC: {why}."));
+                self.notify(if why == client::OLD_PC {
+                    "Para passar a música para o PC, atualize o sixhz do PC.".to_string()
+                } else {
+                    format!("A música não passou para o PC: {why}.")
+                });
             }
             Some(Moved::ToPhone(queue)) => self.take_back(&queue),
             Some(Moved::Silent(why)) => {
@@ -393,36 +401,22 @@ pub fn card(app: &mut App, ui: &mut Ui) {
     }
 }
 
-/// The band in the accent colour behind the top of the sheets of the PC.
-pub fn dress(ui: &Ui, screen: Rect, top: f32) {
+/// The band in the accent colour behind the top of the sheets of the PC, with its name beside the
+/// button that closes.
+pub fn dress(app: &App, ui: &Ui, screen: Rect, [left, top, right, _]: [f32; 4]) {
     let band = Rect::from_min_size(screen.min, vec2(screen.width(), top + 60.0));
-    let whole = ui.painter().with_clip_rect(screen);
-    whole.rect_filled(screen, 0.0, theme().bg);
-    whole.rect_filled(band, 0.0, theme().accent);
-}
-
-/// Beside the button that closes, on the band.
-fn name_on_band(app: &App, ui: &mut Ui) {
-    let width = ui.available_width();
-    let next = ui.cursor().min;
-    // Back over the space after the button, to its middle.
-    let middle = next.y - ui.spacing().item_spacing.y - TOUCH / 2.0;
-    let at = pos2(next.x + TOUCH + 8.0, middle - 12.0);
+    let p = ui.painter();
+    p.rect_filled(screen, 0.0, theme().bg);
+    p.rect_filled(band, 0.0, theme().accent);
+    let from = screen.left() + left + 16.0 + TOUCH + 8.0;
+    let at = pos2(from, screen.top() + top + 8.0 + TOUCH / 2.0 - 12.0);
+    let width = screen.right() - right - 16.0 - from;
     let text = format!("Tocando no {}", app.pc_name());
-    let ink = theme().on_accent;
-    line(
-        ui.painter(),
-        at,
-        width - TOUCH - 12.0,
-        &text,
-        bold(17.0),
-        ink,
-    );
-    ui.add_space(6.0);
+    line(p, at, width, &text, bold(17.0), theme().on_accent);
 }
 
 pub fn player(app: &mut App, ui: &mut Ui) {
-    name_on_band(app, ui);
+    ui.add_space(6.0);
     ui.spacing_mut().item_spacing.y = 4.0;
     let news = app.remote.news.clone();
     if let Some(why) = &news.trouble {
@@ -468,7 +462,12 @@ pub fn player(app: &mut App, ui: &mut Ui) {
     volume(app, ui, playing.volume);
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 0.0;
-        output_button(app, ui, TOUCH * 2.0);
+        if app.remote.on {
+            output_button(app, ui, TOUCH * 2.0);
+        } else {
+            // The output of the phone is not the one of this music.
+            ui.add_space(ui.available_width() - TOUCH * 2.0);
+        }
         let (heart, ink) = if now.favorite {
             (Icon::HeartFull, theme().accent)
         } else {
@@ -538,13 +537,13 @@ fn volume(app: &mut App, ui: &mut Ui, heard: f32) {
 }
 
 pub fn queue(app: &mut App, ui: &mut Ui) {
-    name_on_band(app, ui);
+    ui.add_space(6.0);
     let news = app.remote.news.clone();
     let playing = news.playing.clone().unwrap_or_default();
     touch::title(ui, "Fila do PC");
     if news.playing.is_some() && playing.queue.is_none() {
         ui.add_space(8.0);
-        return note(ui, &format!("{}: ver a fila dele.", client::OLD_PC));
+        return note(ui, "Para ver a fila do PC aqui, atualize o sixhz do PC.");
     }
     if let Some(why) = &news.trouble {
         note(ui, &format!("{} ({why})", silence(&news)));

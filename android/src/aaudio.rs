@@ -3,12 +3,14 @@
 //! the same [`Stream`] as WASAPI does.
 
 use super::*;
+use crate::outs::Drops;
 use ndk::audio::{
     AudioDirection, AudioFormat, AudioPerformanceMode, AudioSharingMode, AudioStream,
     AudioStreamBuilder, AudioStreamState,
 };
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
+use std::rc::Rc;
 use std::sync::atomic::AtomicI32;
 
 /// Android chooses where the sound goes, the speaker, headphones or Bluetooth.
@@ -38,14 +40,17 @@ fn now_goes_to(output: i32) {
 
 /// Runs for the life of the app on its own thread.
 pub fn run(control: Control, chunks: Receiver<Chunk>) {
-    let mut engine = Engine::new(control, chunks, Box::new(Phone));
+    let mut engine = Engine::new(control, chunks, Box::new(Phone::default()));
     while !engine.shared.quit.load(Relaxed) {
         engine.turn();
     }
     engine.close();
 }
 
-struct Phone;
+#[derive(Default)]
+struct Phone {
+    drops: Rc<Cell<Drops>>,
+}
 
 impl Devices for Phone {
     fn default_id(&self) -> Option<String> {
@@ -72,10 +77,15 @@ impl Devices for Phone {
         _: bool,
         rates: &[u32],
     ) -> Result<(Stream, SignalPath)> {
-        let (opened, fallback) = match open_first(format, rates, number(id)) {
+        let output = number(id);
+        let asked = match output {
+            Some(n) if self.refuses(n) => Err(anyhow!("o som caía logo ao começar")),
+            _ => open_first(format, rates, output),
+        };
+        let (opened, fallback) = match asked {
             // It is there and Android refuses it: the music goes on where Android sends it, and
             // the screens say so. One that was just unplugged is an error, not the speaker.
-            Err(e) if number(id).is_some() && self.is_active(id) => {
+            Err(e) if output.is_some() && self.is_active(id) => {
                 crate::log::write(&format!("Android refused the output {id}: {e:#}"));
                 (open_first(format, rates, None)?, Some(format!("{e:#}")))
             }
@@ -94,11 +104,43 @@ impl Devices for Phone {
             out_rate: rate,
             fallback,
         };
-        let mut stream = finish(stream, PcmFormat { rate, ..format }, layout);
+        let watch = Watch {
+            output: output.filter(|_| path.fallback.is_none()),
+            opened: Instant::now(),
+            drops: self.drops.clone(),
+        };
+        let mut stream = finish(stream, PcmFormat { rate, ..format }, layout, watch);
         stream.format = format;
         // It is tried again with another track.
         stream.fallback = path.fallback.is_some();
         Ok((stream, path))
+    }
+}
+
+impl Phone {
+    fn refuses(&self, output: i32) -> bool {
+        let mut drops = self.drops.get();
+        let refused = drops.refuses(output);
+        self.drops.set(drops);
+        refused
+    }
+}
+
+/// Remembers for the next stream that this one was lost.
+struct Watch {
+    /// The output the listener chose, if this stream goes there.
+    output: Option<i32>,
+    opened: Instant,
+    drops: Rc<Cell<Drops>>,
+}
+
+impl Watch {
+    fn lost(&self) {
+        if let Some(output) = self.output {
+            let mut drops = self.drops.get();
+            drops.lost(output, self.opened.elapsed());
+            self.drops.set(drops);
+        }
     }
 }
 
@@ -156,13 +198,14 @@ fn open_stream(format: PcmFormat, kind: AudioFormat, output: Option<i32>) -> Res
     Ok(stream)
 }
 
-fn finish(stream: AudioStream, format: PcmFormat, layout: Layout) -> Stream {
+fn finish(stream: AudioStream, format: PcmFormat, layout: Layout, watch: Watch) -> Stream {
     let frame_bytes = layout.bytes() * format.channels as usize;
     let port = Aaudio {
         stream,
         frame_bytes,
         rate: format.rate,
         pace: RefCell::default(),
+        watch,
     };
     Stream {
         port: Box::new(port),
@@ -198,6 +241,7 @@ struct Aaudio {
     frame_bytes: usize,
     rate: u32,
     pace: RefCell<Pace>,
+    watch: Watch,
 }
 
 impl Aaudio {
@@ -238,6 +282,7 @@ impl Port for Aaudio {
                 return true;
             }
             if now >= end {
+                self.watch.lost();
                 return false;
             }
             let half = size / 2;
@@ -259,7 +304,7 @@ impl Port for Aaudio {
                 self.stream
                     .write(left.as_ptr().cast::<c_void>(), frames, 1000 * NANOS_PER_MS)
             };
-            let written = accepted(written)?;
+            let written = accepted(written).inspect_err(|_| self.watch.lost())?;
             if written == 0 {
                 return Err(anyhow!("o som do celular parou de responder"));
             }

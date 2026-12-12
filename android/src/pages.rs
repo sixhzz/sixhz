@@ -811,14 +811,17 @@ pub fn sheet(app: &mut App, ctx: &egui::Context, sheet: Sheet, insets: [f32; 4])
             // Nothing below may be tapped through it.
             ui.allocate_rect(screen, Sense::click());
             ui.painter().rect_filled(screen, 0.0, theme().side);
+            let of_pc = matches!(sheet, Sheet::Pc | Sheet::PcQueue);
+            if of_pc {
+                crate::pc::dress(app, ui, screen, insets);
+            }
             let inside = Rect::from_min_max(
                 screen.min + vec2(left + 16.0, top + 8.0),
                 screen.max - vec2(right + 16.0, bottom + 12.0),
             );
             ui.scope_builder(UiBuilder::new().max_rect(inside), |ui| {
                 ui.set_clip_rect(inside.expand(8.0));
-                let ink = if sheet == Sheet::Pc || sheet == Sheet::PcQueue {
-                    crate::pc::dress(ui, screen, top);
+                let ink = if of_pc {
                     theme().on_accent
                 } else {
                     theme().text
