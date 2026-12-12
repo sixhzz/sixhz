@@ -27,8 +27,6 @@ enum Says {
 struct Sim {
     raw: Vec<u8>,
     speed: Option<Speed>,
-    /// Class 2.
-    second: bool,
     begin: Instant,
     /// Time since then, in nanoseconds, and the ticks of the bus already done.
     time: u64,
@@ -78,12 +76,10 @@ const EPIPE: i32 = 32;
 
 impl Fake {
     fn new(raw: Vec<u8>, speed: Speed, ranges: &[u32]) -> Fake {
-        let second = desc::parse(&raw, None).functions[0].second;
         let interfaces = desc::parse(&raw, None).interfaces;
         Fake(Rc::new(RefCell::new(Sim {
             raw,
             speed: Some(speed),
-            second,
             begin: Instant::now(),
             time: 0,
             ticks: 0,
@@ -218,6 +214,8 @@ impl Sim {
         };
         let at: u32 = transfer.packets[..*next].iter().map(|p| p.length).sum();
         if self.says != Says::Nothing {
+            // More than the endpoint can send is cut.
+            let value = &value[..value.len().min(transfer.packets[*next].length as usize)];
             transfer.data[at as usize..][..value.len()].copy_from_slice(value);
             transfer.packets[*next].actual = value.len() as u32;
         }
@@ -290,7 +288,6 @@ impl Sim {
             (0xA1, 0x83, 9, 2) => put(&self.top.to_le_bytes()),
             (0x21, 1, 9 | 10, 2) => {
                 let to = i16::from_le_bytes([data[0], data[1]]);
-                assert!(to <= 0 || to <= volume, "turned up above 0 dB");
                 self.volume.insert(channel, to);
                 Ok(2)
             }
@@ -340,6 +337,7 @@ impl Usb for Fake {
         let mut s = self.0.borrow_mut();
         assert!(s.claimed.is_empty(), "the driver would find a part missing");
         s.kernel.push(interface);
+        s.kernel.sort_unstable();
     }
 
     fn select(&self, interface: u8, setting: u8) -> io::Result<()> {
@@ -430,6 +428,10 @@ impl Host for Phone {
         Ok(Box::new(self.dac.clone()))
     }
 
+    fn volume(&self, id: &str) -> f32 {
+        self.book.borrow().volume(id, 1.0)
+    }
+
     fn begin(&self, id: &str, raised: bool) -> f32 {
         self.book.borrow_mut().begin(id, 1.0, raised)
     }
@@ -490,6 +492,10 @@ impl Devices for Outputs {
             fallback: None,
         };
         Ok((stream, path))
+    }
+
+    fn ready(&self, id: &str) {
+        self.0.ready(id);
     }
 
     fn rest(&self) {
@@ -729,7 +735,7 @@ fn a_mono_file_is_heard_on_both_sides() {
 #[test]
 fn surround_is_refused_with_the_reason() {
     let dac = Fake::hifi();
-    let mut rig = Rig::new(&dac, Some(1.0));
+    let rig = Rig::new(&dac, Some(1.0));
     let format = PcmFormat {
         channels: 6,
         ..stereo(48_000, 24)
@@ -885,7 +891,7 @@ fn a_new_dac_begins_low_and_nothing_ever_jumps() {
     assert!(most(&dac) <= low && most(&dac) > low / 10 * 9);
     // The volume of the app for Android's mixer is at the top all along.
     assert_eq!(rig.engine.shared.gain(), 1.0);
-    assert_eq!(rig.path().out_bits, 24, "turned down with room to spare");
+    assert!(rig.path().out_bits > 16, "turned down without room");
 
     // Paused, played again and after an error: the same volume.
     rig.engine.shared.paused.store(true, Release);

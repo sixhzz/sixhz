@@ -130,6 +130,8 @@ impl Plugged {
 pub trait Host {
     fn plugged(&self, id: &str) -> Option<Plugged>;
     fn open(&self, id: &str) -> Result<Box<dyn Usb>, Trouble>;
+    /// The volume remembered for the DAC, or a low one.
+    fn volume(&self, id: &str) -> f32;
     /// The volume to begin with. `raised` says that the DAC's own volume was turned up for this.
     fn begin(&self, id: &str, raised: bool) -> f32;
     fn learn(&self, id: &str, rates: Vec<u32>);
@@ -811,6 +813,11 @@ impl Direct {
     pub fn is_active(&self, id: &str) -> bool {
         let there = self.host.plugged(id);
         there.is_some_and(|p| p.allowed && p.path != *self.gone.borrow())
+    }
+
+    /// Sets the volume of the DAC that is about to be opened.
+    pub fn ready(&self, id: &str) {
+        self.shared.set_direct_volume(self.host.volume(id));
     }
 
     /// Gives the DAC back to Android.

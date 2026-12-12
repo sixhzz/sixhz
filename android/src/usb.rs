@@ -253,9 +253,14 @@ pub fn steers() -> bool {
     chosen().is_some_and(|id| allowed(&id))
 }
 
+/// The volume of the app for the mixer of Android.
+fn app_volume() -> f32 {
+    SHARED.get().map_or(0.0, |s| s.gain().cbrt() as f32)
+}
+
 /// The position of the volume for the chosen DAC, 0 to 1.
 pub fn volume() -> f32 {
-    let app = SHARED.get().map_or(0.0, |s| s.gain().cbrt() as f32);
+    let app = app_volume();
     chosen().map_or(app, |id| book(|b| b.book.volume(&id, app)))
 }
 
@@ -365,8 +370,13 @@ impl Host for Android {
         }
     }
 
+    fn volume(&self, id: &str) -> f32 {
+        let app = app_volume();
+        book(|b| b.book.volume(id, app))
+    }
+
     fn begin(&self, id: &str, raised: bool) -> f32 {
-        let app = SHARED.get().map_or(0.0, |s| s.gain().cbrt() as f32);
+        let app = app_volume();
         book(|b| {
             b.dirty = true;
             b.book.begin(id, app, raised)

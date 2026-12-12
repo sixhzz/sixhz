@@ -50,6 +50,12 @@ impl Devices for Phone {
         !id.starts_with(USB) || self.dac.is_active(id)
     }
 
+    fn ready(&self, id: &str) {
+        if id.starts_with(USB) {
+            self.dac.ready(id);
+        }
+    }
+
     fn rest(&self) {
         self.dac.rest();
     }

@@ -295,6 +295,8 @@ trait Devices {
         wide: bool,
         rates: &[u32],
     ) -> Result<(Stream, SignalPath)>;
+    /// Called with the device about to be opened, which may have a volume of its own.
+    fn ready(&self, _: &str) {}
     /// Nothing plays any more: what was kept for the next stream is let go.
     fn rest(&self) {}
 }
@@ -1250,6 +1252,7 @@ impl Engine {
             self.learned.clear();
         }
         self.used = Some(wanted.clone());
+        self.devices.ready(&wanted);
         let chosen = self.shared.out_rate();
         let rates = rates(format.rate, chosen);
         let wide = self.wide(format);
