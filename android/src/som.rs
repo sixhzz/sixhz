@@ -184,7 +184,9 @@ fn curve(app: &mut App, ui: &mut Ui, e: &mut Equalizer) {
         let response = ui.interact(grab, id, Sense::click_and_drag());
         if let Some(finger) = response.interact_pointer_pos() {
             if response.drag_started() || response.clicked() {
-                app.som.grip = spot - finger;
+                // A drag is known only once the finger has moved a little.
+                let pressed = ui.input(|i| i.pointer.press_origin());
+                app.som.grip = spot - pressed.unwrap_or(finger);
                 app.som.chosen = i;
             }
             if response.dragged() {

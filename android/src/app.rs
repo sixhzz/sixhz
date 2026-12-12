@@ -141,6 +141,8 @@ pub struct App {
     pub sheets: Vec<Sheet>,
     /// The sheet in front is drawn for the first time.
     pub fresh: bool,
+    /// The height that the sheet in front has, in points.
+    pub room: f32,
     front: Option<Sheet>,
     pub out: Outputs,
     pub som: Som,
@@ -255,6 +257,7 @@ impl App {
             pages: Vec::new(),
             sheets: Vec::new(),
             fresh: false,
+            room: 0.0,
             front: None,
             out: Outputs::default(),
             som: Som::default(),

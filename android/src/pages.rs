@@ -676,7 +676,13 @@ pub fn keys<'a>(ui: &mut Ui, last: &[&'a str]) -> Option<&'a str> {
                     theme().surface
                 };
                 ui.painter().rect_filled(rect, 10.0, fill);
-                touch::centered(ui, rect, key, 22.0, theme().text);
+                if *key == "⌫" {
+                    // The fonts of Android do not have it.
+                    icons::paint(ui.painter(), rect.center(), 24.0, Icon::Erase, theme().text);
+                } else {
+                    touch::centered(ui, rect, key, 22.0, theme().text);
+                }
+                response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, *key));
                 if response.clicked() {
                     tapped = Some(*key);
                 }
@@ -822,16 +828,26 @@ pub fn sheet(app: &mut App, ctx: &egui::Context, sheet: Sheet, insets: [f32; 4])
                     app.close();
                     return;
                 }
+                // On a short screen, or with large letters, what does not fit is scrolled to.
+                app.room = ui.available_height();
+                let fixed = |ui: &mut Ui, show: &mut dyn FnMut(&mut Ui)| {
+                    egui::ScrollArea::vertical()
+                        .id_salt("sheet")
+                        .auto_shrink(false)
+                        .show(ui, show);
+                };
                 match sheet {
-                    Sheet::Player => big_player(app, ui),
+                    Sheet::Player => fixed(ui, &mut |ui| big_player(app, ui)),
                     Sheet::Queue => queue(app, ui),
                     Sheet::Path => path(app, ui),
                     Sheet::Sleep => sleep(app, ui),
                     Sheet::Sound => crate::som::sound(app, ui),
-                    Sheet::Number(number) => crate::som::number(app, ui, number),
-                    Sheet::Name => crate::som::name(app, ui),
+                    Sheet::Number(number) => {
+                        fixed(ui, &mut |ui| crate::som::number(app, ui, number));
+                    }
+                    Sheet::Name => fixed(ui, &mut |ui| crate::som::name(app, ui)),
                     Sheet::Output => crate::som::output(app, ui),
-                    Sheet::Pc => crate::pc::player(app, ui),
+                    Sheet::Pc => fixed(ui, &mut |ui| crate::pc::player(app, ui)),
                     Sheet::PcQueue => crate::pc::queue(app, ui),
                 }
             });
@@ -940,7 +956,7 @@ pub fn output_button(app: &mut App, ui: &mut Ui, others: f32) {
 /// The cover, as large as what comes below it in `rest` points allows, and the names under it.
 pub fn cover_and_words(app: &mut App, ui: &mut Ui, cover: &TrackId, words: [&str; 3], rest: f32) {
     let width = ui.available_width();
-    let side = (ui.available_height() - rest).clamp(88.0, width);
+    let side = (app.room - rest).clamp(88.0, width);
     ui.vertical_centered(|ui| {
         let (rect, _) = ui.allocate_exact_size(vec2(side, side), Sense::hover());
         app.cover(ui, rect, 14.0, cover, words[2]);
@@ -1038,7 +1054,10 @@ pub fn transport(ui: &mut Ui, now: Transport) -> Option<Tap> {
     let spare = ui.available_width() - TOUCH * 4.0 - big;
     let gap = (spare / 4.0).clamp(0.0, 10.0);
     let mut tap = None;
-    ui.horizontal(|ui| {
+    let middle = egui::Layout::left_to_right(egui::Align::Center);
+    let size = vec2(ui.available_width(), big);
+    ui.allocate_ui_with_layout(size, middle, |ui| {
+        ui.set_min_height(big);
         ui.spacing_mut().item_spacing.x = gap;
         ui.add_space(((spare - gap * 5.0) / 2.0).max(0.0));
         let lit = |on| if on { theme().accent } else { theme().muted };

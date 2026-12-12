@@ -39,6 +39,7 @@ pub enum Icon {
     HeartFull,
     Folder,
     Paste,
+    Erase,
 }
 
 /// Draws `icon` in a square of `size` around `center`.
@@ -240,6 +241,21 @@ pub fn paint(painter: &Painter, center: Pos2, size: f32, icon: Icon, color: Colo
                 points.map(|(x, y)| p(x, y)).into(),
                 line,
             ));
+        }
+        Icon::Erase => {
+            let points = [
+                (-0.95, 0.0),
+                (-0.4, -0.62),
+                (0.95, -0.62),
+                (0.95, 0.62),
+                (-0.4, 0.62),
+            ];
+            painter.add(Shape::closed_line(
+                points.map(|(x, y)| p(x, y)).into(),
+                line,
+            ));
+            segment(p(0.0, -0.26), p(0.52, 0.26));
+            segment(p(0.0, 0.26), p(0.52, -0.26));
         }
         Icon::Paste => {
             let board = Rect::from_min_max(p(-0.65, -0.7), p(0.65, 0.88));

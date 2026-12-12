@@ -1,0 +1,41 @@
+[package]
+name = "sixhz-screens"
+version = "0.0.0"
+edition = "2024"
+description = "As telas do sixhz para Android, desenhadas no PC para os testes"
+license = "GPL-3.0-only"
+publish = false
+
+# The screens of the phone are the files of ../src, built here for Windows with a stand-in for
+# Android, so that tests can draw them and look at their layout:
+#
+#   cargo test --manifest-path android\screens\Cargo.toml
+#
+# With SIXHZ_SHOTS set to a folder the screens are saved there as images. Nothing of this goes into
+# either app, and the features are those of the Windows package, so that they share what is built.
+[workspace]
+
+# The tests inside the shared files run with the Windows package.
+[lib]
+test = false
+doctest = false
+
+[dependencies]
+anyhow = "1.0.105"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+eframe = { version = "0.38.0", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "glow", "links", "system_fonts"] }
+image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "webp"] }
+lofty = "0.26.0"
+rustfft = "6.4.1"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.157"
+symphonia = { version = "0.6.1", features = ["all"] }
+walkdir = "2.5.1"
+wasapi = "0.28.0"
+windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_System_Threading"] }
+
+[dev-dependencies]
+egui_kittest = { version = "0.38.0", features = ["eframe", "wgpu"] }
+
+[profile.dev.package."*"]
+opt-level = 2
