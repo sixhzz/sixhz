@@ -2461,6 +2461,41 @@ fn an_album_is_converted() {
 
 #[test]
 #[ignore = "needs a sound device and SIXHZ_DEMO"]
+fn an_asio_driver_is_chosen_and_begins_low() {
+    let mut h = open("asio", false);
+    let id = format!("{}{{a}}", crate::output::ASIO);
+    let name = "ASIO: DAC de teste";
+    let device = crate::output::DeviceInfo {
+        id: id.clone(),
+        name: name.into(),
+    };
+    h.state_mut().devices.push(device);
+    h.state_mut().player.set_volume(1.0);
+    act(&mut h, Action::Go(View::Settings));
+    h.get_by_label(name).scroll_to_me();
+    h.run_steps(5);
+    shot(&mut h, "114-asio-list");
+    // What was silenced on the speakers comes back low here.
+    click(&mut h, "Silenciar");
+    click(&mut h, name);
+    let volume = |h: &Harness<'static, App>| (h.state().player.volume() * 100.0).round();
+    assert_eq!(volume(&h), 0.0);
+    click(&mut h, "Ligar o som");
+    assert_eq!(volume(&h), 20.0);
+    h.run_steps(5);
+    shot(&mut h, "115-asio-chosen");
+    // The basic mode has the outputs of Windows alone, at their own volume, and keeps the choice.
+    act(&mut h, Action::SetBasic(true));
+    assert_eq!(h.state().player.output(), (None, false));
+    assert_eq!(volume(&h), 0.0);
+    assert!(h.query_by_label(name).is_none());
+    act(&mut h, Action::SetBasic(false));
+    assert_eq!(h.state().player.output().0, Some(id));
+    assert_eq!(volume(&h), 20.0);
+}
+
+#[test]
+#[ignore = "needs a sound device and SIXHZ_DEMO"]
 fn the_origin_and_the_spectrogram_of_a_file() {
     let mut h = open("spectrum", false);
     let tracks = h.state().lib.albums[0].tracks.clone();

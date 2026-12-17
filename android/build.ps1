@@ -16,7 +16,7 @@ $here = $PSScriptRoot
 $root = Split-Path $here
 
 # Goes up by one with every APK given to anyone: Android installs only a higher one over another.
-$versionCode = 9
+$versionCode = 10
 $minSdk = 26
 $targetSdk = 35
 

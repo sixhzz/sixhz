@@ -1,5 +1,24 @@
 # Novidades
 
+## 0.14.0
+
+Nos dois, nos modos básico e avançado:
+
+- Músicas do seu servidor: Subsonic, Navidrome, Jellyfin e WebDAV entram na biblioteca. As senhas ficam no cofre do sistema. No celular, também as pastas de rede (SMB); no PC, elas entram em Pastas de música.
+
+Nos dois, só no modo avançado:
+
+- Som pela sensação: mais grave, mais corpo, voz mais na frente, menos chiado e mais ar, por cima do equalizador.
+- Upsampling: dobra a taxa de cada música até onde você deixar e o DAC aceitar, com o filtro de reamostragem escolhido.
+- Tocar em aparelhos Chromecast, DLNA e AirPlay. O AirPlay é o da primeira geração: HomePod, Apple TV e aparelhos com senha ainda não tocam.
+- Biografia do artista, créditos e resenhas, da Wikipedia, do MusicBrainz e do CritiqueBrainz. Vem desligado, porque usa a internet.
+- Qobuz e Tidal, com a sua conta e um aplicativo registrado em seu nome. O Qobuz toca no sixhz; o Tidal mostra as favoritas e abre o app dele, porque não permite que outros apps toquem as faixas inteiras.
+- Conversor: MP3, FLAC e WAV, com as informações e a capa. Os originais não são mudados, e as cópias sem perda são conferidas amostra por amostra.
+
+PC, só no modo avançado:
+
+- ASIO: o som vai direto para o driver do DAC, sem passar pelo Windows. Cada driver tem um volume só dele, que começa baixo, porque o do Windows não vale ali.
+
 ## 0.13.0
 
 Tudo no modo avançado, menos tocar os álbuns em arquivo único, que vale também no básico.

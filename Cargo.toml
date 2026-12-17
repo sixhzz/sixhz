@@ -1,6 +1,6 @@
 [package]
 name = "sixhz"
-version = "0.13.0"
+version = "0.14.0"
 edition = "2024"
 description = "Player de música em alta resolução para Windows"
 license = "GPL-3.0-only"
@@ -32,7 +32,7 @@ symphonia = { version = "0.6.1", features = ["all"] }
 ureq = { version = "3.6.0", default-features = false, features = ["native-tls", "json"] }
 walkdir = "2.5.1"
 wasapi = "0.28.0"
-windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock", "Win32_Security", "Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_Pipes", "Win32_System_Threading", "Win32_UI_HiDpi", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock", "Win32_Security", "Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_Pipes", "Win32_System_Registry", "Win32_System_Threading", "Win32_UI_HiDpi", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
 [dev-dependencies]
 egui_kittest = { version = "0.38.0", features = ["eframe", "wgpu"] }

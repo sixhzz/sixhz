@@ -35,7 +35,7 @@ impl Way {
 }
 
 /// DSD without sound: as many ones as zeros.
-const SILENCE: u8 = 0x69;
+pub const SILENCE: u8 = 0x69;
 /// The marks of DoP, which take turns.
 const MARKS: [u8; 2] = [0x05, 0xFA];
 /// Bytes of one channel read at a time, which is also the size of a block of a DSF file.

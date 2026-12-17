@@ -36,6 +36,10 @@ use wasapi::{
 mod aaudio;
 #[cfg(target_os = "android")]
 pub use aaudio::{routed, run};
+/// The driver of a DAC, without Windows on the way.
+#[cfg(windows)]
+#[path = "asio.rs"]
+pub mod asio;
 /// A USB DAC without the mixer of Android. Built here to be tested with a simulated one.
 #[cfg(any(test, target_os = "android"))]
 #[path = "../android/src/usb_dac.rs"]
@@ -67,6 +71,17 @@ const DIRECT: (&str, &str) = if cfg!(target_os = "android") {
 
 /// Begins the id of a USB DAC that the app drives by itself, on Android: `usb:20b1:3086`.
 pub const USB: &str = "usb:";
+/// Begins the id of an ASIO driver on the PC, before its class: `asio:{...}`.
+pub const ASIO: &str = "asio:";
+
+/// True for an output whose only volume is the one of the app: nothing of the system turns it
+/// down on the way. It gets a volume of its own, which begins at [`FIRST_DIRECT`].
+pub fn is_direct(id: &str) -> bool {
+    id.starts_with(USB) || id.starts_with(ASIO)
+}
+
+/// Where the volume of such an output begins: 42 dB below the top.
+pub const FIRST_DIRECT: f32 = 0.2;
 
 #[derive(Clone, PartialEq, Debug)]
 pub struct DeviceInfo {
@@ -93,6 +108,13 @@ pub struct SignalPath {
 }
 
 impl SignalPath {
+    pub fn asio(&self) -> bool {
+        #[cfg(windows)]
+        return self.device.starts_with(asio::NAMED);
+        #[cfg(not(windows))]
+        false
+    }
+
     /// True only if every source bit reaches the device unchanged.
     /// `untouched` says that neither the volume nor the equalizer changes the samples.
     pub fn bit_perfect(&self, untouched: bool) -> bool {
@@ -225,7 +247,10 @@ pub fn stages(path: Option<&SignalPath>, chain: &Chain) -> Vec<Stage> {
         all.push(stage("Volume", volume_text(chain.gain), Tone::Changed));
     }
     all.extend(bits_stage(path, chain));
-    let device = if path.exclusive {
+    let device = if path.asio() {
+        let text = "Pelo driver do DAC, sem nada do Windows no caminho";
+        stage("ASIO", text.to_string(), Tone::Untouched)
+    } else if path.exclusive {
         stage(DIRECT.0, DIRECT.1.to_string(), Tone::Untouched)
     } else {
         let text = format!("{} kHz / 32 bits, {MIXER_NOTE}", khz(path.out_rate));
@@ -330,6 +355,7 @@ pub fn list_devices() -> Vec<DeviceInfo> {
                 found.push(DeviceInfo { id, name });
             }
         }
+        found.extend(asio::drivers());
         found
     })
     .join()
@@ -1011,6 +1037,9 @@ impl Devices for Windows {
 
     /// A device that was unplugged is still known to Windows, only not active.
     fn is_active(&self, id: &str) -> bool {
+        if id.starts_with(ASIO) {
+            return asio::installed(id);
+        }
         self.device(id).and_then(|d| d.get_state().ok()) == Some(DeviceState::Active)
     }
 
@@ -1022,6 +1051,9 @@ impl Devices for Windows {
         wide: bool,
         rates: &[u32],
     ) -> Result<(Stream, SignalPath)> {
+        if id.starts_with(ASIO) {
+            return asio::open(id, format, rates);
+        }
         let device = self.device(id).ok_or_else(|| anyhow!("{LOST}"))?;
         open_on(&device, format, exclusive, wide, rates, self.sub.get())
     }
@@ -1599,7 +1631,7 @@ impl Engine {
     /// The gain of the volume. A DAC driven directly has one of its own, so that the one meant
     /// for the mixer, which may be full, never reaches it.
     fn gain(&self) -> f64 {
-        if self.used.as_ref().is_some_and(|id| id.starts_with(USB)) {
+        if self.used.as_ref().is_some_and(|id| is_direct(id)) {
             self.shared.direct_gain()
         } else {
             self.shared.gain()
@@ -1654,6 +1686,12 @@ impl Engine {
         // Before the first sample goes out.
         self.shared.plays_on(&wanted);
         self.devices.ready(&wanted);
+        if format.is_raw() && Some(self.shared.dsd_way()) != format.dsd {
+            // The volume of this device is known only now, and DSD cannot be turned down.
+            self.current = None;
+            self.control.restart(self.generation);
+            return Ok(());
+        }
         self.shaping = self.shared.shaping();
         self.devices.want_sub(self.shaping.speakers.sub);
         let aim = self.shared.out_rate();
@@ -1885,7 +1923,7 @@ impl Engine {
             self.shaping = self.shared.shaping();
             stream.converter.tune(&self.shaping);
         }
-        let direct = self.used.as_ref().is_some_and(|id| id.starts_with(USB));
+        let direct = self.used.as_ref().is_some_and(|id| is_direct(id));
         let volume = self.shared.heard_volume(direct);
         (self.equalizer).set_loudness(self.shaping.loudness.gains(volume));
         self.equalizer
@@ -2008,6 +2046,9 @@ impl Engine {
 /// What to tell the listener when the sound did not come back.
 #[cfg(windows)]
 fn why(error: &anyhow::Error) -> String {
+    if let Some(trouble) = error.downcast_ref::<asio::Trouble>() {
+        return format!("O driver ASIO não tocou: {trouble}. A música foi pausada.");
+    }
     let busy = error.chain().any(|e| {
         let code = |w: &WasapiError| match w {
             WasapiError::Windows(w) => w.code().0 as u32,
@@ -2929,6 +2970,24 @@ mod tests {
         assert_eq!(change("dac", true, Some("dac")), Change::Stay);
         assert_eq!(change("dac", true, Some("speakers")), Change::Move);
         assert_eq!(change("dac", false, Some("speakers")), Change::Lost);
+    }
+
+    #[test]
+    fn a_driver_without_the_volume_of_windows_begins_low() {
+        let sound = Fake::with(&["asio:dac", "speakers"], "speakers");
+        let (mut e, tx, _commands) = engine(&sound);
+        e.shared.choose_output("asio:dac");
+        for _ in 0..3 {
+            tx.send(chunk(0, 1, 4410)).unwrap();
+        }
+        while sound.heard().len() < 8820 {
+            e.turn();
+        }
+        assert_eq!(sound.opened(), ["asio:dac"]);
+        let most = (f64::from(LOUD) * 0.0081) as i32;
+        let heard = sound.heard();
+        assert!(heard.iter().all(|&s| s <= most), "it was loud");
+        assert!(heard.iter().any(|&s| s > most / 2), "it was silent");
     }
 
     #[test]

@@ -120,6 +120,8 @@ pub struct Shared {
     system: AtomicU32,
     /// The output that plays, or would, and its limit: a position of the volume, as an `f32`.
     plays_on: Mutex<String>,
+    /// The volume of each ASIO driver that was used, by its id.
+    asio: Mutex<HashMap<String, f32>>,
     limit: AtomicU32,
     /// The sleep timer turns the sound down until then; it stays silent until the next play.
     pub fade_end: Mutex<Option<Instant>>,
@@ -158,6 +160,7 @@ impl Shared {
             limits: Mutex::default(),
             system: AtomicU32::new(1f32.to_bits()),
             plays_on: Mutex::default(),
+            asio: Mutex::default(),
             limit: AtomicU32::new(1f32.to_bits()),
             fade_end: Mutex::new(None),
             readout: Default::default(),
@@ -253,17 +256,34 @@ impl Shared {
         let mut on = self.plays_on.lock().unwrap_or_else(|e| e.into_inner());
         if *on != id {
             *on = id.into();
+            if id.starts_with(output::ASIO) {
+                // Before anything goes out: the volume it had, or something low.
+                let known = self.asio().get(id).copied().filter(|v| v.is_finite());
+                let first = || (self.gain().cbrt() as f32).min(output::FIRST_DIRECT);
+                self.set_direct_volume(known.unwrap_or_else(first));
+            }
         }
         let limit = limits.get(id).copied().unwrap_or(1.0);
         self.limit.store(limit.to_bits(), Relaxed);
     }
 
+    /// Never above the limit of the output that plays.
     pub fn direct_gain(&self) -> f64 {
-        f64::from_bits(self.direct_gain.load(Relaxed))
+        let gain = f64::from_bits(self.direct_gain.load(Relaxed));
+        gain.min(f64::from(self.limit()).powi(3))
+    }
+
+    /// The ASIO driver that plays, or would, if the sound goes to one.
+    pub fn on_asio(&self) -> Option<String> {
+        let on = self.plays_on.lock().unwrap_or_else(|e| e.into_inner());
+        on.starts_with(output::ASIO).then(|| on.clone())
+    }
+
+    fn asio(&self) -> MutexGuard<'_, HashMap<String, f32>> {
+        self.asio.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// `volume` is the position of the volume, as in [`Player::set_volume`].
-    #[cfg(any(test, target_os = "android"))]
     pub fn set_direct_volume(&self, volume: f32) {
         let gain = f64::from(volume.clamp(0.0, 1.0)).powi(3);
         self.direct_gain.store(gain.to_bits(), Relaxed);
@@ -361,7 +381,7 @@ impl Shared {
     /// and the limits and low volumes that protect the listener always hold.
     pub fn dsd_way(&self) -> Way {
         let s = self.state();
-        let direct = (s.device.as_ref()).is_some_and(|d| d.starts_with(output::USB));
+        let direct = (s.device.as_ref()).is_some_and(|d| output::is_direct(d));
         let gain = if direct {
             self.direct_gain()
         } else {
@@ -830,6 +850,7 @@ impl Player {
     pub fn volume(&self) -> f32 {
         match self.speaker() {
             Some(cast) => cast.volume(),
+            None if self.on_asio().is_some() => self.shared.direct_gain().cbrt() as f32,
             None => self.volume.min(self.shared.limit()),
         }
     }
@@ -838,12 +859,43 @@ impl Player {
     /// heard now goes on as loud as it is, or softer, also when a limit is taken away.
     #[cfg_attr(target_os = "android", allow(dead_code))]
     pub fn set_limits(&mut self, limits: HashMap<String, f32>) {
-        let heard = self.volume.min(self.shared.limit());
+        let asio = self.on_asio();
+        let before = self.shared.limit();
+        let heard = self.volume.min(before);
         *(self.shared.limits.lock()).unwrap_or_else(|e| e.into_inner()) = limits;
         let on = self.shared.plays_on.lock();
         let on = on.unwrap_or_else(|e| e.into_inner()).clone();
         self.shared.plays_on(&on);
-        self.set_local_volume(heard);
+        if asio.is_some() {
+            self.set_asio_volume(self.shared.direct_gain().cbrt().min(before.into()) as f32);
+        } else {
+            self.set_local_volume(heard);
+        }
+    }
+
+    /// The ASIO driver that plays, or would, if the sound goes to one. Then the volume is one of
+    /// its own, as nothing else is between the app and the DAC.
+    pub fn on_asio(&self) -> Option<String> {
+        self.shared.on_asio()
+    }
+
+    /// The volumes of the ASIO drivers that were used, by their ids. Set before the output is.
+    #[cfg_attr(target_os = "android", allow(dead_code))]
+    pub fn set_asio_volumes(&self, volumes: HashMap<String, f32>) {
+        *self.shared.asio() = volumes;
+    }
+
+    #[cfg_attr(target_os = "android", allow(dead_code))]
+    pub fn asio_volumes(&self) -> HashMap<String, f32> {
+        self.shared.asio().clone()
+    }
+
+    fn set_asio_volume(&self, volume: f32) {
+        if let Some(id) = self.on_asio() {
+            let volume = volume.clamp(0.0, 1.0);
+            self.shared.asio().insert(id, volume);
+            self.shared.set_direct_volume(volume);
+        }
     }
 
     /// Where the sound will go when something plays, so that the volume shown is already right.
@@ -861,8 +913,14 @@ impl Player {
 
     /// `volume` is the slider position; hearing is roughly logarithmic, so the gain is its cube.
     pub fn set_volume(&mut self, volume: f32) {
-        if !self.set_speaker_volume(volume) {
-            self.set_local_volume(volume.min(self.shared.limit()));
+        if self.set_speaker_volume(volume) {
+            return;
+        }
+        let volume = volume.min(self.shared.limit());
+        if self.on_asio().is_some() {
+            self.set_asio_volume(volume);
+        } else {
+            self.set_local_volume(volume);
         }
     }
 
@@ -948,7 +1006,8 @@ impl Player {
         if let Some(room) = &s.room {
             all.push(("Correção de sala", room.name.clone()));
         }
-        let direct = (s.path.as_ref()).is_some_and(|p| p.exclusive && cfg!(target_os = "android"));
+        let direct = (s.path.as_ref())
+            .is_some_and(|p| p.asio() || (p.exclusive && cfg!(target_os = "android")));
         let [bass, treble] = (s.shaping.loudness).gains(self.shared.heard_volume(direct));
         if bass >= 0.05 {
             let [bass, treble] = [bass, treble].map(|db| crate::eq::decimal(db.into(), 1));
@@ -2176,6 +2235,45 @@ mod tests {
         assert_eq!(player.volume(), 0.5);
         player.set_volume(1.0);
         assert_eq!(player.volume(), 1.0);
+    }
+
+    #[test]
+    fn an_asio_driver_has_a_volume_of_its_own_that_begins_low() {
+        let (mut player, _plays) = test_player();
+        let near = |a: f32, b: f32| assert!((a - b).abs() < 1e-4, "{a} is not {b}");
+        player.set_volume(1.0);
+        player.shared.plays_on("asio:a");
+        near(player.volume(), 0.2);
+        assert!(player.shared.direct_gain() < 0.0081);
+        player.set_volume(0.6);
+        near(player.volume(), 0.6);
+        assert_eq!(player.local_volume(), 1.0, "the volume of Windows changed");
+        // Another driver begins low again, and each keeps its own.
+        player.shared.plays_on("asio:b");
+        near(player.volume(), 0.2);
+        player.shared.plays_on("caixas");
+        assert_eq!(player.volume(), 1.0);
+        player.shared.plays_on("asio:a");
+        near(player.volume(), 0.6);
+        assert_eq!(
+            player.asio_volumes().len(),
+            1,
+            "only what was chosen is kept"
+        );
+        // A limit holds here too, and taking it away does not make it louder.
+        player.set_limits(HashMap::from([("asio:a".to_string(), 0.5)]));
+        near(player.volume(), 0.5);
+        player.set_volume(1.0);
+        near(player.volume(), 0.5);
+        player.set_limits(HashMap::new());
+        near(player.volume(), 0.5);
+        assert_eq!(player.local_volume(), 1.0);
+        // Read from a damaged file, and softer than the beginning.
+        player.set_asio_volumes(HashMap::from([("asio:c".to_string(), f32::NAN)]));
+        player.shared.plays_on("caixas");
+        player.set_volume(0.1);
+        player.shared.plays_on("asio:c");
+        near(player.volume(), 0.1);
     }
 
     #[test]

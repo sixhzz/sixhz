@@ -218,7 +218,7 @@ pub struct Book(BTreeMap<String, Known>);
 
 impl Book {
     /// Where the volume of a new DAC begins: 42 dB below the top.
-    pub const FIRST: f32 = 0.2;
+    pub const FIRST: f32 = super::FIRST_DIRECT;
 
     /// The volume for `id`, which for a new DAC is low, or that of the app when it is even lower.
     pub fn volume(&self, id: &str, app: f32) -> f32 {

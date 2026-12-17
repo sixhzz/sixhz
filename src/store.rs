@@ -34,6 +34,8 @@ pub struct Settings {
     pub device: Option<String>,
     /// The most the volume may be on each output, by its id, in percent.
     pub limits: BTreeMap<String, u8>,
+    /// The volume of each ASIO driver that was used, by its id.
+    pub asio_volumes: BTreeMap<String, f32>,
     pub exclusive: bool,
     /// The rate of exclusive mode in Hz, `None` for each file's own.
     pub out_rate: Option<u32>,
@@ -148,6 +150,17 @@ impl Settings {
 }
 
 impl Settings {
+    /// The output and whether it is an exclusive one. The basic mode has only the ones of
+    /// Windows, through its mixer.
+    pub fn output(&self) -> (Option<String>, bool) {
+        if !self.basic {
+            return (self.device.clone(), self.exclusive);
+        }
+        let device = self.device.clone();
+        let of_windows = |id: &String| !id.starts_with(crate::output::ASIO);
+        (device.filter(of_windows), false)
+    }
+
     /// The rate for exclusive mode.
     pub fn aim(&self) -> Aim {
         match self.upsampling.filter(|_| !self.basic) {
@@ -164,6 +177,7 @@ impl Default for Settings {
             basic: false,
             device: None,
             limits: BTreeMap::new(),
+            asio_volumes: BTreeMap::new(),
             exclusive: false,
             out_rate: None,
             upsampling: None,

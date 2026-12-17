@@ -8,7 +8,7 @@
 // Fails when a crate has no licence, or a licence has no text.
 
 import { execFileSync } from "node:child_process";
-import { existsSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -32,6 +32,7 @@ function cargo(args) {
 const KINDS = [
   ["Apache-2.0", /Apache License,?\s+Version 2\.0,? January 2004|TERMS AND CONDITIONS FOR USE, REPRODUCTION/i],
   ["MPL-2.0", /Mozilla Public License,?\s+(Version|v\.)\s*2\.0/i],
+  ["LGPL-3.0", /GNU LESSER GENERAL PUBLIC LICENSE\s+Version 3/i],
   ["GPL-2.0-only", /GNU GENERAL PUBLIC LICENSE\s+Version 2/i],
   ["Unlicense", /This is free and unencumbered software released into the public domain/i],
   ["BSL-1.0", /Boost Software License - Version 1\.0/i],
@@ -143,7 +144,9 @@ const LICENCE_FILE = /^(licen[cs]e|copying|unlicense|copyright|notice)/i;
 /** The licence files of a crate, and the notices of the fonts it carries. */
 function files(pkg) {
   const dir = dirname(pkg.manifest_path);
-  const names = readdirSync(dir).filter((n) => LICENCE_FILE.test(n)).map((n) => join(dir, n));
+  // Some keep theirs in a folder, such as LICENSES.
+  const open = (path) => (statSync(path).isDirectory() ? readdirSync(path).map((n) => join(path, n)) : [path]);
+  const names = readdirSync(dir).filter((n) => LICENCE_FILE.test(n)).flatMap((n) => open(join(dir, n)));
   if (pkg.license_file) names.push(join(dir, pkg.license_file));
   const fonts = join(dir, "fonts");
   const fontNotes = existsSync(fonts)
@@ -352,6 +355,24 @@ say(
     "OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.",
 );
 say();
+
+// The crate has a licence of its own; LAME, which it builds in, has another.
+const lame = crates.find((p) => p.name === "mp3lame-sys");
+if (lame) {
+  say(rule);
+  say();
+  say("LAME");
+  say();
+  say(
+    `O componente ${lame.name} traz o codificador de MP3 LAME (https://lame.sourceforge.io), dos ` +
+      "seus autores, sem modificações. O código-fonte dele vem no próprio componente, em " +
+      `https://crates.io/crates/${lame.name}/${lame.version}, sob a licença abaixo.`,
+  );
+  say();
+  const copying = readFileSync(join(dirname(lame.manifest_path), "lame", "COPYING"), "latin1");
+  say(copying.replace(/\r\n?/g, "\n").replace(/\f/g, "").trim());
+  say();
+}
 
 say(rule);
 say();

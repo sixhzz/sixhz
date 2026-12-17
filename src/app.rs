@@ -381,7 +381,8 @@ pub struct App {
     toast: Option<(String, Instant)>,
     undo: Option<(String, Instant, Undo)>,
     seeking: Option<f32>,
-    before_mute: f32,
+    /// The volume before it was silenced, and the ASIO driver it was the one of.
+    before_mute: (Option<String>, f32),
     dialog: Option<Dialog>,
     started: u64,
     /// When the settings changed, until they are saved.
@@ -503,12 +504,12 @@ impl App {
         let mut player = Player::new(sources.clone());
         player.set_volume(settings.volume);
         player.set_limits(limits_of(&settings));
+        player.set_asio_volumes(settings.asio_volumes.clone().into_iter().collect());
         // The basic mode leaves the sound as it comes, through the mixer of Windows.
         player.set_dsd(dsd_way(&settings), settings.dsd_level);
-        if settings.basic {
-            player.set_output(settings.device.clone(), false);
-        } else {
-            player.set_output(settings.device.clone(), settings.exclusive);
+        let (device, exclusive) = settings.output();
+        player.set_output(device, exclusive);
+        if !settings.basic {
             player.set_out_rate(settings.aim());
             player.set_equalizer(settings.equalizer.clone());
             player.set_crossfade(settings.crossfade);
@@ -583,7 +584,7 @@ impl App {
             toast: None,
             undo: None,
             seeking: None,
-            before_mute: settings.volume.max(0.5),
+            before_mute: (None, settings.volume.max(0.5)),
             dialog: None,
             started: 0,
             dirty: None,
@@ -667,7 +668,10 @@ impl App {
     /// The output that is chosen and there, or else that of Windows.
     pub fn output_id(&self) -> Option<&String> {
         let chosen = self.settings.device.as_ref();
-        let there = |id: &&String| self.devices.iter().any(|d| d.id == **id);
+        let basic = self.settings.basic;
+        let there = |id: &&String| {
+            self.devices.iter().any(|d| d.id == **id) && !(basic && id.starts_with(output::ASIO))
+        };
         chosen.filter(there).or(self.default_device.as_ref())
     }
 
@@ -763,12 +767,12 @@ impl App {
         self.share_equalizers();
         self.player
             .set_dsd(dsd_way(&self.settings), self.settings.dsd_level);
-        let exclusive = self.settings.exclusive && !basic;
+        let wanted = self.settings.output();
         let rate = self.settings.aim();
         // Opening the device again would cut the sound for nothing.
-        if self.player.output().1 != exclusive {
-            self.player
-                .set_output(self.settings.device.clone(), exclusive);
+        if self.player.output() != wanted {
+            self.player.set_output(wanted.0, wanted.1);
+            self.expect_output();
         }
         if self.player.out_rate() != rate {
             self.player.set_out_rate(rate);
@@ -1019,6 +1023,8 @@ impl App {
             return;
         }
         self.settings.volume = self.player.local_volume();
+        let volumes = self.player.asio_volumes();
+        self.settings.asio_volumes = volumes.into_iter().collect();
         let result = self.store.save_settings(&self.settings);
         if self.saved(SETTINGS, result) {
             self.dirty = None;
@@ -1666,9 +1672,17 @@ impl App {
     fn toggle_mute(&mut self) {
         let volume = self.player.volume();
         if volume == 0.0 {
-            self.set_volume(self.before_mute);
+            let (of, before) = self.before_mute.clone();
+            let now = self.player.on_asio();
+            // That of another output would be too loud for a DAC without any other volume.
+            let most = if now.is_some() && now != of {
+                output::FIRST_DIRECT
+            } else {
+                1.0
+            };
+            self.set_volume(before.min(most));
         } else {
-            self.before_mute = volume;
+            self.before_mute = (self.player.on_asio(), volume);
             self.set_volume(0.0);
         }
     }
@@ -1819,9 +1833,8 @@ impl App {
                 Action::Verify(false) => self.verifier.cancel(),
                 Action::SetOutput(device, exclusive) => {
                     self.player.stop_cast();
-                    self.settings.device = device.clone();
-                    self.settings.exclusive = exclusive;
-                    let exclusive = exclusive && !self.settings.basic;
+                    (self.settings.device, self.settings.exclusive) = (device, exclusive);
+                    let (device, exclusive) = self.settings.output();
                     self.player.set_output(device, exclusive);
                     self.expect_output();
                     self.changed();
@@ -2562,6 +2575,8 @@ impl App {
         }
         let state = if perfect {
             "Bit-perfect"
+        } else if path.asio() {
+            "ASIO"
         } else if path.exclusive {
             "Modo exclusivo"
         } else {

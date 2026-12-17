@@ -1432,12 +1432,14 @@ impl App {
                 if ui.radio(here && chosen.is_none(), "Padrão do Windows").clicked() {
                     self.actions.push(Action::SetOutput(None, exclusive));
                 }
-                for d in &self.devices {
+                let asio = |id: &str| id.starts_with(crate::output::ASIO);
+                for d in self.devices.iter().filter(|d| !(basic && asio(&d.id))) {
                     if ui.radio(here && chosen.as_ref() == Some(&d.id), &d.name).clicked() {
                         self.actions.push(Action::SetOutput(Some(d.id.clone()), exclusive));
                     }
                 }
                 if let Some(id) = &chosen
+                    && !(basic && asio(id))
                     && !self.devices.iter().any(|d| d.id == *id)
                 {
                     let text = "O dispositivo escolhido não está conectado. O som sai pelo padrão do Windows.";
@@ -1445,6 +1447,7 @@ impl App {
                 }
                 self.limit_choice(ui);
                 if !basic {
+                    self.asio_notes(ui);
                     self.speakers_choice(ui);
                     self.advanced_output(ui);
                 }
@@ -1578,6 +1581,32 @@ impl App {
         ui.add(Label::new(RichText::new(text).color(theme().muted)).wrap());
     }
 
+    /// What to know about the ASIO drivers, and the panel of the one that plays.
+    fn asio_notes(&mut self, ui: &mut Ui) {
+        use crate::output::asio;
+        let chosen = self.output_id();
+        let chosen = chosen.is_some_and(|id| id.starts_with(crate::output::ASIO));
+        let any = |d: &crate::output::DeviceInfo| d.id.starts_with(crate::output::ASIO);
+        let text = if chosen {
+            "ASIO: o som vai do sixhz para o driver do DAC, sem passar pelo Windows. O volume do \
+             Windows não vale aqui, por isso este driver tem um volume só dele no sixhz, que \
+             começa baixo. Aumente aos poucos. Com ele em 100%, a reprodução é bit-perfect."
+        } else if self.devices.iter().any(any) {
+            "ASIO fala direto com o DAC pelo driver do fabricante, sem passar pelo Windows."
+        } else {
+            "ASIO: nenhum driver instalado. Instale o do fabricante do seu DAC e ele aparece \
+             nesta lista."
+        };
+        ui.add_space(8.0);
+        ui.add(Label::new(RichText::new(text).color(theme().muted)).wrap());
+        if chosen && asio::plays() {
+            ui.add_space(6.0);
+            if secondary_button(ui, icon::SETTINGS, "Abrir o painel do driver").clicked() {
+                asio::panel();
+            }
+        }
+    }
+
     /// What shapes the sound on its way out, for the advanced mode.
     fn advanced_output(&mut self, ui: &mut Ui) {
         ui.add_space(12.0);
@@ -1633,7 +1662,7 @@ impl App {
                 }
             }
         });
-        let text = "No modo exclusivo, Original mantém a taxa de cada arquivo e é bit-perfect sempre que o dispositivo aceita.";
+        let text = "No modo exclusivo e com ASIO, Original mantém a taxa de cada arquivo e é bit-perfect sempre que o dispositivo aceita.";
         ui.add(egui::Label::new(RichText::new(text).color(theme().muted)).wrap());
         ui.add_space(12.0);
         ui.label(RichText::new("Upsampling").font(bold(14.0)));
@@ -1651,7 +1680,7 @@ impl App {
         });
         let text = "Dobra a taxa de cada música até onde você deixar e o DAC aceitar, com o filtro \
                     de reamostragem escolhido abaixo: 44,1 vira 88,2, 176,4 ou 352,8, e 48 vira \
-                    96, 192 ou 384. Vale no modo exclusivo. O som deixa de ser bit-perfect e não \
+                    96, 192 ou 384. Vale no modo exclusivo e com ASIO. O som deixa de ser bit-perfect e não \
                     ganha detalhe que não estava no arquivo: muda só quem faz a conversão.";
         ui.add(egui::Label::new(RichText::new(text).color(theme().muted)).wrap());
     }
@@ -1663,7 +1692,11 @@ impl App {
         ui.label(RichText::new("Arquivos DSD").font(bold(14.0)));
         let (now, mut level) = (self.settings.dsd, self.settings.dsd_level);
         ui.horizontal_wrapped(|ui| {
-            for (way, name) in Way::ALL.into_iter().filter(|w| w.0 != Way::Native) {
+            // The way of Windows takes it only inside DoP; an ASIO driver may take it plain.
+            let asio = (self.output_id()).is_some_and(|id| id.starts_with(crate::output::ASIO));
+            let native = asio || now == Way::Native;
+            let ways = Way::ALL.into_iter();
+            for (way, name) in ways.filter(|w| w.0 != Way::Native || native) {
                 if chip(ui, now == way, name).clicked() && now != way {
                     self.actions.push(Action::SetDsd(way, level));
                 }
@@ -1672,7 +1705,7 @@ impl App {
         let text = if now == Way::Pcm {
             "Os arquivos DSF e DFF viram PCM no sixhz e tocam em qualquer dispositivo."
         } else {
-            "O DSD vai sem mudança para o DAC, no modo exclusivo. Não dá para mudar o volume de um \
+            "O DSD vai sem mudança para o DAC, no modo exclusivo ou com ASIO. Não dá para mudar o volume de um \
              DSD: ele só sai assim com o volume em 100% e sem limite, equalizador, volume igual, \
              crossfade nem correção de sala. Fora disso, ou se o DAC não aceitar, vira PCM e as \
              proteções de volume continuam valendo."
