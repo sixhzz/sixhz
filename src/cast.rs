@@ -1,21 +1,27 @@
-//! Plays on a Google Cast speaker, such as a Google Home or a Nest, over the local network.
+//! Plays on another device of the local network, from the PC and from the phone: a Google Cast
+//! speaker, such as a Google Home or a Nest, a DLNA one (`dlna.rs`) or an AirPlay one
+//! (`airplay.rs`).
 //!
-//! Speakers are found with mDNS and controlled with the Cast protocol: messages in a small protobuf
-//! envelope over TLS, port 8009. The speaker fetches the music itself from [`crate::cast_media`].
-//! A thread of its own talks to the speaker; [`Cast`] is the side the player holds.
+//! Cast speakers are found with mDNS and controlled with the Cast protocol: messages in a small
+//! protobuf envelope over TLS, port 8009. The speaker fetches the music itself from
+//! [`crate::cast_media`]. A thread of its own talks to the speaker; [`Cast`] is the side the player
+//! holds.
 
-use crate::cast_media::MediaServer;
+use crate::cast_media::{MediaServer, SPEAKER};
 use crate::library::Track;
+use crate::{airplay, dlna, lan};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::io::{self, ErrorKind, Read, Write};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 const SERVICE: &str = "_googlecast._tcp.local";
+/// AirPlay speakers, which give their name after an `@`.
+const AIRPLAY: &str = "_raop._tcp.local";
 const MDNS: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(224, 0, 0, 251)), 5353);
 /// The Default Media Receiver, which every Cast device has.
 const APP: &str = "CC1AD845";
@@ -27,7 +33,7 @@ const SENDER: &str = "sender-0";
 const PLATFORM: &str = "receiver-0";
 const MAX_MESSAGE: usize = 64 * 1024;
 /// How often the thread looks at its orders while it waits for the speaker.
-const POLL: Duration = Duration::from_millis(100);
+pub const POLL: Duration = Duration::from_millis(100);
 const PING: Duration = Duration::from_secs(5);
 /// Without a word from the speaker in this long, it is gone.
 const SILENCE: Duration = Duration::from_secs(20);
@@ -155,14 +161,49 @@ pub struct Device {
     pub name: String,
     pub model: String,
     pub address: SocketAddr,
-    /// The browser of the remote control, which plays the music itself, rather than a speaker.
-    pub browser: bool,
+    pub way: Way,
 }
 
-/// An mDNS question for every Cast device.
-fn query() -> Vec<u8> {
+/// How a device is played on.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Way {
+    Cast,
+    Dlna(dlna::Services),
+    AirPlay(airplay::Wants),
+    /// The browser of the remote control, which plays the music itself, rather than a speaker.
+    #[cfg_attr(target_os = "android", allow(dead_code))]
+    Browser,
+}
+
+impl Way {
+    pub fn name(&self) -> &'static str {
+        match self {
+            Way::Cast => "Chromecast",
+            Way::Dlna(_) => "DLNA",
+            Way::AirPlay(_) => "AirPlay",
+            Way::Browser => "",
+        }
+    }
+}
+
+impl Device {
+    pub fn is_browser(&self) -> bool {
+        self.way == Way::Browser
+    }
+
+    /// What tells it from the others in a list, besides the name.
+    pub fn about(&self) -> String {
+        match self.model.as_str() {
+            "" => self.way.name().into(),
+            model => format!("{}, {model}", self.way.name()),
+        }
+    }
+}
+
+/// An mDNS question for every device with a service.
+fn query(service: &str) -> Vec<u8> {
     let mut q = vec![0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0];
-    for label in SERVICE.split('.') {
+    for label in service.split('.') {
         q.push(label.len() as u8);
         q.extend_from_slice(label.as_bytes());
     }
@@ -237,7 +278,9 @@ fn records(packet: &[u8]) -> Option<Answers> {
         let data = packet.get(start..start + u16::from_be_bytes([head[8], head[9]]) as usize)?;
         let key = name.to_ascii_lowercase();
         match kind {
-            12 if key == SERVICE => found.services.push(read_name(packet, start)?.0),
+            12 if key == SERVICE || key == AIRPLAY => {
+                found.services.push(read_name(packet, start)?.0);
+            }
             33 if data.len() >= 6 => {
                 let host = read_name(packet, start + 6)?.0.to_ascii_lowercase();
                 found
@@ -258,14 +301,14 @@ fn records(packet: &[u8]) -> Option<Answers> {
     Some(found)
 }
 
-/// The Cast devices in one mDNS answer. One without an address record is where the answer came from.
+/// The devices in one mDNS answer. One without an address record is where the answer came from.
 pub fn parse_answer(packet: &[u8], from: IpAddr) -> Vec<Device> {
     let Some(found) = records(packet) else {
         return Vec::new();
     };
     let mut names = found.services.clone();
-    let suffix = format!(".{SERVICE}");
-    for key in found.places.keys().filter(|k| k.ends_with(&suffix)) {
+    let ends = [SERVICE, AIRPLAY].map(|s| format!(".{s}"));
+    for key in (found.places.keys()).filter(|k| ends.iter().any(|e| k.ends_with(e))) {
         if !names.iter().any(|n| n.eq_ignore_ascii_case(key)) {
             names.push(key.clone());
         }
@@ -275,20 +318,32 @@ pub fn parse_answer(packet: &[u8], from: IpAddr) -> Vec<Device> {
         .iter()
         .map(|instance| {
             let key = instance.to_ascii_lowercase();
+            let airplay = key.ends_with(&ends[1]);
             let (port, host) = found
                 .places
                 .get(&key)
                 .cloned()
-                .unwrap_or((8009, String::new()));
+                .unwrap_or((if airplay { 5000 } else { 8009 }, String::new()));
             let ip = found.hosts.get(&host).map_or(from, |a| IpAddr::V4(*a));
             let text = found.texts.get(&key).unwrap_or(&empty);
+            if airplay {
+                let short = &instance[..instance.len() - ends[1].len()];
+                let (id, name) = short.split_once('@').unwrap_or((short, short));
+                return Device {
+                    id: format!("airplay:{}", id.to_ascii_lowercase()),
+                    name: name.trim().to_string(),
+                    model: text.get("am").cloned().unwrap_or_default(),
+                    address: SocketAddr::new(ip, port),
+                    way: Way::AirPlay(airplay::Wants::read(text)),
+                };
+            }
             let short = instance.split('.').next().unwrap_or_default();
             Device {
                 id: text.get("id").cloned().unwrap_or(key),
                 name: text.get("fn").map_or(short, |n| n.trim()).to_string(),
                 model: text.get("md").cloned().unwrap_or_default(),
                 address: SocketAddr::new(ip, port),
-                browser: false,
+                way: Way::Cast,
             }
         })
         .collect();
@@ -296,17 +351,13 @@ pub fn parse_answer(packet: &[u8], from: IpAddr) -> Vec<Device> {
     devices
 }
 
-/// Asks every network of this PC which Cast devices are there, and waits for the answers.
-pub fn discover(wait: Duration) -> Vec<Device> {
-    let mut addresses: Vec<Ipv4Addr> = (crate::remote::adapters().into_iter())
-        .map(|c| c.address)
-        .filter(|a| a.is_private() || a.is_link_local())
-        .collect();
+/// A socket on each network of this device, to ask which speakers are there.
+pub fn sockets() -> Vec<UdpSocket> {
+    let mut addresses = lan::addresses();
     if addresses.is_empty() {
         addresses.push(Ipv4Addr::UNSPECIFIED);
     }
-    // From a port other than 5353, devices answer straight to it: no need to join the group.
-    let sockets: Vec<UdpSocket> = (addresses.iter())
+    (addresses.iter())
         .filter_map(|&a| {
             let socket = UdpSocket::bind((a, 0)).ok()?;
             socket
@@ -314,7 +365,24 @@ pub fn discover(wait: Duration) -> Vec<Device> {
                 .ok()?;
             Some(socket)
         })
-        .collect();
+        .collect()
+}
+
+/// Asks every network which devices are there, in each of the three ways, and waits for the
+/// answers.
+pub fn discover(wait: Duration) -> Vec<Device> {
+    let (mut found, others) = std::thread::scope(|s| {
+        let dlna = s.spawn(move || dlna::discover(wait));
+        (discover_mdns(wait), dlna.join().unwrap_or_default())
+    });
+    found.extend(others);
+    found.sort_by_key(|d| (d.name.to_lowercase(), d.way.name()));
+    found
+}
+
+fn discover_mdns(wait: Duration) -> Vec<Device> {
+    // From a port other than 5353, devices answer straight to it: no need to join the group.
+    let sockets = sockets();
     let mut found: Vec<Device> = Vec::new();
     let mut buffer = [0; 9000];
     let start = Instant::now();
@@ -324,7 +392,9 @@ pub fn discover(wait: Duration) -> Vec<Device> {
         if asked < 2 && start.elapsed() >= wait / 3 * asked {
             asked += 1;
             for socket in &sockets {
-                let _ = socket.send_to(&query(), MDNS);
+                for service in [SERVICE, AIRPLAY] {
+                    let _ = socket.send_to(&query(service), MDNS);
+                }
             }
         }
         for socket in &sockets {
@@ -337,7 +407,6 @@ pub fn discover(wait: Duration) -> Vec<Device> {
             }
         }
     }
-    found.sort_by_key(|d| d.name.to_lowercase());
     found
 }
 
@@ -375,6 +444,13 @@ impl Finder {
         lock(&self.found).clone()
     }
 
+    /// Shows these instead of looking, in the tests of the screens.
+    #[allow(dead_code)]
+    pub fn plant(&mut self, devices: Vec<Device>) {
+        *lock(&self.found) = devices;
+        self.last = Some(Instant::now());
+    }
+
     pub fn searching(&self) -> bool {
         self.busy.load(SeqCst)
     }
@@ -386,24 +462,6 @@ impl<T: Read + Write + Send> Stream for T {}
 /// Opens the connection, and says which address of this PC the speaker sees.
 type Connect = Box<dyn FnOnce() -> io::Result<(Box<dyn Stream>, IpAddr)> + Send>;
 
-/// Speakers have a certificate of their own making: every Cast sender accepts it, as this one does.
-fn connect_tls(address: SocketAddr) -> io::Result<(Box<dyn Stream>, IpAddr)> {
-    let tcp = TcpStream::connect_timeout(&address, Duration::from_secs(5))?;
-    tcp.set_read_timeout(Some(Duration::from_secs(5)))?;
-    tcp.set_write_timeout(Some(Duration::from_secs(5)))?;
-    tcp.set_nodelay(true)?;
-    let local = tcp.local_addr()?.ip();
-    let connector = native_tls::TlsConnector::builder()
-        .danger_accept_invalid_certs(true)
-        .danger_accept_invalid_hostnames(true)
-        .build()
-        .map_err(io::Error::other)?;
-    let tls = (connector.connect(&address.ip().to_string(), tcp))
-        .map_err(|e| io::Error::other(e.to_string()))?;
-    tls.get_ref().set_read_timeout(Some(POLL))?;
-    Ok((Box::new(tls), local))
-}
-
 /// What the player asks of what plays the music.
 pub enum Order {
     Load(Arc<Track>, f64),
@@ -411,6 +469,50 @@ pub enum Order {
     Pause,
     Seek(f64),
     Volume(f32),
+}
+
+/// The orders that were waiting, only the last of each kind.
+#[derive(Default)]
+pub struct Wishes {
+    pub load: Option<(Arc<Track>, f64)>,
+    pub play: Option<bool>,
+    pub seek: Option<f64>,
+    pub volume: Option<f32>,
+}
+
+impl Wishes {
+    /// `None` once the orders ended. A jump in the track being loaded is part of the load.
+    pub fn take(orders: &Receiver<Order>) -> Option<Wishes> {
+        let mut w = Wishes::default();
+        loop {
+            match orders.try_recv() {
+                Ok(Order::Load(track, at)) => (w.load, w.seek) = (Some((track, at)), None),
+                Ok(Order::Play) => w.play = Some(true),
+                Ok(Order::Pause) => w.play = Some(false),
+                Ok(Order::Seek(at)) => match &mut w.load {
+                    Some(l) => l.1 = at,
+                    None => w.seek = Some(at),
+                },
+                Ok(Order::Volume(v)) => w.volume = Some(v),
+                Err(TryRecvError::Empty) => return Some(w),
+                Err(TryRecvError::Disconnected) => return None,
+            }
+        }
+    }
+}
+
+/// How the thread of a speaker tells the player what happens.
+#[derive(Clone, Copy)]
+pub struct Teller<'a> {
+    events: &'a Sender<Event>,
+    wake: &'a dyn Fn(),
+}
+
+impl Teller<'_> {
+    pub fn tell(&self, event: Event) {
+        let _ = self.events.send(event);
+        (self.wake)();
+    }
 }
 
 /// What happened where the music plays.
@@ -421,6 +523,8 @@ pub enum Event {
     Volume(f32),
     Finished,
     Failed(String),
+    /// The device does not take music from sixhz, for this reason.
+    Refused(String),
     Lost(String),
 }
 
@@ -429,6 +533,7 @@ pub enum Event {
 pub enum Note {
     Finished,
     Failed(String),
+    Refused(String),
     /// The connection ended, or never began.
     Lost {
         connected: bool,
@@ -450,7 +555,7 @@ struct Seen {
 pub struct Cast {
     pub device: Device,
     orders: Sender<Order>,
-    events: Receiver<Event>,
+    events: Mutex<Receiver<Event>>,
     seen: Mutex<Seen>,
 }
 
@@ -461,14 +566,24 @@ impl Cast {
         volume: f32,
         wake: impl Fn() + Send + 'static,
     ) -> Cast {
-        let address = device.address;
-        Cast::start(
-            device,
-            Box::new(move || connect_tls(address)),
-            media,
-            volume,
-            wake,
-        )
+        let (address, name) = (device.address, device.name.clone());
+        match device.way.clone() {
+            Way::Dlna(services) => {
+                Cast::spawn(device, volume, wake, move |orders, events, wake| {
+                    dlna::play(&services, address, media, orders, Teller { events, wake })
+                })
+            }
+            Way::AirPlay(wants) => {
+                Cast::spawn(device, volume, wake, move |orders, events, wake| {
+                    let teller = Teller { events, wake };
+                    airplay::play(&name, address, wants, media.sources(), orders, teller)
+                })
+            }
+            Way::Cast | Way::Browser => {
+                let connect = Box::new(move || lan::tls(address));
+                Cast::start(device, connect, media, volume, wake)
+            }
+        }
     }
 
     fn start(
@@ -508,7 +623,7 @@ impl Cast {
         Cast {
             device,
             orders,
-            events,
+            events: Mutex::new(events),
             seen: Mutex::new(Seen {
                 playing: false,
                 position: 0.0,
@@ -585,7 +700,7 @@ impl Cast {
     /// Takes in what the speaker said.
     pub fn update(&self) -> Vec<Note> {
         let mut notes = Vec::new();
-        for event in self.events.try_iter() {
+        for event in lock(&self.events).try_iter() {
             let now = self.position();
             let mut s = self.seen();
             match event {
@@ -603,8 +718,12 @@ impl Cast {
                     (s.playing, s.loaded) = (false, false);
                     notes.push(Note::Failed(text));
                 }
+                Event::Refused(text) => {
+                    (s.playing, s.loaded) = (false, false);
+                    notes.push(Note::Refused(text));
+                }
                 Event::Lost(reason) => {
-                    let what = if self.device.browser {
+                    let what = if self.device.is_browser() {
                         "the browser"
                     } else {
                         "the speaker"
@@ -820,21 +939,15 @@ impl<'a> Session<'a> {
 
     /// Takes every order waiting, so that only the last of each kind is sent. False when they end.
     fn obey(&mut self, orders: &Receiver<Order>) -> Result<bool, String> {
-        let (mut load, mut play, mut seek, mut volume) = (None, None, None, None);
-        loop {
-            match orders.try_recv() {
-                Ok(Order::Load(track, at)) => (load, seek) = (Some((track, at)), None),
-                Ok(Order::Play) => play = Some(true),
-                Ok(Order::Pause) => play = Some(false),
-                Ok(Order::Seek(at)) => match &mut load {
-                    Some(l) => l.1 = at,
-                    None => seek = Some(at),
-                },
-                Ok(Order::Volume(v)) => volume = Some(v),
-                Err(TryRecvError::Empty) => break,
-                Err(TryRecvError::Disconnected) => return Ok(false),
-            }
-        }
+        let Some(Wishes {
+            load,
+            play,
+            seek,
+            volume,
+        }) = Wishes::take(orders)
+        else {
+            return Ok(false);
+        };
         if let Some(play) = play {
             self.wanted = play;
         }
@@ -883,7 +996,7 @@ impl<'a> Session<'a> {
         let Some((transport, session)) = self.app.clone() else {
             return Ok(());
         };
-        let served = match self.media.offer(&track) {
+        let served = match self.media.offer(&track, &SPEAKER) {
             Ok(served) => served,
             Err(e) => {
                 self.tell(Event::Failed(format!("“{}”: {e}", track.title)));
@@ -936,7 +1049,7 @@ impl<'a> Session<'a> {
 pub mod tests {
     use super::*;
     use crate::cast_media::tests::{flac, server};
-    use std::net::TcpListener;
+    use std::net::{TcpListener, TcpStream};
 
     #[test]
     fn a_message_comes_back_as_it_was_sent() {
@@ -1036,7 +1149,7 @@ pub mod tests {
                 name: "Sala de estar".into(),
                 model: "Google Nest Audio".into(),
                 address: "192.168.0.42:8009".parse().unwrap(),
-                browser: false,
+                way: Way::Cast,
             }]
         );
         // Without the address record, the speaker is where the answer came from.
@@ -1056,7 +1169,7 @@ pub mod tests {
 
     #[test]
     fn the_question_asks_for_cast_devices() {
-        let q = query();
+        let q = query(SERVICE);
         assert_eq!(&q[4..6], &[0, 1]);
         assert_eq!(read_name(&q, 12).unwrap().0, SERVICE);
         assert_eq!(&q[q.len() - 4..], &[0, 12, 0x80, 1]);
@@ -1092,7 +1205,7 @@ pub mod tests {
                 name: "Caixa de teste".into(),
                 model: "Teste".into(),
                 address: SocketAddr::from(([127, 0, 0, 1], self.port)),
-                browser: false,
+                way: Way::Cast,
             };
             let address = device.address;
             let connect: Connect = Box::new(move || {
@@ -1268,7 +1381,7 @@ pub mod tests {
             name: "Longe".into(),
             model: String::new(),
             address,
-            browser: false,
+            way: Way::Cast,
         };
         let cast = Cast::connect(device, server(), 0.5, || {});
         let until = Instant::now() + Duration::from_secs(10);
@@ -1282,10 +1395,45 @@ pub mod tests {
     }
 
     #[test]
-    #[ignore]
-    fn find_cast_devices_on_the_network() {
-        for d in discover(Duration::from_secs(3)) {
-            println!("found: {} ({})", d.name, d.model);
+    fn an_airplay_speaker_gives_its_name_after_its_number() {
+        let mut p = vec![0, 0, 0x84, 0, 0, 0, 0, 1, 0, 0, 0, 2];
+        let name = |p: &mut Vec<u8>, labels: &[&str]| {
+            for l in labels {
+                p.push(l.len() as u8);
+                p.extend_from_slice(l.as_bytes());
+            }
+            p.push(0);
+        };
+        let instance = ["0A1B2C3D4E5F@Sala 2.1", "_raop", "_tcp", "local"];
+        let mut srv = vec![0, 0, 0, 0, 0x13, 0x8c];
+        name(&mut srv, &["sala", "local"]);
+        let mut pointed = Vec::new();
+        name(&mut pointed, &instance);
+        for (kind, data) in [
+            (12u16, pointed),
+            (33, srv),
+            (16, b"\x06et=0,1\x10am=AirPort10,115".to_vec()),
+        ] {
+            let owner = if kind == 12 {
+                &instance[1..]
+            } else {
+                &instance[..]
+            };
+            name(&mut p, owner);
+            p.extend(kind.to_be_bytes());
+            p.extend([0x80, 1, 0, 0, 0, 120]);
+            p.extend((data.len() as u16).to_be_bytes());
+            p.extend(data);
         }
+        let from = IpAddr::V4(Ipv4Addr::new(192, 168, 0, 99));
+        let found = parse_answer(&p, from);
+        let d = &found[0];
+        assert_eq!(
+            (d.id.as_str(), d.name.as_str()),
+            ("airplay:0a1b2c3d4e5f", "Sala 2.1")
+        );
+        assert_eq!(d.about(), "AirPlay, AirPort10,115");
+        assert_eq!(d.address, "192.168.0.99:5004".parse().unwrap());
+        assert!(matches!(d.way, Way::AirPlay(_)) && found.len() == 1);
     }
 }

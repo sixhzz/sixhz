@@ -2000,11 +2000,11 @@ impl App {
         }
     }
 
-    /// Google Home, Nest and other Cast speakers, looked for while this page is open.
+    /// The Chromecast, DLNA and AirPlay devices, looked for while this page is open.
     fn speakers_choice(&mut self, ui: &mut Ui) {
         self.speakers.look(ui.ctx(), false);
         // A browser that plays is shown with the remote control.
-        let playing_on = self.player.casting().filter(|d| !d.browser).cloned();
+        let playing_on = self.player.casting().filter(|d| !d.is_browser());
         let mut found = self.speakers.devices();
         if let Some(d) = &playing_on
             && !found.iter().any(|f| f.id == d.id)
@@ -2013,30 +2013,27 @@ impl App {
         }
         ui.add_space(10.0);
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Caixas na rede").font(bold(14.0)));
+            ui.label(RichText::new("Aparelhos na rede").font(bold(14.0)));
             if self.speakers.searching() {
                 ui.add(egui::Spinner::new().size(12.0).color(theme().muted));
             }
         });
         for d in found {
             let on = playing_on.as_ref().is_some_and(|p| p.id == d.id);
-            let label = if d.model.is_empty() {
-                d.name.clone()
-            } else {
-                format!("{} ({})", d.name, d.model)
-            };
+            let label = format!("{} ({})", d.name, d.about());
             if ui.radio(on, label).clicked() && !on {
-                self.actions.push(Action::Cast(d));
+                self.actions.push(Action::Cast(Box::new(d)));
             }
         }
         let text = if self.speakers.devices().is_empty() && !self.speakers.searching() {
-            "Nenhuma caixa encontrada. A caixa e o PC precisam estar na mesma rede. \
-             Na primeira vez, o Windows pode perguntar se o sixhz pode usar a rede: \
-             permita, para a caixa conseguir buscar as músicas."
+            "Nenhum aparelho Chromecast, DLNA ou AirPlay encontrado. Ele e o PC precisam estar \
+             na mesma rede. Na primeira vez, o Windows pode perguntar se o sixhz pode usar a \
+             rede: permita, para o aparelho conseguir buscar as músicas."
         } else {
             "Na primeira vez, o Windows pode perguntar se o sixhz pode usar a rede: permita, \
-             para a caixa conseguir buscar as músicas. Numa caixa, o equalizador e o \
-             bit-perfect não valem."
+             para o aparelho conseguir buscar as músicas. Fora do PC, o equalizador e o \
+             bit-perfect não valem. Os que só têm AirPlay 2, como HomePod e Apple TV, ainda não \
+             tocam."
         };
         ui.add(egui::Label::new(RichText::new(text).color(theme().muted)).wrap());
     }

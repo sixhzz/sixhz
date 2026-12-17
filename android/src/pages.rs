@@ -1183,7 +1183,7 @@ fn big_player(app: &mut App, ui: &mut Ui) {
     let track = entry.track.clone();
     ui.spacing_mut().item_spacing.y = 4.0;
     let words = [&*track.title, &*track.artist, &*track.album];
-    let dac = crate::usb::steers();
+    let dac = crate::usb::steers() || app.player.casting().is_some();
     let rest = if dac { 422.0 } else { 370.0 };
     cover_and_words(app, ui, &track.id, words, rest);
     let (rect, response) = row(ui, TOUCH);
@@ -1564,7 +1564,8 @@ fn path(app: &mut App, ui: &mut Ui) {
                 // Android's mixer gets the sound whole, and turns it down by itself.
                 let direct = app.player.path().is_some_and(|p| p.exclusive);
                 let volume = if direct { crate::usb::volume() } else { 1.0 };
-                let codec = wireless(app, ui);
+                let cast = app.player.casting().map(|d| d.name);
+                let codec = wireless(app, ui).filter(|_| cast.is_none());
                 let chain = crate::output::Chain {
                     shaping: app.player.shaping(),
                     source: crate::signal::source_text(t),
@@ -1573,7 +1574,7 @@ fn path(app: &mut App, ui: &mut Ui) {
                     equalized: eq.is_active(),
                     crossfeed: if mono { Crossfeed::Off } else { eq.crossfeed },
                     gain: f64::from(volume).powi(3),
-                    cast: None,
+                    cast,
                     wireless: match &codec {
                         Some(Codec::Is(codec)) => Some(codec.clone()),
                         _ => None,

@@ -146,6 +146,7 @@ impl App {
         let playing = self.player.is_playing();
         // Silent here before there is sound there.
         self.player.pause();
+        self.player.stop_cast();
         let (queue, left) = client::outgoing(&saved, playing);
         if queue.tracks.is_empty() {
             // Nothing to pass on: the phone controls what the PC has.

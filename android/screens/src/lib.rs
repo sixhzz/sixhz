@@ -3,6 +3,8 @@
 
 #[path = "../../../src/about.rs"]
 pub mod about;
+#[path = "../../../src/airplay.rs"]
+pub mod airplay;
 #[path = "../../../src/analysis.rs"]
 pub mod analysis;
 #[path = "../../src/app.rs"]
@@ -16,8 +18,10 @@ pub mod bridge;
 pub mod car;
 #[path = "../../../src/card.rs"]
 pub mod card;
-#[path = "../../src/cast.rs"]
+#[path = "../../../src/cast.rs"]
 pub mod cast;
+#[path = "../../../src/cast_media.rs"]
+pub mod cast_media;
 #[path = "../../../src/client.rs"]
 pub mod client;
 #[path = "../../src/codec.rs"]
@@ -30,6 +34,8 @@ pub mod crossfeed;
 pub mod cue;
 #[path = "../../../src/decode.rs"]
 pub mod decode;
+#[path = "../../../src/dlna.rs"]
+pub mod dlna;
 #[path = "../../src/downloads.rs"]
 pub mod downloads;
 #[path = "../../src/downloads_page.rs"]
@@ -50,6 +56,8 @@ pub mod files;
 pub mod folders;
 #[path = "../../src/icons.rs"]
 pub mod icons;
+#[path = "../../src/lan.rs"]
+pub mod lan;
 #[path = "../../../src/lastfm.rs"]
 pub mod lastfm;
 #[path = "../../../src/library.rs"]

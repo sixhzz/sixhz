@@ -489,7 +489,7 @@ pub fn rerouted() {
 /// Holds the volume of Android under the limit of the output that plays, and only while it plays.
 /// A DAC played to without Android has a volume of its own, limited in `usb.rs`.
 pub fn hold_volume() {
-    let playing = PLAYER.get().filter(|p| p.is_playing());
+    let playing = (PLAYER.get()).filter(|p| p.is_playing() && p.casting().is_none());
     let most = if let Some(player) = playing {
         let changes = output_changes();
         let mut known = lock(&KNOWN);
@@ -666,6 +666,42 @@ pub fn http(
     }
     let status = u16::from_be_bytes([answer[2], answer[3]]);
     Some((status, answer.split_off(4)))
+}
+
+/// Opens a connection to a speaker: its number, and the address of the phone in it. See `Tls.java`.
+pub fn tls_open(host: &str, port: u16) -> Option<(i32, String)> {
+    let text = java(|env, class| {
+        let host = env.new_string(host)?;
+        let args = [(&host).into(), JValue::Int(port.into())];
+        let signature = jni_sig!("(Ljava/lang/String;I)Ljava/lang/String;");
+        let text = env.call_static_method(class, jni_str!("tlsOpen"), signature, &args);
+        JString::cast_local(env, text?.l()?)?.try_to_string(env)
+    });
+    let (id, local) = text.split_once(' ')?;
+    Some((id.parse().ok()?, local.into()))
+}
+
+/// A 1, then what the speaker said, which may be nothing yet; anything else once it is gone.
+pub fn tls_read(id: i32) -> Vec<u8> {
+    java(|env, class| {
+        let args = [JValue::Int(id)];
+        let bytes = env.call_static_method(class, jni_str!("tlsRead"), jni_sig!("(I)[B"), &args);
+        let bytes = JByteArray::cast_local(env, bytes?.l()?)?;
+        env.convert_byte_array(&bytes)
+    })
+}
+
+pub fn tls_write(id: i32, bytes: &[u8]) -> bool {
+    java(|env, class| {
+        let bytes = env.byte_array_from_slice(bytes)?;
+        let args = [JValue::Int(id), (&bytes).into()];
+        env.call_static_method(class, jni_str!("tlsWrite"), jni_sig!("(I[B)Z"), &args)?
+            .z()
+    })
+}
+
+pub fn tls_close(id: i32) {
+    tell(jni_str!("tlsClose"), jni_sig!("(I)V"), &[JValue::Int(id)]);
 }
 
 /// What `vault.rs` kept with a name.
@@ -884,6 +920,27 @@ pub fn keep(
         .spawn(move || Keeper::new(player, sources, dir, saved).run());
 }
 
+static KEEPER: OnceLock<std::thread::Thread> = OnceLock::new();
+/// What the listener must be told about the speaker, until the screens take it.
+static WORD: Mutex<Option<String>> = Mutex::new(None);
+
+/// The keeper looks at the player now.
+pub fn wake_keeper() {
+    if let Some(keeper) = KEEPER.get() {
+        keeper.unpark();
+    }
+}
+
+pub fn take_word() -> Option<String> {
+    lock(&WORD).take()
+}
+
+/// What plays on a speaker of the network, for the keys of the volume.
+pub fn with_speaker<T>(work: impl FnOnce(&Player) -> T) -> Option<T> {
+    let player = PLAYER.get()?;
+    player.casting().is_some().then(|| work(player))
+}
+
 struct Keeper {
     player: Arc<Player>,
     sources: Sources,
@@ -914,8 +971,14 @@ impl Keeper {
     }
 
     fn run(mut self) {
+        let _ = KEEPER.set(std::thread::current());
         loop {
-            std::thread::sleep(Duration::from_millis(500));
+            // Sooner when a speaker said something, as that a track ended.
+            std::thread::park_timeout(Duration::from_millis(500));
+            if let Some(text) = self.player.update_cast() {
+                *lock(&WORD) = Some(text);
+                repaint();
+            }
             self.sleep_timer();
             self.tell_session();
             crate::social::follow(&self.player);

@@ -525,7 +525,7 @@ pub fn test_player() -> (Player, Receiver<Play>) {
         shared: control.shared.clone(),
         control,
         volume: 1.0,
-        cast: None,
+        cast: Mutex::default(),
     };
     (player, plays)
 }
@@ -546,8 +546,8 @@ pub struct Player {
     shared: Arc<Shared>,
     control: Control,
     volume: f32,
-    /// The speaker on the network that plays instead of this PC.
-    cast: Option<Cast>,
+    /// The speaker on the network that plays instead of this device.
+    cast: Mutex<Option<Arc<Cast>>>,
 }
 
 impl Player {
@@ -575,13 +575,14 @@ impl Player {
             shared,
             control,
             volume: 1.0,
-            cast: None,
+            cast: Mutex::default(),
         }
     }
 
     fn start(&self, uid: u64, position: f64) {
+        let cast = self.speaker();
         let mut s = self.shared.state();
-        let Some(cast) = &self.cast else {
+        let Some(cast) = cast else {
             return self.control.start(&mut s, uid, position);
         };
         if s.playing != Some(uid) {
@@ -596,8 +597,12 @@ impl Player {
         }
     }
 
+    fn speaker(&self) -> Option<Arc<Cast>> {
+        (self.cast.lock().unwrap_or_else(|e| e.into_inner())).clone()
+    }
+
     fn resume(&self) {
-        match &self.cast {
+        match self.speaker() {
             Some(cast) => cast.play(),
             None => self.shared.resume(),
         }
@@ -607,7 +612,7 @@ impl Player {
     /// the current position so that the change is heard. That includes the end of the queue.
     fn queue_changed(&self) {
         // The speaker gets each track when the one before ends.
-        if !self.is_playing() || self.cast.is_some() {
+        if !self.is_playing() || self.speaker().is_some() {
             return;
         }
         let mut s = self.shared.state();
@@ -743,14 +748,14 @@ impl Player {
     }
 
     pub fn is_playing(&self) -> bool {
-        match &self.cast {
+        match self.speaker() {
             Some(cast) => cast.playing(),
             None => !self.shared.paused.load(Acquire),
         }
     }
 
     pub fn toggle(&self) {
-        if let Some(cast) = &self.cast {
+        if let Some(cast) = self.speaker() {
             if cast.playing() {
                 return cast.pause();
             }
@@ -775,14 +780,14 @@ impl Player {
     }
 
     pub fn pause(&self) {
-        match &self.cast {
+        match self.speaker() {
             Some(cast) => cast.pause(),
             None => self.shared.paused.store(true, Release),
         }
     }
 
     pub fn seek(&self, position: f64) {
-        if let Some(cast) = &self.cast {
+        if let Some(cast) = self.speaker() {
             let mut s = self.shared.state();
             if s.playing.is_some() {
                 s.position = position.max(0.0);
@@ -823,7 +828,7 @@ impl Player {
 
     /// The volume of what plays now: this PC's, or the speaker's.
     pub fn volume(&self) -> f32 {
-        match &self.cast {
+        match self.speaker() {
             Some(cast) => cast.volume(),
             None => self.volume.min(self.shared.limit()),
         }
@@ -844,7 +849,7 @@ impl Player {
     /// Where the sound will go when something plays, so that the volume shown is already right.
     #[cfg_attr(target_os = "android", allow(dead_code))]
     pub fn expect_output(&self, id: &str) {
-        if !self.is_playing() || self.cast.is_some() {
+        if !self.is_playing() || self.speaker().is_some() {
             self.shared.plays_on(id);
         }
     }
@@ -856,10 +861,18 @@ impl Player {
 
     /// `volume` is the slider position; hearing is roughly logarithmic, so the gain is its cube.
     pub fn set_volume(&mut self, volume: f32) {
-        if let Some(cast) = &self.cast {
-            return cast.set_volume(volume.clamp(0.0, 1.0));
+        if !self.set_speaker_volume(volume) {
+            self.set_local_volume(volume.min(self.shared.limit()));
         }
-        self.set_local_volume(volume.min(self.shared.limit()));
+    }
+
+    /// Changes the volume of the speaker, if one plays.
+    pub fn set_speaker_volume(&self, volume: f32) -> bool {
+        let speaker = self.speaker();
+        if let Some(cast) = &speaker {
+            cast.set_volume(volume.clamp(0.0, 1.0));
+        }
+        speaker.is_some()
     }
 
     fn set_local_volume(&mut self, volume: f32) {
@@ -899,7 +912,7 @@ impl Player {
     /// Waits at the start of what comes after `uid`, so that "play" goes on from there, as
     /// after a restart.
     pub fn cue_after(&self, uid: u64) {
-        if self.is_playing() || self.cast.is_some() {
+        if self.is_playing() || self.speaker().is_some() {
             return;
         }
         let next = self.shared.queue().after(uid);
@@ -1096,22 +1109,22 @@ impl Player {
     }
 
     pub fn position(&self) -> f64 {
-        match &self.cast {
+        match self.speaker() {
             Some(cast) => cast.position(),
             None => self.shared.state().position,
         }
     }
 
-    pub fn casting(&self) -> Option<&Device> {
-        self.cast.as_ref().map(|c| &c.device)
+    pub fn casting(&self) -> Option<Device> {
+        self.speaker().map(|c| c.device.clone())
     }
 
-    /// Goes on playing on a speaker, from where this PC was.
-    pub fn cast_to(&mut self, cast: Cast) {
-        self.leave_cast(false);
+    /// Goes on playing on a speaker, from where this device was, or the speaker before.
+    pub fn cast_to(&self, cast: Cast) {
         let playing = self.is_playing();
+        self.leave_cast(false);
         self.shared.paused.store(true, Release);
-        self.cast = Some(cast);
+        *self.cast.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(cast));
         let (uid, position) = {
             let s = self.shared.state();
             (s.playing, s.position)
@@ -1125,12 +1138,13 @@ impl Player {
     }
 
     /// Stops the speaker and goes on playing here, from where it was.
-    pub fn stop_cast(&mut self) {
+    pub fn stop_cast(&self) {
         self.leave_cast(true);
     }
 
-    fn leave_cast(&mut self, go_on: bool) {
-        let Some(cast) = self.cast.take() else { return };
+    fn leave_cast(&self, go_on: bool) {
+        let cast = (self.cast.lock().unwrap_or_else(|e| e.into_inner())).take();
+        let Some(cast) = cast else { return };
         let (playing, position) = (cast.playing(), cast.position());
         drop(cast);
         let uid = {
@@ -1149,8 +1163,8 @@ impl Player {
 
     /// Follows the speaker: counts what is heard, and goes to the next track when one ends.
     /// Returns what the listener must be told.
-    pub fn update_cast(&mut self) -> Option<String> {
-        let cast = self.cast.as_ref()?;
+    pub fn update_cast(&self) -> Option<String> {
+        let cast = self.speaker()?;
         let notes = cast.update();
         let uid = self.shared.state().playing;
         if let Some(uid) = uid
@@ -1166,11 +1180,16 @@ impl Player {
             self.shared
                 .set_status(status, self.shared.generation.load(Acquire));
         }
-        let (name, browser) = (cast.device.name.clone(), cast.device.browser);
+        let (name, browser) = (cast.device.name.clone(), cast.device.is_browser());
+        drop(cast);
         for note in notes {
             match note {
                 Note::Finished => self.cast_finished(),
                 Note::Failed(text) => return Some(text),
+                Note::Refused(text) => {
+                    self.leave_cast(false);
+                    return Some(text);
+                }
                 Note::Lost { .. } if browser => {
                     self.leave_cast(false);
                     return Some(format!(
@@ -1180,11 +1199,11 @@ impl Player {
                 Note::Lost { connected } => {
                     self.leave_cast(false);
                     return Some(if connected {
-                        format!("A conexão com a caixa “{name}” caiu. A música foi pausada.")
+                        format!("A conexão com “{name}” caiu. A música foi pausada.")
                     } else {
                         format!(
-                            "Não foi possível tocar na caixa “{name}”. \
-                             Ela e o PC precisam estar na mesma rede."
+                            "Não foi possível tocar em “{name}”. \
+                             Os dois aparelhos precisam estar na mesma rede."
                         )
                     });
                 }
@@ -1907,7 +1926,7 @@ mod tests {
             shared: shared.clone(),
             control,
             volume: 1.0,
-            cast: None,
+            cast: Mutex::default(),
         };
         let tracks = ["a", "b", "c", "d", "e"].map(|n| track(std::path::Path::new(n)));
         shared.queue().replace(tracks.into(), 0);
@@ -1944,7 +1963,7 @@ mod tests {
             shared: shared.clone(),
             control,
             volume: 1.0,
-            cast: None,
+            cast: Mutex::default(),
         };
         let paths = ["cast-q-a.flac", "cast-q-b.flac"].map(temp);
         for p in &paths {

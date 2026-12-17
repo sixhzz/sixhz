@@ -176,6 +176,11 @@ public final class Usb {
         MAIN.post(() -> PlaybackService.remote(volume));
     }
 
+    /** A device of the network plays the music, and fetches it from here. */
+    static void casting(boolean on) {
+        MAIN.post(() -> PlaybackService.casting(on));
+    }
+
     /**
      * The sound goes back to Android's mixer, whose volume may have been left high: it is brought
      * down to that of the app, and never up.

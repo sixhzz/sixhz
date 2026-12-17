@@ -23,6 +23,7 @@ import android.media.VolumeProvider;
 import android.media.browse.MediaBrowser;
 import android.media.session.MediaSession;
 import android.media.session.PlaybackState;
+import android.net.wifi.WifiManager;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
@@ -82,6 +83,8 @@ public class PlaybackService extends MediaBrowserService {
     private static PlaybackService running;
     /** The volume of the app, from 0 to 100, while it is the one that counts; otherwise -1. */
     private static int remote = -1;
+    private static boolean casting;
+    private WifiManager.WifiLock wifi;
 
     private final Handler main = new Handler(Looper.getMainLooper());
     private MediaSession session;
@@ -169,6 +172,22 @@ public class PlaybackService extends MediaBrowserService {
         }
     }
 
+    /** The Wi-Fi must not slow down with the screen off while it carries the music. */
+    static void casting(boolean on) {
+        casting = on;
+        if (running != null) {
+            running.followCasting();
+        }
+    }
+
+    private void followCasting() {
+        if (casting && !wifi.isHeld()) {
+            wifi.acquire();
+        } else if (!casting && wifi.isHeld()) {
+            wifi.release();
+        }
+    }
+
     static boolean isPlaying() {
         return now != null && now.playing;
     }
@@ -185,6 +204,7 @@ public class PlaybackService extends MediaBrowserService {
     }
 
     @Override
+    @SuppressWarnings("deprecation")
     public void onCreate() {
         super.onCreate();
         running = this;
@@ -207,6 +227,11 @@ public class PlaybackService extends MediaBrowserService {
         PowerManager power = getSystemService(PowerManager.class);
         awake = power.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "sixhz:playing");
         awake.setReferenceCounted(false);
+        WifiManager network =
+            (WifiManager) getApplicationContext().getSystemService(Context.WIFI_SERVICE);
+        wifi = network.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "sixhz:casting");
+        wifi.setReferenceCounted(false);
+        followCasting();
         session = new MediaSession(this, "sixhz");
         session.setCallback(new MediaSession.Callback() {
             @Override
@@ -526,6 +551,9 @@ public class PlaybackService extends MediaBrowserService {
         listen(false);
         if (awake.isHeld()) {
             awake.release();
+        }
+        if (wifi.isHeld()) {
+            wifi.release();
         }
         if (focused) {
             audio.abandonAudioFocusRequest(focus);

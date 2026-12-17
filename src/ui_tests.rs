@@ -1409,7 +1409,8 @@ fn the_music_goes_to_a_speaker_and_comes_back() {
     speaker.expect("media LOAD");
     wait(&mut h, "the speaker", |a| a.player.is_playing());
     click(&mut h, "Ajustes");
-    h.get_by_label("Caixa de teste (Teste)").scroll_to_me();
+    h.get_by_label("Caixa de teste (Chromecast, Teste)")
+        .scroll_to_me();
     shot(&mut h, "cast-1-settings");
     click(&mut h, "Tocando na caixa Caixa de teste");
     shot(&mut h, "cast-2-badge");

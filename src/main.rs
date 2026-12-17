@@ -2,6 +2,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod about;
+mod airplay;
 mod analysis;
 mod app;
 mod blend;
@@ -23,12 +24,14 @@ mod cue;
 mod decode;
 mod details;
 mod discord;
+mod dlna;
 mod dr;
 mod dsd;
 mod dst;
 mod eq;
 mod eq_page;
 mod files;
+mod lan;
 mod lastfm;
 mod library;
 #[cfg(test)]

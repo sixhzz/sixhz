@@ -16,7 +16,7 @@ use jni::{Env, EnvUnowned, JValue, JavaVM, jni_sig, jni_str};
 use std::os::fd::{FromRawFd, OwnedFd};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicI32, AtomicU64, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -102,7 +102,7 @@ pub extern "system" fn Java_app_sixhz_Usb_steers<'caller>(
     _: EnvUnowned<'caller>,
     _: JClass<'caller>,
 ) -> bool {
-    safe(steers)
+    safe(|| steers() || bridge::with_speaker(|_| ()).is_some())
 }
 
 #[unsafe(no_mangle)]
@@ -112,6 +112,20 @@ pub extern "system" fn Java_app_sixhz_Usb_step<'caller>(
     direction: jint,
 ) -> jint {
     safe(|| {
+        let moved = bridge::with_speaker(|player| {
+            let now = percent(player.volume());
+            let next = match direction {
+                0 => 0,
+                up if up > 0 => now + 4,
+                _ => now - 4,
+            };
+            player.set_speaker_volume(next.clamp(0, 100) as f32 / 100.0);
+            bridge::repaint();
+            percent(player.volume())
+        });
+        if let Some(now) = moved {
+            return now;
+        }
         let now = percent(volume());
         // One press is 2%: about 2 dB where a new DAC begins, and less above.
         let next = match direction {
@@ -130,7 +144,13 @@ pub extern "system" fn Java_app_sixhz_Usb_setVolume<'caller>(
     _: JClass<'caller>,
     volume: jint,
 ) {
-    safe(|| set_volume(volume.clamp(0, 100) as f32 / 100.0));
+    safe(|| {
+        let volume = volume.clamp(0, 100) as f32 / 100.0;
+        let moved = bridge::with_speaker(|player| player.set_speaker_volume(volume));
+        if moved.is_none() {
+            set_volume(volume);
+        }
+    });
 }
 
 /// Runs `work` with the class, on any thread. A failure is logged and gives `other`.
@@ -316,10 +336,18 @@ pub fn start(dir: &Path) {
     });
 }
 
+/// Whether Java was told that a device of the network plays.
+static CASTING: AtomicBool = AtomicBool::new(false);
+
 /// Saves the volumes, if any changed, and tells the lock screen and the keys of the phone which
 /// volume they change. Called now and then by the keeper thread.
 pub fn keep() {
-    let told = if steers() { percent(volume()) } else { -1 };
+    let speaker = bridge::with_speaker(|player| percent(player.volume()));
+    if CASTING.swap(speaker.is_some(), SeqCst) != speaker.is_some() {
+        let on = [JValue::Bool(speaker.is_some())];
+        tell(jni_str!("casting"), jni_sig!("(Z)V"), &on);
+    }
+    let told = speaker.unwrap_or_else(|| if steers() { percent(volume()) } else { -1 });
     if TOLD.swap(told, SeqCst) != told {
         tell(jni_str!("remote"), jni_sig!("(I)V"), &[JValue::Int(told)]);
         // Not while it still moves.

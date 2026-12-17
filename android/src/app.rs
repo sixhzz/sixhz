@@ -172,6 +172,9 @@ pub struct App {
     pub settings: Settings,
     store: Store,
     pub lib: Arc<Library>,
+    /// The devices of the network that can play, and what gives them the music.
+    pub speakers: crate::cast::Finder,
+    cast_media: Option<Arc<crate::cast_media::MediaServer>>,
     pub servers: Servers,
     /// The version of the servers that is in the library.
     served: u64,
@@ -357,6 +360,8 @@ impl App {
             twins: Twins::default(),
             words: LyricsPage::default(),
             about: Default::default(),
+            speakers: Default::default(),
+            cast_media: None,
             recap: RecapPage::default(),
             folders: Default::default(),
             player,
@@ -645,6 +650,12 @@ impl App {
         }
         self.settings.basic = basic;
         if basic {
+            // Back here, and silent: the phone may be louder than the device was.
+            if self.player.casting().is_some() {
+                self.player.pause();
+                self.player.stop_cast();
+            }
+            self.speakers = Default::default();
             let only = |p: &Page| matches!(p, Page::Twins | Page::Recap);
             self.pages.retain(|p| !only(p));
             self.words = LyricsPage::default();
@@ -889,11 +900,45 @@ impl App {
     /// The listener chose where the sound goes. For a DAC Android asks them, and until the answer
     /// the player goes on through the mixer.
     pub fn choose_output(&mut self, chosen: Chosen) {
+        let away = self.player.casting().is_some();
         self.settings.output = chosen;
         self.changed();
         self.apply_output();
         // Only once each time it is plugged in: the player may have asked already.
         usb::ask_for_chosen();
+        if self.remote.on {
+            self.bring_back();
+        }
+        if away {
+            self.player.stop_cast();
+        }
+    }
+
+    /// The music goes on, on a device of the network, from where it is.
+    pub fn cast_to(&mut self, device: crate::cast::Device, ctx: &Context) {
+        if self.player.casting().is_some_and(|d| d.id == device.id) {
+            return;
+        }
+        if self.cast_media.is_none() {
+            let folder = self.data_dir().join("cast");
+            match crate::cast_media::MediaServer::start(self.sources.clone(), folder) {
+                Ok(server) => self.cast_media = Some(server),
+                Err(e) => {
+                    crate::log::write(&format!("could not serve music to speakers: {e}"));
+                    return self.notify("Não foi possível preparar a música para o aparelho.");
+                }
+            }
+        }
+        let Some(media) = self.cast_media.clone() else {
+            return;
+        };
+        let ctx = ctx.clone();
+        let wake = move || {
+            bridge::wake_keeper();
+            ctx.request_repaint();
+        };
+        let cast = crate::cast::Cast::connect(device, media, 1.0, wake);
+        self.player.cast_to(cast);
         if self.remote.on {
             self.bring_back();
         }
@@ -924,6 +969,9 @@ impl App {
     pub fn output_name(&self) -> String {
         if self.remote.on {
             return self.pc_name();
+        }
+        if let Some(device) = self.player.casting() {
+            return device.name;
         }
         // Nothing is said of it while a DAC plays without Android.
         match outs::real(&self.out.outs, bridge::routed()) {
@@ -1160,6 +1208,9 @@ impl App {
         if let Some(error) = self.player.take_error() {
             crate::log::write(&format!("could not play {error}"));
             self.notify(error);
+        }
+        if let Some(text) = bridge::take_word().or_else(|| self.player.update_cast()) {
+            self.notify(text);
         }
         if let Some(volume) = crate::usb::take_note() {
             self.notify(volume);

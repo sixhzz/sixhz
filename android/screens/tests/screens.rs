@@ -605,6 +605,58 @@ fn the_output_is_chosen_and_followed() {
     assert_eq!(p.app().settings.rate, Rate::Android);
 }
 
+#[test]
+fn the_music_goes_to_a_device_of_the_network() {
+    let _alone = world();
+    const DEVICE: &str = "<friendlyName>Receiver da sala</friendlyName><modelName>AV-100</modelName>\
+        <UDN>uuid:1</UDN><service><serviceType>urn:schemas-upnp-org:service:AVTransport:1\
+        </serviceType><controlURL>/av</controlURL></service><service><serviceType>\
+        urn:schemas-upnp-org:service:RenderingControl:1</serviceType><controlURL>/rc</controlURL>\
+        <SCPDURL>/rc.xml</SCPDURL></service>";
+    // The device always plays, and is at 30% of its volume.
+    fn answer(_: &str, address: &str) -> Option<(u16, Vec<u8>)> {
+        assert!(address.starts_with("http://127.0.0.1:9/"), "{address}");
+        let said = "<CurrentTransportState>PLAYING</CurrentTransportState><RelTime>0:01:15\
+                    </RelTime><CurrentVolume>30</CurrentVolume>";
+        Some((200, said.into()))
+    }
+    let place = "http://127.0.0.1:9/d.xml";
+    let from = "127.0.0.1:9".parse().unwrap();
+    let device = sixhz_screens::dlna::describe(DEVICE, place, from).unwrap();
+    for (name, size) in [("small", [320.0, 568.0]), ("usual", [360.0, 800.0])] {
+        *bridge::WEB.lock().unwrap() = Some(answer);
+        let settings = Settings {
+            basic: false,
+            ..Default::default()
+        };
+        let mut p = open(&format!("cast-{name}"), size, 60, settings);
+        p.app().speakers.plant(vec![device.clone()]);
+        p.show(&[Sheet::Output]);
+        p.look("1-devices");
+        p.tap("Receiver da sala");
+        assert_eq!(p.app().output_name(), "Receiver da sala");
+        p.look("2-chosen");
+        p.show(&[Sheet::Player]);
+        // As loud as the device was, and never louder than it was dragged to.
+        p.until("its volume", |a| (a.player.volume() - 0.3).abs() < 0.01);
+        p.look_whole("3-player", "Fila");
+        let slider = p.h.get_by_label("Volume do aparelho").rect();
+        let x = |part: f32| slider.left() + 10.0 + part * (slider.width() - 20.0);
+        let y = slider.center().y;
+        p.drag(pos2(x(0.3), y), pos2(x(0.45), y));
+        let volume = p.app().player.volume();
+        assert!((volume - 0.45).abs() < 0.03, "{volume}");
+        // The basic mode has only the phone, and waits in silence.
+        let ctx = p.h.ctx.clone();
+        p.app().set_basic(&ctx, true);
+        p.settle();
+        assert!(p.app().player.casting().is_none() && !p.app().player.is_playing());
+        p.show(&[Sheet::Output]);
+        assert!(p.h.query_by_label("Receiver da sala").is_none());
+        *bridge::WEB.lock().unwrap() = None;
+    }
+}
+
 /// A PC that plays, or an old one without the queue, as far as the phone asks.
 struct FakePc {
     address: String,

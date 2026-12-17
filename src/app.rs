@@ -142,7 +142,7 @@ pub enum Action {
     SetUpsampling(Option<u32>),
     SetDsd(crate::dsd::Way, bool),
     /// Plays on a speaker on the network instead.
-    Cast(crate::cast::Device),
+    Cast(Box<crate::cast::Device>),
     RefreshDevices,
     SetTheme(&'static str),
     /// The size of the whole interface, 1.0 being the usual one.
@@ -778,7 +778,7 @@ impl App {
             self.qobuz = Account::closed();
             self.speakers = Default::default();
             // A browser that plays belongs to the remote control, which stays.
-            if self.player.casting().is_some_and(|d| !d.browser) {
+            if self.player.casting().is_some_and(|d| !d.is_browser()) {
                 self.player.stop_cast();
             }
         } else {
@@ -1830,7 +1830,7 @@ impl App {
                     self.player.set_out_rate(self.settings.aim());
                     self.changed();
                 }
-                Action::Cast(device) => self.cast_to(device, ctx),
+                Action::Cast(device) => self.cast_to(*device, ctx),
                 Action::RefreshDevices => {
                     self.look_at_devices();
                     if !self.settings.basic {
@@ -2521,7 +2521,7 @@ impl App {
     /// Says what the listener is really getting, and explains it on click.
     fn quality_badge(&mut self, ui: &mut Ui) {
         if let Some(device) = self.player.casting() {
-            let (name, browser) = (device.name.clone(), device.browser);
+            let (name, browser) = (device.name.clone(), device.is_browser());
             return self.speaker_badge(ui, &name, browser);
         }
         if self.settings.basic {

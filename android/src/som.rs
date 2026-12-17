@@ -4,6 +4,7 @@
 
 use crate::app::{App, Sheet};
 use crate::bridge;
+use crate::cast::Device;
 use crate::crossfeed::Crossfeed;
 use crate::eq::{
     self, BANDS, COUNT, Equalizer, FEELINGS, Kind, LIMIT, Mode, decibels, hertz, kind_name, side,
@@ -735,9 +736,14 @@ pub fn name(app: &mut App, ui: &mut Ui) {
     );
 }
 
-/// The volume of the DAC that plays without Android, which the phone's own does not change.
+/// The volume of the DAC that plays without Android, or of the device of the network that plays:
+/// the phone's own does not change it.
 pub fn dac_volume(app: &mut App, ui: &mut Ui) {
-    let now = usb::volume();
+    let away = app.player.casting().is_some();
+    let now = match away {
+        true => app.player.volume(),
+        false => usb::volume(),
+    };
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
         let (spot, _) = ui.allocate_exact_size(vec2(32.0, TOUCH), Sense::hover());
@@ -767,7 +773,10 @@ pub fn dac_volume(app: &mut App, ui: &mut Ui) {
             } else if response.clicked() {
                 new = Fader::tap(now, part(p.x));
             }
-            let most = limits::of(&app.chosen_output());
+            let most = match away {
+                true => 1.0,
+                false => limits::of(&app.chosen_output()),
+            };
             if new > most {
                 new = most;
                 app.notify(format!(
@@ -779,7 +788,9 @@ pub fn dac_volume(app: &mut App, ui: &mut Ui) {
         if response.drag_stopped() {
             app.som.fader.release();
         }
-        if new != now {
+        if new != now && away {
+            app.player.set_speaker_volume(new);
+        } else if new != now {
             usb::set_volume(new);
             // The number is right here: it does not need to be said as well.
             let _ = usb::take_note();
@@ -793,9 +804,11 @@ pub fn dac_volume(app: &mut App, ui: &mut Ui) {
         let percent = format!("{:.0}%", new * 100.0);
         let at = pos2(rect.right() + 46.0, rect.center().y);
         p.text(at, Align2::RIGHT_CENTER, percent, body(14.0), theme().muted);
-        response.widget_info(|| {
-            egui::WidgetInfo::slider(true, f64::from(new * 100.0), "Volume do DAC")
-        });
+        let name = match away {
+            true => "Volume do aparelho",
+            false => "Volume do DAC",
+        };
+        response.widget_info(|| egui::WidgetInfo::slider(true, f64::from(new * 100.0), name));
     });
 }
 
@@ -809,6 +822,13 @@ pub fn output(app: &mut App, ui: &mut Ui) {
                 ui,
                 "O som sai no PC, na saída e na taxa escolhidas no sixhz de lá. Escolha uma saída \
                  do celular para trazer a música de volta.",
+            );
+        } else if app.player.casting().is_some() {
+            note(
+                ui,
+                "O aparelho toca do jeito dele: o equalizador, o limite de volume e o DAC direto \
+                 não valem lá. Os botões de volume do celular mudam o volume dele. Escolha uma \
+                 saída do celular para trazer a música de volta.",
             );
         } else {
             limits_of_outputs(app, ui);
@@ -872,15 +892,46 @@ pub fn limit(app: &mut App, ui: &mut Ui) {
     note(ui, text);
 }
 
+/// The Chromecast, DLNA and AirPlay devices, looked for while the sheet is open.
+fn devices(app: &mut App, ui: &mut Ui, playing_on: Option<&Device>) {
+    app.speakers.look(ui.ctx(), false);
+    heading(ui, "Aparelhos na rede");
+    let mut found = app.speakers.devices();
+    if let Some(d) = playing_on
+        && !found.iter().any(|f| f.id == d.id)
+    {
+        found.insert(0, d.clone());
+    }
+    let searching = app.speakers.searching();
+    if found.is_empty() {
+        let text = match searching {
+            true => "Procurando Chromecast, DLNA e AirPlay…",
+            false => {
+                "Nenhum Chromecast, DLNA ou AirPlay encontrado. O aparelho e o celular precisam \
+                 estar no mesmo Wi-Fi. Os que só têm AirPlay 2, como HomePod e Apple TV, ainda \
+                 não tocam."
+            }
+        };
+        note(ui, text);
+    }
+    for d in found {
+        let on = playing_on.is_some_and(|p| p.id == d.id);
+        if choice(ui, Icon::Speaker, &d.name, &d.about(), on).clicked() && !on {
+            app.cast_to(d, ui.ctx());
+        }
+    }
+}
+
 fn places(app: &mut App, ui: &mut Ui) {
     let chosen = app.chosen_output();
+    let cast = app.player.casting();
     let real = outs::real(&app.out.outs, bridge::routed()).cloned();
     let dacs = match app.settings.basic {
         true => &[][..],
         false => &app.out.dacs,
     };
     for l in outs::lines(&app.out.outs, dacs, &chosen) {
-        let here = !app.remote.on && outs::same(&l.chosen, &chosen);
+        let here = !app.remote.on && cast.is_none() && outs::same(&l.chosen, &chosen);
         let icon = match l.chosen.kind.as_str() {
             "" => Icon::Phone,
             "bluetooth" => Icon::Bluetooth,
@@ -917,7 +968,10 @@ fn places(app: &mut App, ui: &mut Ui) {
     } else {
         note(ui, "Para tocar também no PC, conecte-o em “No PC”.");
     }
-    if app.remote.on {
+    if !app.settings.basic {
+        devices(app, ui, cast.as_ref());
+    }
+    if app.remote.on || cast.is_some() {
         return;
     }
     let path = app.player.path();

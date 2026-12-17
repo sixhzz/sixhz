@@ -1,21 +1,22 @@
-//! The music a player on the network plays: a Cast speaker, or the browser of the remote control.
+//! The music a player on the network plays: a speaker, or the browser of the remote control.
 //! A [`Shelf`] keeps only the last tracks it was given, each under an address nobody can guess.
 //! The speaker fetches them from this small web server; the browser from [`crate::remote`], which
 //! asks for its key first.
 
 use crate::decode::{Source, guarded};
+use crate::lan;
 use crate::library::Track;
-use crate::remote::{self, Head};
-use crate::source::Sources;
+use crate::source::{Sources, TrackId};
 use anyhow::{Result, anyhow};
 use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{self, BufWriter, ErrorKind, Read, Seek, SeekFrom, Write};
-use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
+use symphonia::core::io::MediaSource;
 
 /// The first port tried; the next ones are used when it is taken.
 const PORT: u16 = 6680;
@@ -29,6 +30,10 @@ const OPEN_TO: Ipv4Addr = if cfg!(test) {
 const KEEP: usize = 3;
 const CONNECTIONS: usize = 16;
 const COVER: u32 = 640;
+/// The most a request of a speaker may have before its end.
+const MAX_HEAD: usize = 16 * 1024;
+/// How DLNA devices are told that they can ask for any part, and that the music is not live.
+pub const DLNA: &str = "DLNA.ORG_OP=01;DLNA.ORG_FLAGS=01700000000000000000000000000000";
 
 /// The kinds of file a player says it plays as they are, one bit each.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -97,7 +102,8 @@ struct Offer {
 }
 
 enum Audio {
-    File(PathBuf),
+    /// As it is where it is kept: here, or on a server of the listener.
+    Track(TrackId),
     /// Converted for the speaker, and deleted with the offer.
     Made(PathBuf),
 }
@@ -150,12 +156,18 @@ impl Shelf {
 
     /// Makes a track available to the player. What it cannot play as it is gets converted first.
     pub fn offer(&self, track: &Track, fit: &Fit) -> Result<Served> {
-        let token = remote::random_key()
-            .map(|k| remote::to_hex(&k))
-            .ok_or_else(|| anyhow!("o Windows não gerou um código seguro"))?;
-        let (audio, kind) = match (playable(track, fit), track.id.path()) {
-            (Some(kind), Some(path)) => (Audio::File(path.to_path_buf()), kind),
-            _ => {
+        let token = lan::random_key()
+            .map(|k| to_hex(&k))
+            .ok_or_else(|| anyhow!("o sistema não gerou um código seguro"))?;
+        // A file that is not there is told by the player that asks for it, as it can come back.
+        let ext = match track.id.path() {
+            Some(path) => path.extension().map(|e| e.to_string_lossy().to_lowercase()),
+            None => whole(&self.sources, track),
+        };
+        let kind = (ext.as_deref()).and_then(|ext| playable(track, ext, fit));
+        let (audio, kind) = match kind {
+            Some(kind) => (Audio::Track(track.id.clone()), kind),
+            None => {
                 std::fs::create_dir_all(&self.folder)?;
                 let path = self.folder.join(format!("{token}.wav"));
                 let made = Audio::Made(path.clone());
@@ -167,10 +179,14 @@ impl Shelf {
             }
         };
         let cover = (fit.cover.then(|| self.sources.cover(&track.id)).flatten())
-            .and_then(|raw| remote::encode_cover(&raw, COVER))
+            .and_then(|raw| encode_cover(&raw, COVER))
             .map(Arc::new);
+        let ext = match kind {
+            "audio/wav" => "wav",
+            _ => ext.as_deref().filter(|e| is_plain(e)).unwrap_or("audio"),
+        };
         let served = Served {
-            audio: format!("/{token}/audio.{}", extension(kind, track)),
+            audio: format!("/{token}/audio.{ext}"),
             cover: cover.as_ref().map(|_| format!("/{token}/cover.jpg")),
             kind,
         };
@@ -189,14 +205,20 @@ impl Shelf {
 
     /// The part of an offer's audio that a request asks for with its `Range` header.
     pub fn piece(&self, token: &str, range: Option<&str>) -> Result<Piece, Refusal> {
-        let (path, kind) = {
+        // Opened after the lock is gone: a file on a server takes a while.
+        let (id, kind) = {
             let offers = lock(&self.offers);
             let offer = (offers.iter().find(|o| o.token == token)).ok_or(Refusal::Missing)?;
             match &offer.audio {
-                Audio::File(p) | Audio::Made(p) => (p.clone(), offer.kind),
+                Audio::Track(id) => (id.clone(), offer.kind),
+                Audio::Made(path) => (TrackId::local(path), offer.kind),
             }
         };
-        Piece::open(&path, kind, range)
+        if let Some(path) = id.path() {
+            return Piece::open(path, kind, range);
+        }
+        let media = self.sources.open(&id).map_err(|_| Refusal::Missing)?;
+        Piece::of(media.stream, kind, range)
     }
 
     fn cover(&self, token: &str) -> Option<Option<Arc<Vec<u8>>>> {
@@ -214,7 +236,7 @@ impl Shelf {
 
 /// A run of bytes of a track, ready to be sent.
 pub struct Piece {
-    file: File,
+    file: Box<dyn MediaSource>,
     pub kind: &'static str,
     first: u64,
     end: u64,
@@ -227,7 +249,15 @@ impl Piece {
     /// The part of the file at `path` that a `Range` header asks for, or all of it.
     pub fn open(path: &Path, kind: &'static str, range: Option<&str>) -> Result<Piece, Refusal> {
         let file = File::open(path).map_err(|_| Refusal::Missing)?;
-        let length = (file.metadata()).map_err(|_| Refusal::Missing)?.len();
+        Piece::of(Box::new(file), kind, range)
+    }
+
+    fn of(
+        file: Box<dyn MediaSource>,
+        kind: &'static str,
+        range: Option<&str>,
+    ) -> Result<Piece, Refusal> {
+        let length = file.byte_len().ok_or(Refusal::Missing)?;
         let (first, end) = match parse_range(range, length) {
             Ok(None) => (0, length),
             Ok(Some((first, last))) => (first, last + 1),
@@ -262,9 +292,8 @@ impl Piece {
     }
 
     /// Sends the bytes, unless `stop` is set meanwhile: a whole track takes a while.
-    pub fn send(&self, out: &mut impl Write, stop: &AtomicBool) -> io::Result<()> {
-        let mut file = &self.file;
-        file.seek(SeekFrom::Start(self.first))?;
+    pub fn send(&mut self, out: &mut impl Write, stop: &AtomicBool) -> io::Result<()> {
+        self.file.seek(SeekFrom::Start(self.first))?;
         let mut buffer = vec![0; 64 * 1024];
         let mut left = self.size();
         while left > 0 {
@@ -274,7 +303,7 @@ impl Piece {
             let want = buffer
                 .len()
                 .min(usize::try_from(left).unwrap_or(usize::MAX));
-            let n = file.read(&mut buffer[..want])?;
+            let n = self.file.read(&mut buffer[..want])?;
             if n == 0 {
                 return Err(ErrorKind::UnexpectedEof.into());
             }
@@ -324,8 +353,13 @@ impl MediaServer {
     }
 
     /// Makes a track available to the speaker.
-    pub fn offer(&self, track: &Track) -> Result<Served> {
-        self.shared.shelf.offer(track, &SPEAKER)
+    pub fn offer(&self, track: &Track, fit: &Fit) -> Result<Served> {
+        self.shared.shelf.offer(track, fit)
+    }
+
+    /// For the devices that are sent the sound itself.
+    pub fn sources(&self) -> Sources {
+        self.shared.shelf.sources.clone()
     }
 }
 
@@ -336,29 +370,62 @@ impl Drop for MediaServer {
     }
 }
 
+/// What a track that is not in a file here would be called, when it is a whole file elsewhere.
+fn whole(sources: &Sources, track: &Track) -> Option<String> {
+    if track.id.part().is_some() {
+        return None;
+    }
+    let media = sources.open(&track.id).ok()?;
+    (media.part.is_none() && media.stream.byte_len().is_some())
+        .then(|| media.extension.unwrap_or_default().to_lowercase())
+}
+
+/// Fit for an address as it is.
+fn is_plain(ext: &str) -> bool {
+    (1..=8).contains(&ext.len()) && ext.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
+pub fn to_hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The addresses a request may come from: this device and the local network.
+pub fn is_private(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(a) => a.is_loopback() || a.is_private() || a.is_link_local(),
+        IpAddr::V6(a) => match a.to_ipv4_mapped() {
+            Some(v4) => is_private(IpAddr::V4(v4)),
+            None => a.is_loopback() || a.is_unicast_link_local() || a.is_unique_local(),
+        },
+    }
+}
+
+pub fn encode_cover(raw: &[u8], size: u32) -> Option<Vec<u8>> {
+    let image = image::load_from_memory(raw).ok()?;
+    let image = image
+        .resize_to_fill(size, size, image::imageops::FilterType::CatmullRom)
+        .to_rgb8();
+    let mut out = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 85)
+        .encode_image(&image)
+        .ok()?;
+    Some(out)
+}
+
 /// The type of a file the player plays as it is.
-fn playable(track: &Track, fit: &Fit) -> Option<&'static str> {
+fn playable(track: &Track, ext: &str, fit: &Fit) -> Option<&'static str> {
     let fits = track.rate <= fit.rate && track.bits.is_none_or(|b| b <= fit.bits);
-    let ext = track.id.path().and_then(Path::extension);
     let (name, kind) = match track.codec.as_str() {
         "FLAC" if fits => ("flac", "audio/flac"),
         "WAV" if fits => ("wav", "audio/wav"),
         "MP3" => ("mp3", "audio/mpeg"),
-        "AAC" if ext.is_some_and(|e| e.eq_ignore_ascii_case("aac")) => ("aac", "audio/aac"),
+        "AAC" if ext == "aac" => ("aac", "audio/aac"),
         "AAC" => ("mp4", "audio/mp4"),
         "Vorbis" => ("ogg", "audio/ogg"),
         "Opus" => ("opus", "audio/ogg"),
         _ => return None,
     };
     fit.plays.has(name).then_some(kind)
-}
-
-fn extension(kind: &str, track: &Track) -> String {
-    let given = track.id.path().and_then(Path::extension);
-    match kind {
-        "audio/wav" => "wav".into(),
-        _ => given.map_or("audio".into(), |e| e.to_string_lossy().to_lowercase()),
-    }
 }
 
 /// Writes the track as a WAV file the player can play: at most the rate of `fit`, two channels,
@@ -465,7 +532,7 @@ fn listen(listener: TcpListener, shared: &Arc<Shared>) {
 
 fn admit(stream: TcpStream, peer: SocketAddr, shared: &Arc<Shared>) {
     // Only devices on the same network.
-    if !remote::is_private(peer.ip()) {
+    if !is_private(peer.ip()) {
         return;
     }
     let _ = stream.set_nonblocking(false);
@@ -488,42 +555,73 @@ fn admit(stream: TcpStream, peer: SocketAddr, shared: &Arc<Shared>) {
     }
 }
 
+/// What a speaker asks for.
+struct Ask {
+    method: String,
+    path: String,
+    range: Option<String>,
+}
+
+/// Reads a request, which ends with an empty line and never has a body here.
+fn read_ask(head: &str) -> Option<Ask> {
+    let mut lines = head.split("\r\n");
+    let mut first = lines.next()?.split(' ');
+    let (method, path) = (first.next()?, first.next()?);
+    let range = lines
+        .filter_map(|l| l.split_once(':'))
+        .find(|(name, _)| name.eq_ignore_ascii_case("range"));
+    // Some speakers give the whole address.
+    let path = match path.strip_prefix("http://") {
+        Some(rest) => &rest[rest.find('/')?..],
+        None => path,
+    };
+    Some(Ask {
+        method: method.into(),
+        path: path.into(),
+        range: range.map(|r| r.1.trim().to_string()),
+    })
+}
+
 fn serve(mut stream: TcpStream, shared: &Shared) {
     let mut buffer = Vec::new();
     let mut chunk = [0; 2048];
-    let head = loop {
-        match remote::parse(&buffer) {
-            Ok(Some((head, _))) => break head,
-            Ok(None) => {}
-            Err(_) => return,
+    let ask = loop {
+        if let Some(end) = buffer.windows(4).position(|w| w == b"\r\n\r\n") {
+            match read_ask(&String::from_utf8_lossy(&buffer[..end])) {
+                Some(ask) => break ask,
+                None => return,
+            }
+        }
+        if buffer.len() > MAX_HEAD {
+            return;
         }
         match stream.read(&mut chunk) {
             Ok(0) | Err(_) => return,
             Ok(n) => buffer.extend_from_slice(&chunk[..n]),
         }
     };
-    let _ = respond(&head, shared, &mut stream);
+    let _ = respond(&ask, shared, &mut stream);
     let _ = stream.shutdown(Shutdown::Both);
 }
 
-fn respond(head: &Head, shared: &Shared, out: &mut impl Write) -> io::Result<()> {
-    if head.method != "GET" && head.method != "HEAD" {
+fn respond(ask: &Ask, shared: &Shared, out: &mut impl Write) -> io::Result<()> {
+    if ask.method != "GET" && ask.method != "HEAD" {
         return reply(out, 405, &[], &[]);
     }
-    let (token, name) = (head.path.trim_start_matches('/'))
+    let (token, name) = (ask.path.trim_start_matches('/'))
         .split_once('/')
         .unwrap_or_default();
     let shelf = &shared.shelf;
     if name == "cover.jpg" {
         return match shelf.cover(token).flatten() {
-            Some(bytes) if head.method == "GET" => {
+            Some(bytes) if ask.method == "GET" => {
                 reply(out, 200, &["Content-Type: image/jpeg"], &bytes)
             }
             Some(_) => reply(out, 200, &["Content-Type: image/jpeg"], &[]),
             None => reply(out, 404, &[], &[]),
         };
     }
-    let piece = match shelf.piece(token, head.header("range")) {
+    let mut piece = match shelf.piece(token, ask.range.as_deref()) {
         Ok(piece) => piece,
         Err(Refusal::Missing) => return reply(out, 404, &[], &[]),
         Err(Refusal::Outside(length)) => {
@@ -534,9 +632,11 @@ fn respond(head: &Head, shared: &Shared, out: &mut impl Write) -> io::Result<()>
     let mut headers = piece.headers();
     headers.push(format!("Content-Type: {}", piece.kind));
     headers.push(format!("Content-Length: {}", piece.size()));
+    headers.push(format!("contentFeatures.dlna.org: {DLNA}"));
+    headers.push("transferMode.dlna.org: Streaming".into());
     let names: Vec<&str> = headers.iter().map(String::as_str).collect();
     write_head(out, piece.status(), &names)?;
-    if head.method == "GET" {
+    if ask.method == "GET" {
         piece.send(out, &shared.stop)?;
     }
     out.flush()
@@ -612,10 +712,7 @@ pub mod tests {
     use crate::source::{LocalFiles, TrackId};
 
     pub fn server() -> Arc<MediaServer> {
-        let folder = temp(&format!(
-            "cast-{}",
-            remote::to_hex(&remote::random_key().unwrap())
-        ));
+        let folder = temp(&format!("cast-{}", to_hex(&lan::random_key().unwrap())));
         MediaServer::start(Sources::new(vec![Box::new(LocalFiles)]), folder).unwrap()
     }
 
@@ -652,7 +749,7 @@ pub mod tests {
         let bytes: Vec<u8> = (0..5000u32).map(|i| (i * 7) as u8).collect();
         std::fs::write(&path, &bytes).unwrap();
         let media = server();
-        let served = media.offer(&flac(&path, "Uma")).unwrap();
+        let served = media.offer(&flac(&path, "Uma"), &SPEAKER).unwrap();
         assert_eq!(served.kind, "audio/flac");
         assert!(served.audio.ends_with("/audio.flac"));
         let port = media.port();
@@ -681,13 +778,31 @@ pub mod tests {
     }
 
     #[test]
+    fn a_file_on_a_server_of_the_listener_goes_on_as_it_is() {
+        let memory = crate::source::tests::Memory(b"fLaC and the rest".to_vec());
+        let folder = temp("cast-elsewhere");
+        let media = MediaServer::start(Sources::new(vec![Box::new(memory)]), folder).unwrap();
+        let mut track = Track {
+            id: TrackId::new("memory:1"),
+            ..track_of("FLAC", 96_000, Some(24))
+        };
+        let served = media.offer(&track, &SPEAKER).unwrap();
+        assert_eq!(served.kind, "audio/flac");
+        let (status, _, body) = get(media.port(), &served.audio, "Range: bytes=5-7\r\n");
+        assert_eq!((status, &body[..]), (206, &b"and"[..]));
+        // A part of a file is not a file.
+        track.id = TrackId::new("memory:1|2:150-300");
+        assert!(media.offer(&track, &SPEAKER).is_err());
+    }
+
+    #[test]
     fn only_the_last_tracks_stay_reachable() {
         let path = temp("cast-old.flac");
         std::fs::write(&path, b"fLaC").unwrap();
         let media = server();
-        let first = media.offer(&flac(&path, "A")).unwrap();
+        let first = media.offer(&flac(&path, "A"), &SPEAKER).unwrap();
         for _ in 0..KEEP {
-            media.offer(&flac(&path, "B")).unwrap();
+            media.offer(&flac(&path, "B"), &SPEAKER).unwrap();
         }
         assert_eq!(get(media.port(), &first.audio, "").0, 404);
     }
@@ -704,7 +819,7 @@ pub mod tests {
             ..(*flac(&path, "Alta")).clone()
         };
         let media = server();
-        let served = media.offer(&track).unwrap();
+        let served = media.offer(&track, &SPEAKER).unwrap();
         assert_eq!(served.kind, "audio/wav");
         let (status, _, body) = get(media.port(), &served.audio, "");
         assert_eq!(status, 200);
@@ -732,7 +847,7 @@ pub mod tests {
 
     #[test]
     fn the_files_the_receiver_plays_are_served_as_they_are() {
-        let at = |codec, rate, bits| playable(&track_of(codec, rate, bits), &SPEAKER);
+        let at = |codec, rate, bits| playable(&track_of(codec, rate, bits), "x", &SPEAKER);
         assert_eq!(at("FLAC", 96_000, Some(24)), Some("audio/flac"));
         assert_eq!(at("FLAC", 192_000, Some(24)), None);
         assert_eq!(at("MP3", 44_100, None), Some("audio/mpeg"));
@@ -745,7 +860,7 @@ pub mod tests {
     #[test]
     fn a_browser_gets_the_file_only_in_a_kind_it_said_it_plays() {
         let phone = Fit::browser(Kinds::parse("flac, mp3,mp4,ogg,midi"));
-        let at = |fit: &Fit, codec, rate, bits| playable(&track_of(codec, rate, bits), fit);
+        let at = |fit: &Fit, codec, rate, bits| playable(&track_of(codec, rate, bits), "x", fit);
         assert_eq!(at(&phone, "FLAC", 44_100, Some(16)), Some("audio/flac"));
         assert_eq!(at(&phone, "FLAC", 48_000, Some(24)), Some("audio/flac"));
         // Hi-res is converted even for a browser that says it plays FLAC.
@@ -776,15 +891,12 @@ pub mod tests {
             bits: Some(24),
             ..(*flac(&path, "Alta")).clone()
         };
-        let folder = temp(&format!(
-            "browser-{}",
-            remote::to_hex(&remote::random_key().unwrap())
-        ));
+        let folder = temp(&format!("browser-{}", to_hex(&lan::random_key().unwrap())));
         let shelf = Shelf::new(Sources::new(vec![Box::new(LocalFiles)]), folder);
         let served = shelf.offer(&track, &Fit::browser(Kinds::ALL)).unwrap();
         assert_eq!((served.kind, served.cover), ("audio/wav", None));
         let token = served.audio.split('/').nth(1).unwrap();
-        let piece = shelf.piece(token, None).unwrap();
+        let mut piece = shelf.piece(token, None).unwrap();
         let mut body = Vec::new();
         piece.send(&mut body, &AtomicBool::new(false)).unwrap();
         let field = |at: usize| u32::from_le_bytes(body[at..at + 4].try_into().unwrap());

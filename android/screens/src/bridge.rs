@@ -166,6 +166,27 @@ pub fn http(
     web.and_then(|web| web(method, address))
 }
 
+pub fn tls_open(_: &str, _: u16) -> Option<(i32, String)> {
+    None
+}
+
+pub fn tls_read(_: i32) -> Vec<u8> {
+    Vec::new()
+}
+
+pub fn tls_write(_: i32, _: &[u8]) -> bool {
+    false
+}
+
+pub fn tls_close(_: i32) {}
+
+/// There is no keeper here: the screens follow the speaker by themselves.
+pub fn wake_keeper() {}
+
+pub fn take_word() -> Option<String> {
+    None
+}
+
 pub fn choose_profile() {}
 
 pub fn paste_profile() {}

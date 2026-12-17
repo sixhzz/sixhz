@@ -13,8 +13,9 @@
 //! one to the other. What both sides say is in [`crate::link`].
 
 use crate::app::{Action, App};
-use crate::cast::{Cast, Device, Event, Order};
-use crate::cast_media::{Fit, Kinds, Piece, Refusal, Shelf};
+use crate::cast::{Cast, Device, Event, Order, Way};
+pub(crate) use crate::cast_media::to_hex;
+use crate::cast_media::{Fit, Kinds, Piece, Refusal, Shelf, encode_cover, is_private};
 use crate::library::{Library, Track};
 use crate::link;
 use crate::onward::AtEnd;
@@ -299,7 +300,7 @@ fn run(app: &mut App, command: Command) -> bool {
 
 /// A page that can no longer be reached gives the music back at once.
 fn let_pages_go(app: &mut App) {
-    if app.player.casting().is_some_and(|d| d.browser) {
+    if app.player.casting().is_some_and(|d| d.is_browser()) {
         app.player.stop_cast();
     }
 }
@@ -923,7 +924,7 @@ fn page_cast(shared: Arc<Shared>, page: Page) -> Cast {
         name: page.name.clone(),
         model: String::new(),
         address: SocketAddr::new(page.peer, 0),
-        browser: true,
+        way: Way::Browser,
     };
     let ctx = shared.ctx.clone();
     let wake = move || {
@@ -1225,7 +1226,7 @@ fn admit(stream: TcpStream, peer: SocketAddr, shared: &Arc<Shared>) {
     if shared.active.fetch_add(1, SeqCst) >= shared.limits.connections {
         shared.active.fetch_sub(1, SeqCst);
         let busy = Response::text(503, "Ocupado");
-        let _ = send(&mut &stream, &busy, false, &shared.stop);
+        let _ = send(&mut &stream, busy, false, &shared.stop);
         return;
     }
     let place = Place(shared.clone());
@@ -1253,19 +1254,19 @@ fn connection(mut stream: TcpStream, peer: SocketAddr, shared: &Shared) {
             Ok(head) => head,
             Err(End::Bad(status)) => {
                 let bad = Response::text(status, "Pedido inválido");
-                let _ = send(&mut stream, &bad, false, stop);
+                let _ = send(&mut stream, bad, false, stop);
                 break;
             }
             Err(End::Slow) => {
                 let slow = Response::text(408, "Tempo esgotado");
-                let _ = send(&mut stream, &slow, false, stop);
+                let _ = send(&mut stream, slow, false, stop);
                 break;
             }
             Err(End::Closed) => break,
         };
         let response = route(&head, local, peer.ip(), shared);
         let keep = !head.close && !stop.load(SeqCst);
-        if send(&mut stream, &response, keep, stop).is_err() || !keep {
+        if send(&mut stream, response, keep, stop).is_err() || !keep {
             break;
         }
     }
@@ -1531,17 +1532,6 @@ fn decode(text: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// The addresses a request may come from: this PC and the local network.
-pub(crate) fn is_private(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(a) => a.is_loopback() || a.is_private() || a.is_link_local(),
-        IpAddr::V6(a) => match a.to_ipv4_mapped() {
-            Some(v4) => is_private(IpAddr::V4(v4)),
-            None => a.is_loopback() || a.is_unicast_link_local() || a.is_unique_local(),
-        },
-    }
-}
-
 /// The browser must have asked for the address it connected to. A web site whose name was made to
 /// point at this PC sends its own name, and is refused.
 fn host_ok(host: Option<&str>, local: SocketAddr) -> bool {
@@ -1551,10 +1541,6 @@ fn host_ok(host: Option<&str>, local: SocketAddr) -> bool {
     let port = local.port();
     host == format!("{}:{port}", local.ip())
         || local.ip().is_loopback() && host.eq_ignore_ascii_case(&format!("localhost:{port}"))
-}
-
-pub(crate) fn to_hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 fn key_from_hex(text: &str) -> Option<Key> {
@@ -1681,7 +1667,7 @@ fn reason(status: u16) -> &'static str {
     }
 }
 
-fn send(out: &mut impl Write, r: &Response, keep: bool, stop: &AtomicBool) -> std::io::Result<()> {
+fn send(out: &mut impl Write, r: Response, keep: bool, stop: &AtomicBool) -> std::io::Result<()> {
     let length = r.body.len() as u64 + r.file.as_ref().map_or(0, Piece::size);
     let mut head = format!(
         "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {length}\r\nConnection: {}\r\n\
@@ -1702,7 +1688,7 @@ fn send(out: &mut impl Write, r: &Response, keep: bool, stop: &AtomicBool) -> st
     let mut all = head.into_bytes();
     all.extend_from_slice(&r.body);
     out.write_all(&all)?;
-    if let Some(piece) = &r.file {
+    if let Some(mut piece) = r.file {
         piece.send(out, stop)?;
     }
     out.flush()
@@ -2106,18 +2092,6 @@ fn cover(head: &Head, shared: &Shared) -> Response {
     }
 }
 
-pub(crate) fn encode_cover(raw: &[u8], size: u32) -> Option<Vec<u8>> {
-    let image = image::load_from_memory(raw).ok()?;
-    let image = image
-        .resize_to_fill(size, size, image::imageops::FilterType::CatmullRom)
-        .to_rgb8();
-    let mut out = Vec::new();
-    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 85)
-        .encode_image(&image)
-        .ok()?;
-    Some(out)
-}
-
 fn command(head: &Head, name: &str, peer: IpAddr, shared: &Shared) -> Response {
     // A form on another page cannot add this header, and a script there may not.
     if head.header("x-sixhz") != Some("1") {
@@ -2436,7 +2410,7 @@ pub fn settings(app: &mut App, ui: &mut Ui) {
 
 /// The device whose browser plays the music, if one does, and the way back.
 fn listening_here(app: &mut App, ui: &mut Ui) {
-    let Some(device) = app.player.casting().filter(|d| d.browser) else {
+    let Some(device) = app.player.casting().filter(|d| d.is_browser()) else {
         return;
     };
     let text = format!("A música está tocando no {}.", device.name);
@@ -3731,7 +3705,7 @@ mod tests {
                 let _ = (&stream).read(&mut [0; 4096]);
                 let _ = send(
                     &mut &stream,
-                    &Response::text(404, "Não encontrado"),
+                    Response::text(404, "Não encontrado"),
                     false,
                     &AtomicBool::new(false),
                 );
@@ -3811,7 +3785,7 @@ mod tests {
         assert!(
             player
                 .casting()
-                .is_some_and(|d| d.browser && d.name == "iPhone")
+                .is_some_and(|d| d.is_browser() && d.name == "iPhone")
         );
 
         // The page is told to load the track where the PC was, and to play it.

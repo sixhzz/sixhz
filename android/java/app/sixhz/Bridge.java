@@ -283,6 +283,22 @@ public final class Bridge {
         return Http.send(method, address, headers, body, seconds);
     }
 
+    static String tlsOpen(String host, int port) {
+        return Tls.open(host, port);
+    }
+
+    static byte[] tlsRead(int id) {
+        return Tls.read(id);
+    }
+
+    static boolean tlsWrite(int id, byte[] bytes) {
+        return Tls.write(id, bytes);
+    }
+
+    static void tlsClose(int id) {
+        Tls.close(id);
+    }
+
     /** See Vault. Empty without one. */
     static String secret(String name) {
         Context context = app;
