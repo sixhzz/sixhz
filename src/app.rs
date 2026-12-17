@@ -104,6 +104,8 @@ pub enum Action {
     Vibe(TrackId),
     /// Opens the window with what is known of the file.
     Details(Arc<Track>),
+    /// Opens the window with the picture to share of the track.
+    Card(Arc<Track>),
     Play(Vec<Arc<Track>>, usize),
     PlayShuffled(Vec<Arc<Track>>),
     PlayInOrder(Vec<Arc<Track>>, usize),
@@ -364,6 +366,8 @@ pub struct App {
     taskbar: crate::taskbar::Taskbar,
     pub remote: crate::remote::Remote,
     pub discord: crate::discord::Discord,
+    pub social: crate::social::Social,
+    sources: Sources,
     pub speakers: crate::cast::Finder,
     /// Serves the music to the speaker, from the first time one is chosen.
     cast_media: Option<Arc<crate::cast_media::MediaServer>>,
@@ -502,7 +506,8 @@ impl App {
             sleep: Default::default(),
             opener: Opener::new(&cc.egui_ctx, store.dir()),
             store,
-            covers: Covers::new(&cc.egui_ctx, sources),
+            covers: Covers::new(&cc.egui_ctx, sources.clone()),
+            sources,
             qobuz: match settings.basic {
                 true => Account::closed(),
                 false => Account::load(),
@@ -541,6 +546,7 @@ impl App {
             taskbar: crate::taskbar::Taskbar::new(cc),
             remote: Default::default(),
             discord: Default::default(),
+            social: Default::default(),
             speakers: Default::default(),
             cast_media: None,
             saved_queue: SavedQueue::default(),
@@ -990,8 +996,16 @@ impl App {
     }
 
     /// Listens count at once, and are written as soon as that works.
+    /// Where the music and its covers come from, for other threads.
+    pub fn sources(&self) -> Sources {
+        self.sources.clone()
+    }
+
     fn save_listens(&mut self) {
         let new = self.player.take_listens();
+        if let Some(fm) = &self.social.lastfm {
+            fm.played(&new);
+        }
         self.add_listens(new);
         if self.unsaved_listens.is_empty() || self.waiting(LISTENS) {
             return;
@@ -1213,6 +1227,7 @@ impl App {
         if let Some(text) = toast {
             self.notify(text);
         }
+        self.tick_social(ctx);
         // On every pause, and now and then while playing, in case the PC turns off.
         let (checked, was_playing) = self.queue_checked;
         if was_playing != self.player.is_playing() || checked.elapsed() > Duration::from_secs(15) {
@@ -1540,6 +1555,7 @@ impl App {
                     self.go(View::Vibe);
                 }
                 Action::Details(track) => self.open_details(ctx, track),
+                Action::Card(track) => self.open_card(ctx, track),
                 Action::Back => self.go_back(),
                 Action::Play(tracks, start) => self.play(tracks, start),
                 Action::PlayInOrder(tracks, start) => {
@@ -2040,9 +2056,11 @@ impl App {
         self.track_cover(ui, cover, 4.0, track);
         let in_album = self.lib.album_of(&track.id).is_some();
         let open = ui.interact(cover, ui.scope_id().with("cover"), Sense::click());
-        if as_button(ui, open, "Abrir o álbum").clicked() && in_album {
+        let open = as_button(ui, open, "Abrir o álbum");
+        if open.clicked() && in_album {
             self.actions.push(Action::Go(View::Album(track.id.clone())));
         }
+        open.context_menu(|ui| self.menu(ui, std::slice::from_ref(track), None));
         let x = cover.right() + 12.0;
         // In a small window the name of the track needs the room more.
         let basic = self.settings.basic;
@@ -2550,8 +2568,18 @@ impl App {
                 if icon_button(ui, icon::DELETE, 14.0, theme().muted, "Esvaziar a fila").clicked() {
                     self.empty_queue();
                 }
+                if !self.settings.basic
+                    && icon_button(ui, icon::PEOPLE, 14.0, theme().muted, "Fila compartilhada")
+                        .clicked()
+                {
+                    self.social.show_party = !self.social.show_party;
+                }
             });
         });
+        if self.social.show_party && !self.settings.basic {
+            crate::social::party_settings(self, ui);
+            ui.add_space(10.0);
+        }
         ui.add_space(4.0);
         let entries = self.player.entries();
         if entries.is_empty() {
@@ -3054,6 +3082,7 @@ impl eframe::App for App {
 
         self.dialogs(&ctx);
         self.details(&ctx);
+        self.card_window(&ctx);
         crate::organize::window(self, &ctx);
         self.toast(&ctx);
         open::overlay(&ctx);

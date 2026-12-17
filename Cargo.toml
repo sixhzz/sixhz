@@ -1,6 +1,6 @@
 [package]
 name = "sixhz"
-version = "0.11.0"
+version = "0.12.0"
 edition = "2024"
 description = "Player de música em alta resolução para Windows"
 license = "GPL-3.0-only"
@@ -11,6 +11,7 @@ anyhow = "1.0.105"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 # OpenGL, not the default wgpu: that one loads the Vulkan and Direct3D drivers, for twice the memory.
 eframe = { version = "0.38.0", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "glow", "links", "system_fonts"] }
+ab_glyph = "0.2.32"
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "webp"] }
 keyring = "4.2.0"
 lofty = "0.26.0"

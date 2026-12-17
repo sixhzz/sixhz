@@ -1,5 +1,19 @@
 # Novidades
 
+## 0.12.0
+
+Nos dois, no modo avançado:
+
+- Last.fm: registra no seu perfil o que você ouve. Precisa de uma chave sua, gratuita. Sem internet, guarda e envia depois.
+- Fila compartilhada: os amigos no mesmo Wi-Fi leem um código e adicionam músicas ao fim da fila, pelo navegador do celular deles.
+- Card para compartilhar: uma imagem com a capa e o nome da música, no tamanho dos stories.
+
+Android, nos modos básico e avançado:
+
+- Baixar do PC para o celular: álbuns, playlists e músicas, para ouvir fora de casa sem Wi-Fi.
+- Widget para a tela inicial, com capa, anterior, tocar e próxima.
+- Android Auto: biblioteca, playlists e fila na tela do carro, e pedidos por voz.
+
 ## 0.11.0
 
 Nos dois:

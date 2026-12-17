@@ -155,8 +155,10 @@ fn home(app: &mut App, ui: &mut Ui) {
     crate::edit::left_card(app, ui);
     if !bridge::has(Permission::Music) {
         music_card(ui);
-        playlists_alone(app, ui);
-        return;
+        if app.lib.tracks.is_empty() {
+            playlists_alone(app, ui);
+            return;
+        }
     }
     if app.lib.tracks.is_empty() {
         if app.scanning() {
@@ -447,11 +449,17 @@ pub fn track_menu(
             }
         }
         let all = tracks();
+        crate::downloads_page::menu(app, ui, &all);
         if !app.settings.basic
             && crate::edit::fits(&all)
             && ui.button(crate::edit::label(&all)).clicked()
         {
             app.edit_tags(all);
+        }
+        if let Some(track) = only.as_ref().filter(|_| !app.settings.basic)
+            && ui.button("Card para compartilhar").clicked()
+        {
+            app.share_card(track);
         }
         if let Some((text, gone)) = out {
             *gone = ui.button(text).clicked();
@@ -493,6 +501,7 @@ fn album(app: &mut App, ui: &mut Ui, shelf: Shelf, i: usize) {
             if let Some(how) = play_all(ui, "Tocar") {
                 app.play_all(album.tracks.clone(), how);
             }
+            crate::downloads_page::button(app, ui, &album.tracks);
             ui.add_space(8.0);
             for (k, t) in album.tracks.iter().enumerate() {
                 let response = track_row(ui, t, &t.artist, Some(t.number));
@@ -680,6 +689,7 @@ fn pc(app: &mut App, ui: &mut Ui) {
                 );
             }
             ui.add_space(4.0);
+            crate::downloads_page::progress(app, ui);
             crate::pc::card(app, ui);
             ui.add_space(4.0);
             if app.pc_lib.tracks.is_empty() {
@@ -869,6 +879,7 @@ fn settings(app: &mut App, ui: &mut Ui) {
             } else if pill(ui, "Procurar músicas de novo", false).clicked() {
                 app.start_scan();
             }
+            crate::downloads_page::settings(app, ui);
             let about = "A mesma música em formatos ou pastas diferentes";
             if !app.settings.basic
                 && choice(ui, Icon::Copies, "Músicas repetidas", about, false).clicked()
@@ -878,6 +889,7 @@ fn settings(app: &mut App, ui: &mut Ui) {
             if !app.settings.basic {
                 heading(ui, "Letras");
                 crate::lyrics::setting(app, ui);
+                crate::social::settings(app, ui);
             }
             crate::lists_page::settings(app, ui);
             playback(app, ui);
@@ -1044,8 +1056,19 @@ pub fn sheet(app: &mut App, ctx: &egui::Context, sheet: Sheet, insets: [f32; 4])
                 } else {
                     theme().text
                 };
-                let close = icon_button(ui, Icon::Down, 24.0, ink, "Fechar");
-                if close.clicked() {
+                let close = ui.horizontal(|ui| {
+                    let close = icon_button(ui, Icon::Down, 24.0, ink, "Fechar");
+                    let current = app.player.current().filter(|_| !app.settings.basic);
+                    if let Some(entry) = current.filter(|_| sheet == Sheet::Player) {
+                        ui.add_space(ui.available_width() - TOUCH);
+                        let text = "Card para compartilhar";
+                        if icon_button(ui, Icon::Share, 21.0, ink, text).clicked() {
+                            app.share_card(&entry.track);
+                        }
+                    }
+                    close
+                });
+                if close.inner.clicked() {
                     app.close();
                     return;
                 }
@@ -1081,6 +1104,8 @@ pub fn sheet(app: &mut App, ctx: &egui::Context, sheet: Sheet, insets: [f32; 4])
                     Sheet::Rating => fixed(ui, &mut |ui| crate::lists_page::rating(app, ui)),
                     Sheet::Lyrics => crate::lyrics::page(app, ui),
                     Sheet::Edit => fixed(ui, &mut |ui| crate::edit::page(app, ui)),
+                    Sheet::LastFm => fixed(ui, &mut |ui| crate::social::lastfm_page(app, ui)),
+                    Sheet::Party => fixed(ui, &mut |ui| crate::social::party_page(app, ui)),
                 }
             });
         });
@@ -1362,6 +1387,11 @@ fn queue(app: &mut App, ui: &mut Ui) {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if entries.len() > 1 && pill(ui, "Limpar", false).clicked() {
                 app.player.clear_queue();
+            }
+            if !app.settings.basic
+                && icon_button(ui, Icon::People, 22.0, theme().text, "Fila compartilhada").clicked()
+            {
+                app.open(Sheet::Party);
             }
         });
     });

@@ -1,0 +1,138 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Fila do sixhz</title>
+<style>
+:root { color-scheme: dark; }
+* { box-sizing: border-box; }
+body { margin: 0; background: #131b1e; color: #eee9dd; font: 16px/1.4 system-ui, sans-serif; }
+main { max-width: 560px; margin: 0 auto; padding: 20px 16px 48px; }
+h1 { font: 600 26px/1.2 Georgia, serif; margin: 0 0 4px; }
+h2 { font-size: 15px; font-weight: 600; color: #9db0ae; margin: 28px 0 6px; }
+p { margin: 0; color: #9db0ae; }
+label { display: block; margin: 20px 0 6px; font-weight: 600; }
+input { width: 100%; height: 52px; padding: 0 14px; border-radius: 12px; border: 1px solid #2b3a40;
+  background: #1d282c; color: #eee9dd; font: inherit; }
+input:focus-visible, button:focus-visible { outline: 2px solid #f08a5d; outline-offset: 2px; }
+ul { list-style: none; margin: 0; padding: 0; }
+li { display: flex; align-items: center; gap: 12px; padding: 8px 0; border-bottom: 1px solid #1d282c; }
+li img { width: 48px; height: 48px; border-radius: 6px; object-fit: cover; background: #1d282c; }
+.names { flex: 1; min-width: 0; }
+.names b, .names span { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.names b { font-weight: 600; }
+.names span { color: #9db0ae; font-size: 14px; }
+li button { flex: none; min-width: 104px; height: 48px; border: 0; border-radius: 24px;
+  background: #f08a5d; color: #0d1316; font: 600 15px system-ui, sans-serif; }
+li button:disabled { background: #1d282c; color: #9db0ae; }
+#say { position: fixed; left: 16px; right: 16px; bottom: 16px; max-width: 528px; margin: 0 auto;
+  padding: 14px 16px; border-radius: 12px; background: #eee9dd; color: #131b1e; }
+#say:empty { display: none; }
+</style>
+</head>
+<body>
+<main>
+<h1>Adicione músicas à fila</h1>
+<p>O que você escolher toca depois do que já está na fila.</p>
+<label for="name">Seu nome</label>
+<input id="name" maxlength="24" autocomplete="nickname" placeholder="Aparece ao lado da música">
+<label for="q">Procurar música</label>
+<input id="q" type="search" autocomplete="off" placeholder="Música, artista ou álbum">
+<ul id="found" aria-live="polite"></ul>
+<h2>Tocando agora</h2>
+<ul id="now"></ul>
+<h2>Na fila</h2>
+<ul id="next"></ul>
+<p id="more"></p>
+</main>
+<div id="say" role="status"></div>
+<script>
+const k = new URLSearchParams(location.search).get('k') || '';
+const $ = id => document.getElementById(id);
+const at = (path, more) => path + '?k=' + encodeURIComponent(k) + (more || '');
+const name = $('name');
+try { name.value = localStorage.getItem('sixhz-name') || ''; } catch (e) {}
+name.oninput = () => { try { localStorage.setItem('sixhz-name', name.value); } catch (e) {} };
+
+let saying;
+function say(text) {
+  $('say').textContent = text;
+  clearTimeout(saying);
+  saying = setTimeout(() => { $('say').textContent = ''; }, 4000);
+}
+
+function row(title, under) {
+  const li = document.createElement('li');
+  const names = document.createElement('div');
+  names.className = 'names';
+  const b = document.createElement('b');
+  const s = document.createElement('span');
+  b.textContent = title;
+  s.textContent = under;
+  names.append(b, s);
+  li.append(names);
+  return li;
+}
+
+const song = s => row(s.title, s.by ? s.artist + ' · ' + s.by + ' pediu' : s.artist);
+
+async function look() {
+  try {
+    const r = await fetch(at('/state'));
+    if (!r.ok) throw r;
+    const s = await r.json();
+    $('now').replaceChildren(s.now ? song(s.now) : row('Nada tocando', ''));
+    $('next').replaceChildren(...(s.next.length ? s.next.map(song) : [row('A fila está vazia', 'Escolha a primeira')]));
+    $('more').textContent = s.more ? 'e mais ' + s.more : '';
+  } catch (e) {
+    say(e.status === 403 ? 'Este código não vale mais. Escaneie de novo.' : 'Sem conexão com quem está tocando.');
+  }
+}
+look();
+setInterval(() => { if (!document.hidden) look(); }, 5000);
+
+let asked = 0, typing;
+$('q').oninput = () => { clearTimeout(typing); typing = setTimeout(search, 250); };
+async function search() {
+  const q = $('q').value.trim(), mine = ++asked;
+  if (!q) return $('found').replaceChildren();
+  try {
+    const r = await fetch(at('/search', '&q=' + encodeURIComponent(q)));
+    const all = await r.json();
+    if (mine !== asked) return;
+    if (!all.length) return $('found').replaceChildren(row('Nada com esse nome', 'Tente só o artista ou parte do título'));
+    $('found').replaceChildren(...all.map(t => {
+      const li = row(t.title, t.artist + (t.album ? ' · ' + t.album : ''));
+      const img = new Image();
+      img.alt = '';
+      img.loading = 'lazy';
+      img.onerror = () => { img.removeAttribute('src'); };
+      img.src = at('/cover/' + t.id);
+      li.prepend(img);
+      const b = document.createElement('button');
+      b.textContent = 'Adicionar';
+      b.setAttribute('aria-label', 'Adicionar ' + t.title);
+      b.onclick = () => add(t, b);
+      li.append(b);
+      return li;
+    }));
+  } catch (e) { say('Sem conexão com quem está tocando.'); }
+}
+
+async function add(t, b) {
+  b.disabled = true;
+  try {
+    const r = await fetch(at('/add'), {
+      method: 'POST', headers: { 'X-Sixhz': '1' },
+      body: JSON.stringify({ id: t.id, name: name.value.trim() })
+    });
+    if (!r.ok) { say(await r.text()); b.disabled = false; return; }
+    b.textContent = 'Na fila';
+    say(t.title + ' entrou na fila');
+    setTimeout(look, 600);
+  } catch (e) { say('Sem conexão com quem está tocando.'); b.disabled = false; }
+}
+</script>
+</body>
+</html>

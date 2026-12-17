@@ -11,13 +11,14 @@
 use crate::library::Track;
 use crate::link::{self, Here, Listing, Queued};
 use crate::queue::{Repeat, SavedQueue};
-use crate::source::{Media, MusicSource, TrackId};
+use crate::source::{LocalFiles, Media, MusicSource, TrackId};
 use crate::sync;
 use anyhow::{Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::net::{SocketAddr, TcpStream, UdpSocket};
+use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock};
 use std::time::{Duration, Instant};
@@ -262,13 +263,35 @@ pub fn token(id: &TrackId) -> Option<&str> {
     (token.len() == 16 && token.bytes().all(|b| b.is_ascii_hexdigit())).then_some(token)
 }
 
+/// The PC no longer has a file.
+#[derive(Debug)]
+pub struct Missing;
+
+impl std::fmt::Display for Missing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("o arquivo não está mais no PC")
+    }
+}
+
+impl std::error::Error for Missing {}
+
+/// The copies that the phone has of tracks of the PC, by their tokens.
+pub type Copies = Arc<RwLock<HashMap<String, PathBuf>>>;
+
 /// The tracks of the paired PC, for the player and the covers. The PC can change while they play.
 #[derive(Clone, Default)]
-pub struct PcFiles(pub Arc<RwLock<Option<Pc>>>);
+pub struct PcFiles(pub Arc<RwLock<Option<Pc>>>, pub Copies);
 
 impl PcFiles {
-    fn pc(&self) -> Option<Pc> {
+    pub fn pc(&self) -> Option<Pc> {
         self.0.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// The copy of a track on the phone, which plays also without the PC.
+    fn copy(&self, id: &TrackId) -> Option<TrackId> {
+        let copies = self.1.read().unwrap_or_else(|e| e.into_inner());
+        let path = copies.get(token(id)?)?;
+        path.is_file().then(|| TrackId::local(path))
     }
 }
 
@@ -278,6 +301,9 @@ impl MusicSource for PcFiles {
     }
 
     fn open(&self, id: &TrackId) -> Result<Media> {
+        if let Some(media) = self.copy(id).and_then(|copy| LocalFiles.open(&copy).ok()) {
+            return Ok(media);
+        }
         let pc = self
             .pc()
             .ok_or_else(|| anyhow!("o celular não está ligado a um PC"))?;
@@ -289,7 +315,8 @@ impl MusicSource for PcFiles {
     }
 
     fn cover(&self, id: &TrackId) -> Option<Vec<u8>> {
-        self.pc()?.cover(token(id)?)
+        let here = || LocalFiles.cover(&self.copy(id)?);
+        here().or_else(|| self.pc()?.cover(token(id)?))
     }
 }
 
@@ -326,7 +353,7 @@ impl RemoteFile {
                     .and_then(|r| r.rsplit_once('/'));
                 self.length = total.and_then(|(_, n)| n.parse().ok()).unwrap_or(0);
             }
-            404 => bail!("o arquivo não está mais no PC"),
+            404 => bail!(Missing),
             _ => answer.expect(206)?,
         }
         Ok(())

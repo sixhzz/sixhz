@@ -49,7 +49,10 @@ pub fn page(app: &mut App, ui: &mut Ui) {
     touch::title(ui, "Músicas repetidas");
     let lib = app.lib.clone();
     if !(app.twins.of.as_ref()).is_some_and(|of| Arc::ptr_eq(of, &lib)) {
-        app.twins.groups = twins::find(&lib.files());
+        // A copy of one of the PC is deleted with the others of the PC, not here.
+        let mut own = lib.files();
+        own.retain(|t| !crate::downloads::is_copy(t));
+        app.twins.groups = twins::find(&own);
         app.twins.of = Some(lib);
     }
     if app.twins.groups.is_empty() {

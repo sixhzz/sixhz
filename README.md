@@ -39,6 +39,9 @@ Player de música em alta resolução para Windows e Android, leve e escrito em 
 - Notas de 1 a 5 estrelas, e volume máximo para cada saída.
 - Modo básico, só com o essencial e mais leve, ou avançado, com tudo. Trocar de modo não apaga nenhum ajuste.
 - Organiza músicas novas em pastas de artista e álbum, com revisão antes, repetidas na Lixeira e Desfazer.
+- Last.fm: registra o que você ouve, com uma chave sua. Vem desligado.
+- Fila compartilhada: amigos no mesmo Wi-Fi adicionam músicas à fila pelo navegador do celular deles, e só isso.
+- Card para compartilhar: uma imagem com a capa e o nome da música, no tamanho dos stories.
 - Discord: mostra no perfil “Ouvindo” com música, artista, capa e tempo restante. Vem desligado.
 
 O que mudou em cada versão está em [CHANGELOG.md](CHANGELOG.md).
@@ -63,6 +66,8 @@ O sixhz para Android (Android 8 ou mais novo, processador de 64 bits ARM) toca a
 - DAC USB direto: toca em DACs USB Audio Class 1 e 2 sem passar pelo mixer do Android, na taxa e nos bits do arquivo, em PCM, DoP ou DSD nativo. O volume é o do sixhz e começa baixo em cada DAC novo. Se o DAC não tiver a taxa do arquivo, o sixhz converte. É novo e foi testado até agora com um DAC simulado.
 - Nas outras saídas, o mixer do Android pode reamostrar o som. O caminho do som, no player, mostra isso.
 - Playlists, favoritas, notas, contagem de plays e tempo ouvido ficam iguais no celular e no PC, enquanto os dois estão abertos e conectados. O equalizador e os perfis de som também, se você ligar.
+- "Baixar para o celular", num álbum, numa playlist ou numa música do PC, guarda uma cópia que toca sem Wi-Fi. As cópias ficam na pasta do sixhz e saem junto se o app for desinstalado.
+- Widget para a tela inicial e Android Auto, com as músicas que estão no celular. Como o sixhz não vem da Play Store, o Android Auto só o mostra com "Fontes desconhecidas" ligado nos ajustes de desenvolvedor dele.
 - A biblioteca pode ser vista por pastas, e a música continua depois de fechar o app nos recentes.
 - Com fone Bluetooth, o caminho do som mostra o codec, nos celulares que o dizem aos apps.
 - "Som" tem o equalizador gráfico e o paramétrico, perfis do AutoEQ, balanço, crossfeed e volume igual. A taxa de saída pode ser automática, igual à do Android ou fixa.
@@ -117,7 +122,7 @@ Os testes de formatos usam o `ffmpeg` e são pulados só se ele não estiver ins
 
 ## Onde ficam os dados
 
-Ajustes, playlists, a fila, o índice da biblioteca e o que você ouviu (`listens.jsonl`) ficam em `.sixhz`, na sua pasta de usuário, com cópias diárias dos ajustes em `backup` e os erros em `sixhz.log`. Nada disso sai do computador, a não ser o que o controle pelo celular mostra aos aparelhos da sua rede e as músicas que você manda tocar numa caixa ou no celular. Para a internet só vai o que você liga em Ajustes: a música que está tocando, para o Discord; a busca da capa dela, no Deezer ou na Apple Music; e o título e o artista, para buscar a letra em lrclib.net. Só uma janela do sixhz abre por vez; abrir de novo traz a que já existe para a frente. O programa só altera os arquivos de música quando você pede: para corrigir as informações no celular, organizar as pastas ou mandar repetidas para a Lixeira.
+Ajustes, playlists, a fila, o índice da biblioteca e o que você ouviu (`listens.jsonl`) ficam em `.sixhz`, na sua pasta de usuário, com cópias diárias dos ajustes em `backup` e os erros em `sixhz.log`. Nada disso sai do computador, a não ser o que o controle pelo celular mostra aos aparelhos da sua rede e as músicas que você manda tocar numa caixa ou no celular. Para a internet só vai o que você liga em Ajustes: a música que está tocando, para o Discord; a busca da capa dela, no Deezer ou na Apple Music; o título e o artista, para buscar a letra em lrclib.net; e o que você ouviu, para o seu Last.fm. Só uma janela do sixhz abre por vez; abrir de novo traz a que já existe para a frente. O programa só altera os arquivos de música quando você pede: para corrigir as informações no celular, organizar as pastas ou mandar repetidas para a Lixeira.
 
 ## Código
 
@@ -146,6 +151,10 @@ Ajustes, playlists, a fila, o índice da biblioteca e o que você ouviu (`listen
 | `open.rs` | Músicas abertas pelo Explorador ou arrastadas |
 | `remote.rs`, `remote.html` | Controle pelo celular |
 | `sync.rs`, `sync_pc.rs` | Playlists, notas e o que foi ouvido, iguais no celular e no PC |
+| `lastfm.rs` | O que foi ouvido, para o Last.fm |
+| `party.rs`, `party.html` | A fila compartilhada com os amigos |
+| `card.rs` | O card para compartilhar |
+| `social.rs` | As telas dessas três no PC |
 | `link.rs`, `client.rs` | O que o app do Android e o PC dizem um ao outro, e o lado do celular |
 | `android/` | O app para Android: as telas, a saída AAudio, a ponte com o Java e o serviço que toca com a tela desligada |
 | `cast.rs`, `cast_media.rs` | Caixas Google Cast: busca na rede, controle e o servidor das músicas |

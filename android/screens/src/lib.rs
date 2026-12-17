@@ -8,6 +8,10 @@ pub mod app;
 #[path = "../../../src/blend.rs"]
 pub mod blend;
 pub mod bridge;
+#[path = "../../src/car.rs"]
+pub mod car;
+#[path = "../../../src/card.rs"]
+pub mod card;
 #[path = "../../src/cast.rs"]
 pub mod cast;
 #[path = "../../../src/client.rs"]
@@ -20,6 +24,10 @@ pub mod covers;
 pub mod crossfeed;
 #[path = "../../../src/decode.rs"]
 pub mod decode;
+#[path = "../../src/downloads.rs"]
+pub mod downloads;
+#[path = "../../src/downloads_page.rs"]
+pub mod downloads_page;
 #[path = "../../../src/dr.rs"]
 pub mod dr;
 #[path = "../../../src/dsd.rs"]
@@ -34,6 +42,8 @@ pub mod files;
 pub mod folders;
 #[path = "../../src/icons.rs"]
 pub mod icons;
+#[path = "../../../src/lastfm.rs"]
+pub mod lastfm;
 #[path = "../../../src/library.rs"]
 pub mod library;
 #[path = "../../src/limits.rs"]
@@ -62,10 +72,14 @@ pub mod output;
 pub mod outs;
 #[path = "../../src/pages.rs"]
 pub mod pages;
+#[path = "../../../src/party.rs"]
+pub mod party;
 #[path = "../../src/pc.rs"]
 pub mod pc;
 #[path = "../../../src/player.rs"]
 pub mod player;
+#[path = "../../../src/qr.rs"]
+pub mod qr;
 #[path = "../../../src/queue.rs"]
 pub mod queue;
 #[path = "../../src/recap.rs"]
@@ -80,6 +94,8 @@ pub mod signal;
 pub mod sleep;
 #[path = "../../../src/smart.rs"]
 pub mod smart;
+#[path = "../../src/social.rs"]
+pub mod social;
 #[path = "../../src/som.rs"]
 pub mod som;
 #[path = "../../../src/sound.rs"]

@@ -17,6 +17,8 @@
     <!-- To go on playing with the screen off. -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
+    <!-- To go on copying music of the PC with the screen off. -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <!-- The music of the PC, on the local network. -->
     <uses-permission android:name="android.permission.INTERNET" />
@@ -56,11 +58,49 @@
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
+            <!-- "Toque … no sixhz", said to the assistant. -->
+            <intent-filter>
+                <action android:name="android.media.action.MEDIA_PLAY_FROM_SEARCH" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
         </activity>
 
+        <!-- Exported for Android Auto, which browses the music; it lets in no other app. -->
         <service
             android:name=".PlaybackService"
+            android:exported="true"
+            android:foregroundServiceType="mediaPlayback">
+            <intent-filter>
+                <action android:name="android.media.browse.MediaBrowserService" />
+            </intent-filter>
+        </service>
+        <meta-data
+            android:name="com.google.android.gms.car.application"
+            android:resource="@xml/car" />
+
+        <!-- The player on the home screen. -->
+        <receiver
+            android:name=".PlayerWidget"
+            android:label="sixhz"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/widget" />
+        </receiver>
+
+        <!-- Covers for the car, and the card to share: only for whom each is lent to. -->
+        <provider
+            android:name=".Pictures"
+            android:authorities="app.sixhz.pictures"
             android:exported="false"
-            android:foregroundServiceType="mediaPlayback" />
+            android:grantUriPermissions="true" />
+
+        <service
+            android:name=".DownloadService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
     </application>
 </manifest>

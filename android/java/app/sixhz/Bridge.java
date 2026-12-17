@@ -1,10 +1,16 @@
 package app.sixhz;
 
 import android.app.Activity;
+import android.content.ActivityNotFoundException;
+import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.Context;
+import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.graphics.Insets;
+import android.net.Uri;
 import android.os.Build;
+import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
 import android.view.View;
@@ -12,6 +18,14 @@ import android.view.Window;
 import android.view.WindowInsets;
 import android.view.WindowInsetsController;
 import android.view.inputmethod.InputMethodManager;
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.net.Inet4Address;
+import java.net.InetAddress;
+import java.net.NetworkInterface;
+import java.net.SocketException;
+import java.util.Collections;
 
 /**
  * What the Rust part of the app calls, and what it is called by. Rust runs on threads of its own,
@@ -41,7 +55,45 @@ public final class Bridge {
 
     private Bridge() {}
 
+    static {
+        // NativeActivity loads it too, but the service may begin without the activity.
+        System.loadLibrary("sixhz");
+    }
+
+    private static boolean started;
+
     static native void nativeInit();
+
+    /** Makes the player without screens, with everything the listener chose. */
+    private static native void begin(String folder);
+
+    /** The rows in `id` for a car, five texts each: id, title, detail, cover and "1" if it opens. */
+    static native String[] children(String id);
+
+    /** Plays such a row, or what was asked for aloud. */
+    static native void playRow(String id, boolean spoken);
+
+    /** The cover of a track of the library; empty without one. */
+    static native byte[] coverOf(String id);
+
+    /** Called by the activity and by the service, whichever comes first. */
+    static synchronized void start(Context context) {
+        if (started) {
+            return;
+        }
+        started = true;
+        app = context.getApplicationContext();
+        nativeInit();
+        Outputs.watch(app, MAIN);
+        Codec.start(app);
+        Usb.start(app);
+    }
+
+    /** The service: for a widget, headphones or a car the app may have no screens yet. */
+    static void startBehind(Context context) {
+        start(context);
+        begin(context.getFilesDir().getPath());
+    }
 
     static native void command(int code, long at);
 
@@ -204,10 +256,6 @@ public final class Bridge {
         return Http.send(method, address, headers, body, seconds);
     }
 
-    static void watchOutputs(Context context) {
-        Outputs.watch(context, MAIN);
-        Codec.start(context);
-    }
 
     /** Dark icons on the bars for a light theme, light ones for a dark theme. */
     @SuppressWarnings("deprecation")
@@ -247,6 +295,95 @@ public final class Bridge {
             } else {
                 keys.hideSoftInputFromWindow(decor.getWindowToken(), 0);
             }
+        });
+    }
+
+    /** The folder of the app on the shared storage; empty when there is none. */
+    static String ownFolder() {
+        Context context = app;
+        File folder = context == null
+            ? null
+            : context.getExternalFilesDir(Environment.DIRECTORY_MUSIC);
+        return folder == null ? "" : folder.getPath();
+    }
+
+    /** See DownloadService. */
+    static void downloading(String title, int done, int all) {
+        Context context = app;
+        if (context != null) {
+            MAIN.post(() -> DownloadService.show(context, title, done, all));
+        }
+    }
+
+    /** The copied text; empty when there is none. */
+    static String clipboard() {
+        Context context = app;
+        ClipData clip = context == null
+            ? null
+            : context.getSystemService(ClipboardManager.class).getPrimaryClip();
+        if (clip == null || clip.getItemCount() == 0) {
+            return "";
+        }
+        CharSequence text = clip.getItemAt(0).coerceToText(context);
+        return text == null ? "" : text.toString();
+    }
+
+    /** The address in the Wi-Fi, the cable or the network this phone makes; empty without one. */
+    static String wifiAddress() {
+        try {
+            for (NetworkInterface card : Collections.list(NetworkInterface.getNetworkInterfaces())) {
+                // Not the mobile network, nor a VPN: nobody near would reach those.
+                if (!card.isUp() || !card.getName().matches("(wlan|swlan|ap|softap|eth|rndis).*")) {
+                    continue;
+                }
+                for (InetAddress address : Collections.list(card.getInetAddresses())) {
+                    if (address instanceof Inet4Address && address.isSiteLocalAddress()) {
+                        return address.getHostAddress();
+                    }
+                }
+            }
+        } catch (SocketException | RuntimeException unknown) {
+            return "";
+        }
+        return "";
+    }
+
+    static void openUrl(String address) {
+        MainActivity a = activity;
+        if (a != null) {
+            MAIN.post(() -> {
+                try {
+                    a.startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(address)));
+                } catch (ActivityNotFoundException noBrowser) {
+                    // There is nothing to open it with.
+                }
+            });
+        }
+    }
+
+    private static int shared;
+
+    /** Lets the listener choose an app for the card, a PNG. */
+    static void share(byte[] png) {
+        MainActivity a = activity;
+        if (a == null) {
+            return;
+        }
+        try (FileOutputStream out = new FileOutputStream(Pictures.freshCard(a))) {
+            out.write(png);
+        } catch (IOException full) {
+            return;
+        }
+        MAIN.post(() -> {
+            shared++;
+            Uri card = Pictures.card(shared);
+            Intent send = new Intent(Intent.ACTION_SEND)
+                .setType("image/png")
+                .putExtra(Intent.EXTRA_STREAM, card)
+                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            // The permission goes with this one, also through the list of apps.
+            send.setClipData(ClipData.newRawUri("", card));
+            a.startActivity(Intent.createChooser(send, "Compartilhar o card"));
         });
     }
 

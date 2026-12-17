@@ -9,6 +9,7 @@
 
 use crate::client::PcFiles;
 use crate::codec::{self, Codec};
+use crate::downloads::Downloads;
 use crate::outs::{self, Out};
 use crate::player::Player;
 use crate::queue::SavedQueue;
@@ -35,7 +36,7 @@ static JAVA: OnceLock<Java> = OnceLock::new();
 static PLAYER: OnceLock<Arc<Player>> = OnceLock::new();
 /// The screens of now; none while the app is out of the recent apps.
 static SCREEN: Mutex<Option<Context>> = Mutex::new(None);
-static FILES: OnceLock<(Sources, PcFiles)> = OnceLock::new();
+static FILES: OnceLock<(Sources, PcFiles, Arc<Downloads>)> = OnceLock::new();
 /// The sleep timer, which must not be forgotten with the screens.
 static SLEEP: Mutex<Sleep> = Mutex::new(Sleep::new());
 /// The keeper stopped the music for the sleep timer, and no screen knows yet.
@@ -141,11 +142,7 @@ pub extern "system" fn Java_app_sixhz_Bridge_command<'caller>(
     code: jint,
     at: jlong,
 ) {
-    let Some(player) = PLAYER.get() else {
-        return;
-    };
-    // A panic must not cross into Java.
-    let _ = catch_unwind(AssertUnwindSafe(|| match code {
+    when_begun(move |player| match code {
         PLAY if !player.is_playing() => player.toggle(),
         PAUSE => player.pause(),
         TOGGLE => player.toggle(),
@@ -153,8 +150,130 @@ pub extern "system" fn Java_app_sixhz_Bridge_command<'caller>(
         PREVIOUS => player.previous(),
         SEEK => player.seek(at.max(0) as f64 / 1000.0),
         _ => {}
-    }));
-    repaint();
+    });
+}
+
+type Order = Box<dyn FnOnce(&Player) + Send>;
+
+/// The orders that came before the player was ready for them; none once it is.
+static WAITING: Mutex<Option<Vec<Order>>> = Mutex::new(Some(Vec::new()));
+
+/// Gives the player an order, as soon as every setting of the listener was applied to it.
+fn when_begun(order: impl FnOnce(&Player) + Send + 'static) {
+    let mut waiting = lock(&WAITING);
+    if let Some(all) = &mut *waiting {
+        all.push(Box::new(order));
+        return;
+    }
+    drop(waiting);
+    obey(Box::new(order));
+}
+
+fn obey(order: Order) {
+    if let Some(player) = PLAYER.get() {
+        // A panic must not cross into Java.
+        let _ = catch_unwind(AssertUnwindSafe(|| order(player)));
+        repaint();
+    }
+}
+
+/// The player is as the listener left it: what waited for it happens now.
+pub fn begun() {
+    let waited = lock(&WAITING).take();
+    waited.into_iter().flatten().for_each(obey);
+}
+
+/// The service began without screens, for a widget, headphones or a car.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_sixhz_Bridge_begin<'caller>(
+    mut env: EnvUnowned<'caller>,
+    _: JClass<'caller>,
+    dir: JString<'caller>,
+) {
+    let dir = env
+        .with_env(|env| dir.try_to_string(env))
+        .resolve::<jni::errors::LogErrorAndDefault>();
+    if !dir.is_empty() {
+        let _ = catch_unwind(|| crate::behind::start(dir.into()));
+    }
+}
+
+/// The rows in `id` for a car, five texts each: what it is called here, its title, the line under
+/// it, the track with its cover and whether it opens. Waits for the library.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_sixhz_Bridge_children<'caller>(
+    mut env: EnvUnowned<'caller>,
+    _: JClass<'caller>,
+    id: JString<'caller>,
+) -> JObject<'caller> {
+    env.with_env(|env| -> jni::errors::Result<JObject> {
+        let id = id.try_to_string(env)?;
+        let rows = catch_unwind(|| crate::car::ready().children(&id)).unwrap_or_default();
+        let all: Vec<String> = (rows.into_iter())
+            .flat_map(|r| {
+                let cover = r.cover.map_or_else(String::new, |c| c.as_str().to_string());
+                let opens = if r.opens { "1" } else { "" };
+                [r.id, r.title, r.detail, cover, opens.to_string()]
+            })
+            .collect();
+        texts(env, all.into_iter())
+    })
+    .resolve::<jni::errors::LogErrorAndDefault>()
+}
+
+/// Plays the row `id` of a car, or with `spoken` the music with that name.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_sixhz_Bridge_playRow<'caller>(
+    mut env: EnvUnowned<'caller>,
+    _: JClass<'caller>,
+    id: JString<'caller>,
+    spoken: jboolean,
+) {
+    let id = env
+        .with_env(|env| id.try_to_string(env))
+        .resolve::<jni::errors::LogErrorAndDefault>();
+    std::thread::spawn(move || {
+        let shelves = crate::car::ready();
+        let found = if spoken {
+            shelves.asked(&id)
+        } else {
+            shelves.plays(&id)
+        };
+        if let Some(found) = found {
+            when_begun(move |player| {
+                let start = match found.shuffled {
+                    true => crate::app::any_of(found.tracks.len()),
+                    false => found.start,
+                };
+                player.set_shuffle(found.shuffled);
+                player.play(found.tracks, start);
+            });
+        }
+    });
+}
+
+/// The cover of a track of the library, as a JPEG; empty without one.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_sixhz_Bridge_coverOf<'caller>(
+    mut env: EnvUnowned<'caller>,
+    _: JClass<'caller>,
+    id: JString<'caller>,
+) -> JObject<'caller> {
+    env.with_env(|env| -> jni::errors::Result<JObject> {
+        let id = crate::source::TrackId::new(id.try_to_string(env)?);
+        let cover = catch_unwind(|| {
+            let shelves = crate::car::ready();
+            small_cover(&FILES.get()?.0, shelves.lib.track(&id)?, 320)
+        });
+        let cover = cover.ok().flatten().unwrap_or_default();
+        Ok(env.byte_array_from_slice(&cover)?.into())
+    })
+    .resolve::<jni::errors::LogErrorAndDefault>()
+}
+
+/// The player goes on without screens.
+pub fn has_player() -> bool {
+    PLAYER.get().is_some()
 }
 
 fn lock<T>(of: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -550,6 +669,72 @@ pub fn insets() -> [i32; 4] {
     })
 }
 
+/// A method of `Bridge` that gives a text, None when it is empty.
+fn text_of(name: &JNIStr) -> Option<String> {
+    let text = java(|env, class| {
+        let signature = jni_sig!("()Ljava/lang/String;");
+        let text = env.call_static_method(class, name, signature, &[]);
+        JString::cast_local(env, text?.l()?)?.try_to_string(env)
+    });
+    (!text.is_empty()).then_some(text)
+}
+
+/// The text that was copied. Android tells the listener that it was read: only on their tap.
+pub fn clipboard() -> Option<String> {
+    text_of(jni_str!("clipboard"))
+}
+
+/// The address of the phone in its Wi-Fi, or in the one that it makes for others.
+pub fn wifi_address() -> Option<String> {
+    text_of(jni_str!("wifiAddress"))
+}
+
+/// Opens a page in the browser.
+pub fn open_url(address: &str) {
+    java(|env, class| {
+        let address = env.new_string(address)?;
+        let signature = jni_sig!("(Ljava/lang/String;)V");
+        env.call_static_method(class, jni_str!("openUrl"), signature, &[(&address).into()])
+            .map(drop)
+    });
+}
+
+/// Lets the listener choose an app for a picture, a PNG.
+pub fn share(png: &[u8]) {
+    java(|env, class| {
+        let png: JObject = env.byte_array_from_slice(png)?.into();
+        let args = [(&png).into()];
+        env.call_static_method(class, jni_str!("share"), jni_sig!("([B)V"), &args)
+            .map(drop)
+    });
+}
+
+/// The folder of the app on the shared storage, which needs no permission.
+pub fn own_folder() -> Option<PathBuf> {
+    let path = java(|env, class| {
+        let signature = jni_sig!("()Ljava/lang/String;");
+        let path = env.call_static_method(class, jni_str!("ownFolder"), signature, &[]);
+        JString::cast_local(env, path?.l()?)?.try_to_string(env)
+    });
+    (!path.is_empty()).then(|| PathBuf::from(path))
+}
+
+/// Shows how far the copies of music of the PC are, and keeps the app running meanwhile: the title
+/// of the one being copied, how many were, and of how many. None when there are no more.
+pub fn downloading(now: Option<(&str, usize, usize)>) {
+    java(|env, class| {
+        let title: JObject = match now {
+            Some((title, ..)) => env.new_string(title)?.into(),
+            None => JObject::null(),
+        };
+        let (done, all) = now.map_or((0, 0), |n| (n.1 as jint, n.2 as jint));
+        let args = [(&title).into(), JValue::Int(done), JValue::Int(all)];
+        let signature = jni_sig!("(Ljava/lang/String;II)V");
+        env.call_static_method(class, jni_str!("downloading"), signature, &args)
+            .map(drop)
+    });
+}
+
 /// Goes to the home screen, as the back button does on the first screen of an app.
 pub fn home() {
     tell(jni_str!("home"), jni_sig!("()V"), &[]);
@@ -588,18 +773,20 @@ pub struct Kept {
     pub player: Arc<Player>,
     pub sources: Sources,
     pub pc_files: PcFiles,
+    pub downloads: Arc<Downloads>,
     pub sleep: Sleep,
 }
 
 /// None on the first screens of the process.
 pub fn kept(ctx: &Context) -> Option<Kept> {
-    let (sources, pc_files) = FILES.get()?.clone();
+    let (sources, pc_files, downloads) = FILES.get()?.clone();
     let player = PLAYER.get()?.clone();
     *lock(&SCREEN) = Some(ctx.clone());
     Some(Kept {
         player,
         sources,
         pc_files,
+        downloads,
         sleep: *lock(&SLEEP),
     })
 }
@@ -623,13 +810,13 @@ pub fn take_stopped() -> bool {
 /// Starts the keeper thread, once. `saved` is the queue as it is on disk.
 pub fn keep(
     player: Arc<Player>,
-    (sources, pc_files): (Sources, PcFiles),
+    (sources, pc_files, downloads): (Sources, PcFiles, Arc<Downloads>),
     dir: PathBuf,
     saved: SavedQueue,
     ctx: &Context,
 ) {
     *lock(&SCREEN) = Some(ctx.clone());
-    let _ = FILES.set((sources.clone(), pc_files));
+    let _ = FILES.set((sources.clone(), pc_files, downloads));
     if PLAYER.set(player.clone()).is_err() {
         return;
     }
@@ -672,6 +859,7 @@ impl Keeper {
             std::thread::sleep(Duration::from_millis(500));
             self.sleep_timer();
             self.tell_session();
+            crate::social::follow(&self.player);
             crate::usb::keep();
             hold_volume();
             let playing = self.player.is_playing();
@@ -704,7 +892,7 @@ impl Keeper {
         }
         let new_track = self.shown.is_none_or(|s| s.uid != entry.uid);
         let cover = new_track
-            .then(|| small_cover(&self.sources, &entry.track))
+            .then(|| small_cover(&self.sources, &entry.track, 512))
             .flatten();
         let t = &entry.track;
         let millis = |s: f64| (s.max(0.0) * 1000.0) as jlong;
@@ -742,7 +930,9 @@ impl Keeper {
     /// The queue and the listens, which the screens may not be there to save.
     fn save(&mut self) {
         self.saved_at = Instant::now();
-        self.listens.extend(self.player.take_listens());
+        let new = self.player.take_listens();
+        crate::social::heard(&new);
+        self.listens.extend(new);
         if !self.listens.is_empty() && crate::files::add_listens(&self.dir, &self.listens).is_ok() {
             self.listens.clear();
         }
@@ -760,12 +950,12 @@ impl Keeper {
     }
 }
 
-/// The cover for the lock screen, as a JPEG of at most 512 pixels a side.
-fn small_cover(sources: &Sources, track: &crate::library::Track) -> Option<Vec<u8>> {
+/// The cover for the lock screen, as a JPEG of at most `side` pixels a side.
+fn small_cover(sources: &Sources, track: &crate::library::Track, side: u32) -> Option<Vec<u8>> {
     let raw = sources.cover(&track.id)?;
     let image = image::load_from_memory(&raw)
         .ok()?
-        .thumbnail(512, 512)
+        .thumbnail(side, side)
         .to_rgb8();
     let mut out = Vec::new();
     image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 85)

@@ -50,6 +50,8 @@ pub enum Icon {
     /// A list that makes itself.
     Magic,
     Copies,
+    Share,
+    People,
 }
 
 /// Draws `icon` in a square of `size` around `center`.
@@ -313,6 +315,30 @@ pub fn paint(painter: &Painter, center: Pos2, size: f32, icon: Icon, color: Colo
                 let rect = Rect::from_min_max(p(x - 0.17, top), p(x + 0.17, 0.8));
                 painter.rect_filled(rect, 0.06 * s, color);
             }
+        }
+        Icon::Share => {
+            let (from, up, down) = (p(-0.6, 0.0), p(0.55, -0.6), p(0.55, 0.6));
+            segment(from, up);
+            segment(from, down);
+            for at in [from, up, down] {
+                painter.circle_filled(at, 0.26 * s, color);
+            }
+        }
+        Icon::People => {
+            for (x, y, r) in [(-0.3, -0.35, 0.34), (0.5, -0.25, 0.26)] {
+                painter.circle_stroke(p(x, y), r * s, line);
+            }
+            let shoulders = |x: f32, y: f32, r: f32, from: f32| {
+                let points = (0..=12)
+                    .map(|i| {
+                        let a = (from + i as f32 * (180.0 - from) / 12.0).to_radians();
+                        p(x - r * a.cos(), y - r * a.sin())
+                    })
+                    .collect();
+                painter.add(Shape::line(points, line));
+            };
+            shoulders(-0.3, 0.8, 0.62, 0.0);
+            shoulders(0.45, 0.7, 0.5, 60.0);
         }
         Icon::Copies => {
             let front = Rect::from_min_max(p(-0.8, -0.35), p(0.35, 0.8));

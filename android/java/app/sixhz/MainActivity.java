@@ -1,11 +1,13 @@
 package app.sixhz;
 
 import android.app.NativeActivity;
+import android.app.SearchManager;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.graphics.Color;
 import android.os.Build;
 import android.os.Bundle;
+import android.provider.MediaStore;
 import android.view.KeyEvent;
 import android.view.View;
 import android.view.Window;
@@ -17,6 +19,8 @@ import android.view.WindowManager;
  * button and the permissions.
  */
 public class MainActivity extends NativeActivity {
+    private static final String SPOKEN = MediaStore.INTENT_ACTION_MEDIA_PLAY_FROM_SEARCH;
+
     static {
         // NativeActivity loads it too, but without this the methods of Bridge are not found.
         System.loadLibrary("sixhz");
@@ -26,11 +30,9 @@ public class MainActivity extends NativeActivity {
     @SuppressWarnings("deprecation")
     protected void onCreate(Bundle saved) {
         Bridge.activity = this;
-        Bridge.app = getApplicationContext();
-        Bridge.nativeInit();
-        Bridge.watchOutputs(Bridge.app);
-        Usb.start(Bridge.app);
+        Bridge.start(this);
         super.onCreate(saved);
+        asked(getIntent());
         Window window = getWindow();
         window.setStatusBarColor(Color.TRANSPARENT);
         window.setNavigationBarColor(Color.TRANSPARENT);
@@ -50,6 +52,22 @@ public class MainActivity extends NativeActivity {
             Bridge.cover(insets);
             return view.onApplyWindowInsets(insets);
         });
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        asked(intent);
+    }
+
+    /** "Toque … no sixhz", said to the assistant of Android. */
+    private static void asked(Intent intent) {
+        if (intent != null && SPOKEN.equals(intent.getAction())) {
+            String words = intent.getStringExtra(SearchManager.QUERY);
+            Bridge.playRow(words == null ? "" : words, true);
+            // Not again when the activity is made once more.
+            intent.setAction(Intent.ACTION_MAIN);
+        }
     }
 
     @Override

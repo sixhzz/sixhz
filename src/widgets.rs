@@ -49,6 +49,9 @@ pub mod icon {
     pub const EQUALIZER: &str = "\u{E9E9}";
     pub const UP: &str = "\u{E70E}";
     pub const DOWN: &str = "\u{E70D}";
+    pub const DOWNLOAD: &str = "\u{E896}";
+    pub const COPY: &str = "\u{E8C8}";
+    pub const PEOPLE: &str = "\u{E716}";
     pub const LEFT: &str = "\u{E76B}";
     pub const RIGHT: &str = "\u{E76C}";
 }
@@ -97,6 +100,44 @@ fn font_folder() -> PathBuf {
     std::env::var_os("SystemRoot")
         .map_or_else(|| PathBuf::from("C:/Windows"), PathBuf::from)
         .join("Fonts")
+}
+
+/// The fonts of the system that the card to share is written with.
+#[derive(Clone, Copy)]
+pub enum Face {
+    Text,
+    Strong,
+    Serif,
+}
+
+pub fn font_file(face: Face) -> Option<Vec<u8>> {
+    let dir = font_folder();
+    let mut files = FONTS[face as usize].iter();
+    files.find_map(|file| std::fs::read(dir.join(file)).ok())
+}
+
+/// Fonts with the letters that those do not have, such as Japanese, Korean and Chinese.
+pub fn other_fonts() -> Vec<PathBuf> {
+    const OTHERS: &[&str] = if cfg!(target_os = "android") {
+        &[
+            "NotoSansCJK-Regular.ttc",
+            "NotoSansArabic-Regular.ttf",
+            "NotoSansHebrew-Regular.ttf",
+            "NotoSansThai-Regular.ttf",
+            "NotoSansSymbols-Regular-Subsetted.ttf",
+        ]
+    } else {
+        &[
+            "segoeui.ttf",
+            "YuGothM.ttc",
+            "malgun.ttf",
+            "msyh.ttc",
+            "LeelawUI.ttf",
+            "seguisym.ttf",
+        ]
+    };
+    let dir = font_folder();
+    OTHERS.iter().map(|file| dir.join(file)).collect()
 }
 
 pub fn install_fonts(ctx: &Context) {

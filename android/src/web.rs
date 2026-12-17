@@ -30,6 +30,25 @@ pub fn query(address: &str, values: &[(&str, &str)]) -> String {
 }
 
 /// The status and the answer. None when nothing answered. Blocks.
+pub fn request(
+    method: &str,
+    address: &str,
+    headers: &[(&str, &str)],
+    body: Option<&[u8]>,
+    seconds: i32,
+) -> Option<(u16, Vec<u8>)> {
+    let mut all = vec![("User-Agent", AGENT)];
+    all.extend(headers);
+    bridge::http(method, address, &all, body, seconds)
+}
+
+/// Posts a form. See [`request`].
+pub fn post(address: &str, form: &str) -> Option<(u16, Vec<u8>)> {
+    let kind = [("Content-Type", "application/x-www-form-urlencoded")];
+    request("POST", address, &kind, Some(form.as_bytes()), 20)
+}
+
+/// The status and the answer. None when nothing answered. Blocks.
 pub fn get(address: &str) -> Option<(u16, Vec<u8>)> {
     bridge::http("GET", address, &[("User-Agent", AGENT)], None, 15)
 }

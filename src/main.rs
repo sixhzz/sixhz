@@ -4,6 +4,7 @@
 mod analysis;
 mod app;
 mod blend;
+mod card;
 mod cast;
 mod cast_media;
 // The phone's side of the remote control, and more of the phone below that needs no Android: built
@@ -24,6 +25,7 @@ mod dsd;
 mod eq;
 mod eq_page;
 mod files;
+mod lastfm;
 mod library;
 #[cfg(test)]
 #[path = "../android/src/limits.rs"]
@@ -43,8 +45,10 @@ mod output;
 #[path = "../android/src/outs.rs"]
 mod outs;
 mod pages;
+mod party;
 mod player;
 mod qobuz;
+mod qr;
 mod queue;
 mod recap;
 mod remote;
@@ -55,6 +59,7 @@ mod signal;
 mod sleep;
 mod smart;
 mod smart_page;
+mod social;
 mod sound;
 mod source;
 mod store;
@@ -74,6 +79,7 @@ mod twins_page;
 mod ui_tests;
 mod verify;
 mod vibe;
+mod web;
 mod widgets;
 mod window;
 mod words;

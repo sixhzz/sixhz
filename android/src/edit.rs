@@ -162,7 +162,9 @@ pub fn fits(tracks: &[Arc<Track>]) -> bool {
     let album = |t: &Track| (fold(&t.album), fold(&t.album_artist));
     let of = album(first);
     let one_album = || !first.album.is_empty() && tracks.iter().all(|t| album(t) == of);
-    tracks.iter().all(|t| t.id.path().is_some()) && (tracks.len() == 1 || one_album())
+    // The PC corrects its own files, and their copies follow when they are copied again.
+    let own = |t: &Arc<Track>| t.id.path().is_some() && !crate::downloads::is_copy(t);
+    tracks.iter().all(own) && (tracks.len() == 1 || one_album())
 }
 
 /// What the menu of a track or of an album says.

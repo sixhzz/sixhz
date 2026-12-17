@@ -4,11 +4,12 @@ import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
-import android.app.Service;
 import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
+import android.content.pm.ApplicationInfo;
+import android.content.pm.PackageManager;
 import android.content.pm.ServiceInfo;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
@@ -16,24 +17,44 @@ import android.graphics.drawable.Icon;
 import android.media.AudioAttributes;
 import android.media.AudioFocusRequest;
 import android.media.AudioManager;
+import android.media.MediaDescription;
 import android.media.MediaMetadata;
 import android.media.VolumeProvider;
+import android.media.browse.MediaBrowser;
 import android.media.session.MediaSession;
 import android.media.session.PlaybackState;
 import android.os.Build;
+import android.os.Bundle;
 import android.os.Handler;
-import android.os.IBinder;
 import android.os.Looper;
 import android.os.PowerManager;
 import android.os.Process;
 import android.os.SystemClock;
+import android.service.media.MediaBrowserService;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Set;
 
 /**
  * Keeps the music going with the screen off: a foreground service with a media session, whose
  * notification and lock screen controls send their taps to the player in Rust. It holds the audio
  * focus, so a call or another player pauses the music, and pauses when headphones are unplugged.
+ * Android Auto browses the music through it; car.rs says what there is.
  */
-public class PlaybackService extends Service {
+public class PlaybackService extends MediaBrowserService {
+    /** Who may browse the music, besides the parts of Android itself. */
+    private static final Set<String> CARS = Set.of(
+        "app.sixhz",
+        "com.google.android.projection.gearhead",
+        "com.google.android.googlequicksearchbox",
+        "com.google.android.carassistant",
+        "com.google.android.wearable.app",
+        "com.google.android.autosimulator",
+        "com.android.bluetooth",
+        "com.android.systemui");
+    /** How long the app may take to begin without screens. */
+    private static final long BEGIN = 10 * 1000;
+
     private static final String CHANNEL = "playing";
     private static final int ID = 1;
     /** Paused this long, the notification may be swiped away and the service ends. */
@@ -52,6 +73,12 @@ public class PlaybackService extends Service {
     }
 
     private static Now now;
+    private static final long ACTIONS = PlaybackState.ACTION_PLAY | PlaybackState.ACTION_PAUSE
+        | PlaybackState.ACTION_PLAY_PAUSE | PlaybackState.ACTION_SKIP_TO_NEXT
+        | PlaybackState.ACTION_SKIP_TO_PREVIOUS | PlaybackState.ACTION_SEEK_TO
+        | PlaybackState.ACTION_STOP | PlaybackState.ACTION_PLAY_FROM_MEDIA_ID
+        | PlaybackState.ACTION_PLAY_FROM_SEARCH;
+
     private static PlaybackService running;
     /** The volume of the app, from 0 to 100, while it is the one that counts; otherwise -1. */
     private static int remote = -1;
@@ -69,6 +96,8 @@ public class PlaybackService extends Service {
     private PowerManager.WakeLock awake;
     private boolean listening;
     private final Runnable idle = this::idle;
+    /** Started, and not only bound by a car. */
+    private boolean started;
 
     private final BroadcastReceiver unplugged = new BroadcastReceiver() {
         @Override
@@ -97,6 +126,7 @@ public class PlaybackService extends Service {
             next.cover = now.cover;
         }
         now = next;
+        PlayerWidget.show(context, title, artist, next.cover, playing);
         if (running != null) {
             running.update();
         } else if (playing) {
@@ -139,8 +169,16 @@ public class PlaybackService extends Service {
         }
     }
 
+    static boolean isPlaying() {
+        return now != null && now.playing;
+    }
+
     static void hide() {
         now = null;
+        Context context = Bridge.app;
+        if (context != null) {
+            PlayerWidget.show(context, null, null, null, false);
+        }
         if (running != null) {
             running.end();
         }
@@ -150,6 +188,7 @@ public class PlaybackService extends Service {
     public void onCreate() {
         super.onCreate();
         running = this;
+        Bridge.startBehind(this);
         NotificationManager notes = getSystemService(NotificationManager.class);
         NotificationChannel channel = new NotificationChannel(
             CHANNEL, "Música tocando", NotificationManager.IMPORTANCE_LOW);
@@ -199,7 +238,22 @@ public class PlaybackService extends Service {
             public void onSeekTo(long at) {
                 Bridge.command(Bridge.SEEK, at);
             }
+
+            @Override
+            public void onPlayFromMediaId(String id, Bundle extras) {
+                Bridge.playRow(id, false);
+            }
+
+            @Override
+            public void onPlayFromSearch(String words, Bundle extras) {
+                Bridge.playRow(words == null ? "" : words, true);
+            }
         });
+        setSessionToken(session.getSessionToken());
+        session.setPlaybackState(new PlaybackState.Builder()
+            .setActions(ACTIONS)
+            .setState(PlaybackState.STATE_NONE, 0, 0f)
+            .build());
         Intent open = new Intent(this, MainActivity.class)
             .setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP);
         session.setSessionActivity(PendingIntent.getActivity(
@@ -218,10 +272,68 @@ public class PlaybackService extends Service {
         } else if ("previous".equals(action)) {
             Bridge.command(Bridge.PREVIOUS, 0);
         }
+        started = true;
         // Android ends the app unless this says so at once, whatever plays.
         foreground(notification());
-        update();
+        main.removeCallbacks(idle);
+        if (now == null) {
+            // The app begins without screens, and Rust tells what plays in a moment.
+            main.postDelayed(idle, BEGIN);
+        } else {
+            update();
+        }
         return START_NOT_STICKY;
+    }
+
+    @Override
+    public BrowserRoot onGetRoot(String caller, int uid, Bundle hints) {
+        if (!known(caller, uid)) {
+            return null;
+        }
+        Pictures.lend(this, caller);
+        return new BrowserRoot("/", null);
+    }
+
+    private boolean known(String caller, int uid) {
+        if (uid == Process.myUid() || uid == Process.SYSTEM_UID) {
+            return true;
+        }
+        PackageManager packages = getPackageManager();
+        String[] owned = packages.getPackagesForUid(uid);
+        if (owned == null || !List.of(owned).contains(caller)) {
+            return false;
+        }
+        if (CARS.contains(caller)) {
+            return true;
+        }
+        try {
+            ApplicationInfo info = packages.getApplicationInfo(caller, 0);
+            return (info.flags & ApplicationInfo.FLAG_SYSTEM) != 0;
+        } catch (PackageManager.NameNotFoundException gone) {
+            return false;
+        }
+    }
+
+    @Override
+    public void onLoadChildren(String parent, Result<List<MediaBrowser.MediaItem>> result) {
+        result.detach();
+        new Thread(() -> {
+            String[] rows = Bridge.children(parent);
+            List<MediaBrowser.MediaItem> all = new ArrayList<>();
+            for (int i = 0; rows != null && i + 4 < rows.length; i += 5) {
+                MediaDescription.Builder row = new MediaDescription.Builder()
+                    .setMediaId(rows[i])
+                    .setTitle(rows[i + 1])
+                    .setSubtitle(rows[i + 2]);
+                if (!rows[i + 3].isEmpty()) {
+                    row.setIconUri(Pictures.cover(rows[i + 3]));
+                }
+                all.add(new MediaBrowser.MediaItem(row.build(), rows[i + 4].isEmpty()
+                    ? MediaBrowser.MediaItem.FLAG_PLAYABLE
+                    : MediaBrowser.MediaItem.FLAG_BROWSABLE));
+            }
+            result.sendResult(all);
+        }, "car").start();
     }
 
     private void foreground(Notification notification) {
@@ -253,18 +365,22 @@ public class PlaybackService extends Service {
             data.putBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART, n.cover);
         }
         session.setMetadata(data.build());
-        long actions = PlaybackState.ACTION_PLAY | PlaybackState.ACTION_PAUSE
-            | PlaybackState.ACTION_PLAY_PAUSE | PlaybackState.ACTION_SKIP_TO_NEXT
-            | PlaybackState.ACTION_SKIP_TO_PREVIOUS | PlaybackState.ACTION_SEEK_TO
-            | PlaybackState.ACTION_STOP;
         int state = n.playing ? PlaybackState.STATE_PLAYING : PlaybackState.STATE_PAUSED;
         session.setPlaybackState(new PlaybackState.Builder()
-            .setActions(actions)
+            .setActions(ACTIONS)
             .setState(state, n.position, n.playing ? 1f : 0f, SystemClock.elapsedRealtime())
             .build());
         Notification notification = notification();
         main.removeCallbacks(idle);
         if (n.playing) {
+            if (!started) {
+                // Only bound by a car, which must not be what keeps the music going.
+                try {
+                    startForegroundService(new Intent(this, PlaybackService.class));
+                } catch (RuntimeException refused) {
+                    // It goes on for as long as the car is there.
+                }
+            }
             takeFocus();
             listen(true);
             awake.acquire(6 * 60 * 60 * 1000L);
@@ -280,15 +396,15 @@ public class PlaybackService extends Service {
     }
 
     /** A button of the notification; it also brings back a service that ended while paused. */
-    private PendingIntent tap(String action) {
-        Intent intent = new Intent(this, PlaybackService.class).setAction(action);
-        return PendingIntent.getForegroundService(this, action.hashCode(), intent,
+    static PendingIntent tap(Context context, String action) {
+        Intent intent = new Intent(context, PlaybackService.class).setAction(action);
+        return PendingIntent.getForegroundService(context, action.hashCode(), intent,
             PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
     }
 
     private Notification.Action action(int icon, String label, String name) {
         return new Notification.Action.Builder(
-            Icon.createWithResource(this, icon), label, tap(name)).build();
+            Icon.createWithResource(this, icon), label, tap(this, name)).build();
     }
 
     private Notification notification() {
@@ -371,15 +487,21 @@ public class PlaybackService extends Service {
 
     /** Paused for long: the notification may go, and the service with it. */
     private void idle() {
-        if (now != null && now.playing) {
+        if (now == null) {
+            end();
+            return;
+        }
+        if (now.playing) {
             return;
         }
         stopForeground(STOP_FOREGROUND_DETACH);
+        started = false;
         stopSelf();
     }
 
     private void end() {
         stopForeground(STOP_FOREGROUND_REMOVE);
+        started = false;
         stopSelf();
     }
 
@@ -415,10 +537,5 @@ public class PlaybackService extends Service {
             running = null;
         }
         super.onDestroy();
-    }
-
-    @Override
-    public IBinder onBind(Intent intent) {
-        return null;
     }
 }

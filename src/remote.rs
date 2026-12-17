@@ -20,12 +20,13 @@ use crate::link;
 use crate::onward::AtEnd;
 use crate::pages::note;
 use crate::qobuz::QobuzCovers;
+use crate::qr::Qr;
 use crate::queue::{Entry, Repeat, SavedQueue};
 use crate::source::{LocalFiles, Sources, TrackId};
 use crate::sync::Ask;
 use crate::sync_pc::Reply;
 use crate::widgets::*;
-use eframe::egui::{self, Color32, Context, Rect, RichText, Sense, Ui, Vec2, pos2, vec2};
+use eframe::egui::{self, Context, RichText, Ui};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::hash::{BuildHasher, RandomState};
@@ -379,7 +380,7 @@ struct Colors {
 
 fn colors() -> Colors {
     let t = theme();
-    let hex = |c: Color32| format!("#{:02x}{:02x}{:02x}", c.r(), c.g(), c.b());
+    let hex = |c: egui::Color32| format!("#{:02x}{:02x}{:02x}", c.r(), c.g(), c.b());
     Colors {
         light: t.light,
         bg: hex(t.bg),
@@ -2246,7 +2247,7 @@ fn pick(list: &[Candidate]) -> Option<Ipv4Addr> {
         .map(|c| c.address)
 }
 
-fn lan_address() -> Option<Ipv4Addr> {
+pub(crate) fn lan_address() -> Option<Ipv4Addr> {
     pick(&adapters())
 }
 
@@ -2307,69 +2308,6 @@ pub(crate) fn adapters() -> Vec<Candidate> {
         return found;
     }
     Vec::new()
-}
-
-/// The modules of a QR code, row by row; true is dark.
-struct Qr {
-    width: usize,
-    dark: Vec<bool>,
-}
-
-fn qr(text: &str) -> Option<Qr> {
-    let code = qrcode::QrCode::with_error_correction_level(text, qrcode::EcLevel::M).ok()?;
-    Some(Qr {
-        width: code.width(),
-        dark: code
-            .to_colors()
-            .into_iter()
-            .map(|c| c == qrcode::Color::Dark)
-            .collect(),
-    })
-}
-
-/// Dark on white whatever the theme, with the quiet zone readers need, on whole pixels so every
-/// module is sharp.
-fn paint_qr(ui: &mut Ui, code: &Qr, side: f32) {
-    const QUIET: usize = 4;
-    let modules = code.width + 2 * QUIET;
-    let ppp = ui.ctx().pixels_per_point();
-    let pixels = (side * ppp / modules as f32).floor().max(2.0);
-    let cell = pixels / ppp;
-    let (rect, response) =
-        ui.allocate_exact_size(Vec2::splat(cell * modules as f32), Sense::hover());
-    response.widget_info(|| {
-        egui::WidgetInfo::labeled(
-            egui::Role::Image,
-            true,
-            "Código para abrir o controle no celular",
-        )
-    });
-    let snap = |v: f32| (v * ppp).round() / ppp;
-    let origin = pos2(snap(rect.left()), snap(rect.top()));
-    let painter = ui.painter();
-    painter.rect_filled(
-        Rect::from_min_size(origin, rect.size()),
-        6.0,
-        Color32::WHITE,
-    );
-    let ink = Color32::from_rgb(0x11, 0x11, 0x11);
-    for (y, row) in code.dark.chunks(code.width).enumerate() {
-        let mut x = 0;
-        while x < row.len() {
-            if !row[x] {
-                x += 1;
-                continue;
-            }
-            // One shape for each run of dark modules, so no seams show between them.
-            let start = x;
-            while x < row.len() && row[x] {
-                x += 1;
-            }
-            let min = origin + vec2((start + QUIET) as f32, (y + QUIET) as f32) * cell;
-            let size = vec2((x - start) as f32, 1.0) * cell;
-            painter.rect_filled(Rect::from_min_size(min, size), 0.0, ink);
-        }
-    }
 }
 
 enum Status {
@@ -2499,11 +2437,11 @@ fn listening_here(app: &mut App, ui: &mut Ui) {
 fn ready(app: &mut App, ui: &mut Ui, address: String, devices: usize) {
     let link = format!("{address}/?k={}", app.settings.remote.key);
     if app.remote.code.as_ref().is_none_or(|c| c.0 != link) {
-        app.remote.code = qr(&link).map(|code| (link.clone(), code));
+        app.remote.code = crate::qr::make(&link).map(|code| (link.clone(), code));
     }
     ui.horizontal_top(|ui| {
         if let Some((_, code)) = &app.remote.code {
-            paint_qr(ui, code, 176.0);
+            crate::qr::paint(ui, code, 176.0, "Código para abrir o controle no celular");
             ui.add_space(18.0);
         }
         // Text in a row does not wrap by itself: it is given the room beside the code.
@@ -2754,7 +2692,7 @@ mod tests {
     #[test]
     fn the_code_has_the_size_and_the_corner_marks_of_a_qr_code() {
         let link = format!("http://192.168.100.200:6619/?k={KEY}");
-        let code = qr(&link).unwrap();
+        let code = crate::qr::make(&link).unwrap();
         // The longest link, 63 characters at level M: the digits of the address are packed
         // tighter than bytes, so it fits version 4, 17 + 4 × 4 modules.
         assert_eq!(code.width, 33);
@@ -4033,11 +3971,11 @@ mod ui_tests {
 
     /// The section is the last of the page, below the fold in a small window.
     fn scroll_to_end(h: &mut Harness<'static, App>) {
-        h.event(egui::Event::PointerMoved(pos2(600.0, 300.0)));
+        h.event(egui::Event::PointerMoved(egui::pos2(600.0, 300.0)));
         for _ in 0..10 {
             h.event(egui::Event::MouseWheel {
                 unit: egui::MouseWheelUnit::Point,
-                delta: vec2(0.0, -400.0),
+                delta: egui::vec2(0.0, -400.0),
                 phase: egui::TouchPhase::Move,
                 source: egui::MouseWheelSource::Unknown,
                 modifiers: Default::default(),

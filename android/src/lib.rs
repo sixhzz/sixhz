@@ -10,9 +10,13 @@
 #[path = "../../src/analysis.rs"]
 pub mod analysis;
 pub mod app;
+pub mod behind;
 #[path = "../../src/blend.rs"]
 pub mod blend;
 pub mod bridge;
+pub mod car;
+#[path = "../../src/card.rs"]
+pub mod card;
 pub mod cast;
 #[path = "../../src/client.rs"]
 pub mod client;
@@ -23,6 +27,8 @@ pub mod covers;
 pub mod crossfeed;
 #[path = "../../src/decode.rs"]
 pub mod decode;
+pub mod downloads;
+pub mod downloads_page;
 #[path = "../../src/dr.rs"]
 pub mod dr;
 #[path = "../../src/dsd.rs"]
@@ -34,6 +40,8 @@ pub mod eq;
 pub mod files;
 pub mod folders;
 pub mod icons;
+#[path = "../../src/lastfm.rs"]
+pub mod lastfm;
 #[path = "../../src/library.rs"]
 pub mod library;
 pub mod limits;
@@ -56,9 +64,13 @@ pub mod onward;
 pub mod output;
 pub mod outs;
 pub mod pages;
+#[path = "../../src/party.rs"]
+pub mod party;
 pub mod pc;
 #[path = "../../src/player.rs"]
 pub mod player;
+#[path = "../../src/qr.rs"]
+pub mod qr;
 #[path = "../../src/queue.rs"]
 pub mod queue;
 pub mod recap;
@@ -72,6 +84,7 @@ pub mod signal;
 pub mod sleep;
 #[path = "../../src/smart.rs"]
 pub mod smart;
+pub mod social;
 pub mod som;
 #[path = "../../src/sound.rs"]
 pub mod sound;
@@ -97,7 +110,7 @@ pub mod words;
 
 use android_activity::AndroidApp;
 use eframe::{EframeWinitApplication, UserEvent};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Once;
 use winit::application::ApplicationHandler;
 use winit::event::{DeviceEvent, DeviceId, StartCause, WindowEvent};
@@ -110,15 +123,21 @@ use winit::window::WindowId;
 /// does not stop when the app leaves the recent apps.
 #[unsafe(no_mangle)]
 fn android_main(android: AndroidApp) {
-    static LOG: Once = Once::new();
     let dir = android
         .internal_data_path()
         .unwrap_or_else(|| "/data/local/tmp/sixhz".into());
-    LOG.call_once(|| log::start(dir.clone()));
+    start_log(&dir);
+    behind::screens(true);
     if let Err(e) = screens(android, dir) {
         log::write(&format!("could not open the window: {e}"));
     }
     bridge::screens_gone();
+    behind::screens(false);
+}
+
+pub fn start_log(dir: &Path) {
+    static LOG: Once = Once::new();
+    LOG.call_once(|| log::start(dir.to_path_buf()));
 }
 
 fn screens(android: AndroidApp, dir: PathBuf) -> Result<(), winit::error::EventLoopError> {

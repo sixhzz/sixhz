@@ -2,6 +2,7 @@
 
 use crate::client::PcFiles;
 use crate::codec::{self, Codec};
+use crate::downloads::Downloads;
 use crate::outs::{self, Out};
 use crate::player::Player;
 use crate::queue::SavedQueue;
@@ -177,12 +178,49 @@ pub fn on_shown(tell: impl Fn(bool) + Send + 'static) {
 
 pub fn home() {}
 
+/// The folder that Android gives the app, for the tests that copy music.
+pub static OWN: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+/// The orders of a widget or a car begin now.
+pub fn begun() {}
+
+pub fn own_folder() -> Option<PathBuf> {
+    OWN.lock().unwrap().clone()
+}
+
+pub fn downloading(_: Option<(&str, usize, usize)>) {}
+
+pub fn repaint() {}
+
+/// What was copied on the phone.
+pub static COPIED: Mutex<Option<String>> = Mutex::new(None);
+/// The pages opened in the browser, and the pictures shared.
+pub static OPENED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+pub static SHARED: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
+
+pub fn clipboard() -> Option<String> {
+    COPIED.lock().unwrap().clone()
+}
+
+pub fn wifi_address() -> Option<String> {
+    Some("127.0.0.1".into())
+}
+
+pub fn open_url(address: &str) {
+    OPENED.lock().unwrap().push(address.into());
+}
+
+pub fn share(png: &[u8]) {
+    SHARED.lock().unwrap().push(png.to_vec());
+}
+
 pub fn stop_at(_: Option<Instant>) {}
 
 pub struct Kept {
     pub player: Arc<Player>,
     pub sources: Sources,
     pub pc_files: PcFiles,
+    pub downloads: Arc<Downloads>,
     pub sleep: Sleep,
 }
 
@@ -199,4 +237,6 @@ pub fn take_stopped() -> bool {
     false
 }
 
-pub fn keep(_: Arc<Player>, _: (Sources, PcFiles), _: PathBuf, _: SavedQueue, _: &Context) {}
+type Read = (Sources, PcFiles, Arc<Downloads>);
+
+pub fn keep(_: Arc<Player>, _: Read, _: PathBuf, _: SavedQueue, _: &Context) {}

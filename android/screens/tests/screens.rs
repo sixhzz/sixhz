@@ -3,7 +3,7 @@
 
 use eframe::egui::{Event, Pos2, Rect, pos2, vec2};
 use egui_kittest::{Harness, kittest::NodeT, kittest::Queryable};
-use sixhz_screens::app::{App, Sheet, Tab};
+use sixhz_screens::app::{App, Page, Sheet, Shelf, Tab};
 use sixhz_screens::bridge::{self, Profile};
 use sixhz_screens::client::Pc;
 use sixhz_screens::edit;
@@ -629,6 +629,27 @@ fn answer(
     let line = head.lines().next().unwrap_or_default().to_string();
     let path = line.split(' ').nth(1).unwrap_or_default().to_string();
     let method = line.split(' ').next().unwrap_or_default().to_string();
+    if path.starts_with(link::FILE) {
+        asked.lock().unwrap().push(format!("{method} {path}"));
+        // Each is a second of its own silence. The last one is gone.
+        if path.ends_with(&token(9)) {
+            let _ = write!(stream, "HTTP/1.1 404 X\r\nContent-Length: 0\r\n\r\n");
+            return;
+        }
+        let file = wav(&[0; 48_000], 48_000);
+        let from = (head.split("Range: bytes=").nth(1))
+            .and_then(|r| r.split('-').next()?.parse::<usize>().ok())
+            .unwrap();
+        let _ = write!(
+            stream,
+            "HTTP/1.1 206 X\r\nContent-Length: {}\r\nContent-Range: bytes {from}-{}/{}\r\n\r\n",
+            file.len() - from,
+            file.len() - 1,
+            file.len()
+        );
+        let _ = stream.write_all(&file[from..]);
+        return;
+    }
     let (status, body) = match (method.as_str(), path.split('?').next().unwrap_or_default()) {
         ("GET", link::STATE) => {
             if path.contains("v=1") {
@@ -683,6 +704,56 @@ fn answer(
         "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
+}
+
+#[test]
+fn music_of_the_pc_is_copied_to_the_phone_and_plays_without_it() {
+    for (name, size) in [("copies-small", [320.0, 568.0]), ("copies", [360.0, 740.0])] {
+        let own = std::env::temp_dir().join(format!("sixhz-own-{name}"));
+        let _ = std::fs::remove_dir_all(&own);
+        let pc = fake_pc(true);
+        let settings = paired(&pc);
+        *bridge::OWN.lock().unwrap() = Some(own.clone());
+        let mut p = open(name, size, 0, settings);
+        *bridge::OWN.lock().unwrap() = None;
+        p.app().tab = Tab::Pc;
+        let lib = p.app().pc_lib.clone();
+        let album = &lib.albums[0];
+        p.app().pages = vec![Page::Album(Shelf::Pc, 0)];
+        p.settle();
+        p.look("1-album");
+        let tracks = album.tracks.clone();
+        assert_eq!(p.app().only_on_pc(&tracks).len(), tracks.len());
+        p.app().download(&tracks);
+        p.until("the copies", |a| !a.downloads.working());
+        p.until("the library", |a| !a.lib.tracks.is_empty() && !a.scanning());
+        let gone = tracks.iter().filter(|t| t.id.as_str().ends_with(&token(9)));
+        let here = tracks.len() - gone.count();
+        assert_eq!(p.app().downloads.size().0, here);
+        p.look("2-album-here");
+
+        // The same track now comes from the phone, with no word to the PC.
+        let before = pc.asked.lock().unwrap().len();
+        let copy = p.app().downloads.token_of(&tracks[0].id).unwrap();
+        assert!(tracks[0].id.as_str().ends_with(&copy));
+        assert!(p.app().has_copy(&tracks[0]));
+        assert!(
+            pc.asked.lock().unwrap()[before..]
+                .iter()
+                .all(|a| !a.contains(link::FILE))
+        );
+
+        p.app().pages.clear();
+        p.app().tab = Tab::Settings;
+        p.settle();
+        p.h.get_by_label("Apagar as baixadas").scroll_to_me();
+        p.look("3-settings");
+        p.tap("Apagar as baixadas");
+        p.tap("Apagar todas");
+        assert_eq!(p.app().downloads.size(), (0, 0));
+        let left = walkdir(&own.join("Baixadas do PC"));
+        assert!(left.is_empty(), "{left:?}");
+    }
 }
 
 fn body_length(head: &str) -> usize {
@@ -1172,4 +1243,43 @@ fn the_codec_is_shown_only_for_bluetooth_and_asked_for_on_a_tap() {
     // Nothing plays here, so the path has no stages yet: the words are tested in `codec.rs`.
     set("");
     bridge::ROUTED.store(2, SeqCst);
+}
+
+#[test]
+fn lastfm_the_shared_queue_and_the_card() {
+    for (name, size) in [("social-small", [320.0, 568.0]), ("social", [360.0, 740.0])] {
+        let mut p = open(name, size, 60, Settings::default());
+        p.app().tab = Tab::Settings;
+        p.settle();
+        p.h.get_by_label("Fila compartilhada").scroll_to_me();
+        p.look("1-settings");
+        p.tap("Last.fm");
+        *bridge::COPIED.lock().unwrap() = Some(format!(" {}\n", "ab".repeat(16)));
+        p.tap("Colar API key");
+        p.tap("Colar Shared secret");
+        p.look("2-lastfm");
+        p.tap("Criar minha chave");
+        let opened = bridge::OPENED.lock().unwrap().last().cloned();
+        assert_eq!(opened.as_deref(), Some(sixhz_screens::lastfm::NEW_KEY));
+
+        p.show(&[Sheet::Queue]);
+        p.look("3-queue");
+        p.tap("Fila compartilhada");
+        p.tap("Ligar a fila compartilhada");
+        p.look("4-party");
+        p.tap("Desligar");
+
+        p.show(&[Sheet::Player]);
+        p.look("5-player");
+        let before = bridge::SHARED.lock().unwrap().len();
+        p.tap("Card para compartilhar");
+        let start = Instant::now();
+        while bridge::SHARED.lock().unwrap().len() == before {
+            assert!(start.elapsed() < Duration::from_secs(60), "no card");
+            std::thread::sleep(Duration::from_millis(50));
+            p.h.step();
+        }
+        let cards = bridge::SHARED.lock().unwrap();
+        assert!(cards[before].starts_with(b"\x89PNG"));
+    }
 }

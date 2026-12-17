@@ -265,6 +265,11 @@ impl Lists {
         &self.state.playlists
     }
 
+    /// Goes up when a list, or a file of one, changes.
+    pub fn version(&self) -> u64 {
+        self.version
+    }
+
     pub fn favorites(&self) -> &[Song] {
         &self.state.favorites
     }
@@ -314,6 +319,11 @@ impl Lists {
             here().or_else(there)
         };
         found.cloned()
+    }
+
+    /// The phone has a file of its own with the song of this track.
+    pub fn has(&self, track: &Track) -> bool {
+        self.own.find(&song_of(track)).is_some()
     }
 
     /// Looks for the files again after a change.

@@ -2238,3 +2238,38 @@ fn the_basic_mode_shows_the_essential_and_keeps_every_setting() {
     assert!(h.query_by_label("Mesma vibe").is_some());
     measured(&mut h);
 }
+
+#[test]
+#[ignore = "needs a sound device and SIXHZ_DEMO"]
+fn sharing_the_queue_a_card_and_lastfm() {
+    let mut h = open("social", false);
+    let ctx = h.ctx.clone();
+    let tracks = h.state().lib.albums[0].tracks.clone();
+    act(&mut h, Action::PlayInOrder(tracks.clone(), 0));
+    h.state_mut().player.pause();
+    act(&mut h, Action::Card(tracks[0].clone()));
+    let start = Instant::now();
+    while !shown(&h, "Salvar imagem") {
+        assert!(start.elapsed() < Duration::from_secs(60), "no card");
+        std::thread::sleep(Duration::from_millis(50));
+        h.step();
+    }
+    shot(&mut h, "95-card");
+    h.key_press(Key::Escape);
+    settle(&mut h);
+    assert!(!shown(&h, "Salvar imagem"));
+
+    h.state_mut().start_lastfm(&ctx, None);
+    h.state_mut().set_party(&ctx, true);
+    open_settings(&mut h);
+    h.get_by_label("Shared secret").scroll_to_me();
+    shot(&mut h, "96-lastfm");
+    h.get_by_label("Copiar o link").scroll_to_me();
+    shot(&mut h, "97-party");
+    act(&mut h, Action::Go(View::Home));
+    click(&mut h, "Fila");
+    click(&mut h, "Fila compartilhada");
+    shot(&mut h, "98-party-queue");
+    act(&mut h, Action::SetBasic(true));
+    assert!(!shown(&h, "Fila compartilhada") && !shown(&h, "Last.fm"));
+}

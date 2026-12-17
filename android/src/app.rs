@@ -7,6 +7,8 @@
 use crate::bridge::{self, Kept, Permission};
 use crate::client::{self, Pc, PcFiles};
 use crate::covers::Covers;
+use crate::downloads::{self, Downloads};
+use crate::downloads_page::Copies;
 use crate::edit::Edit;
 use crate::eq::Equalizer;
 use crate::folders::Folders;
@@ -115,6 +117,9 @@ pub enum Sheet {
     Lyrics,
     /// The tags of a track or of an album.
     Edit,
+    LastFm,
+    /// The shared queue.
+    Party,
 }
 
 /// Which field the keypad of the PC page types into.
@@ -166,7 +171,13 @@ pub struct App {
     /// The impulse of the room correction, once it was needed.
     impulse: Option<Arc<crate::room::Impulse>>,
     pc_files: PcFiles,
+    pub downloads: Arc<Downloads>,
+    pub copies: Copies,
+    /// What the car was last told of.
+    pub car: crate::car::Told,
     covers: Covers,
+    sources: Sources,
+    pub social: crate::social::Social,
     levels: Levels,
     levels_sent: u64,
     scan: Option<Receiver<ScanEvent>>,
@@ -218,7 +229,7 @@ fn now() -> u64 {
 const NARROWEST: f32 = 300.0;
 
 /// One of `n`, for the first track when they are shuffled.
-fn any_of(n: usize) -> usize {
+pub fn any_of(n: usize) -> usize {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.subsec_nanos() as usize);
@@ -247,12 +258,17 @@ pub fn look(ctx: &Context) {
 
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, dir: PathBuf) -> App {
-        let ctx = &cc.egui_ctx;
+        install_fonts(&cc.egui_ctx);
+        let app = App::start(&cc.egui_ctx, dir);
+        look(&cc.egui_ctx);
+        app
+    }
+
+    /// Everything but the looks: see also `behind.rs`.
+    pub fn start(ctx: &Context, dir: PathBuf) -> App {
         let mut store = Store::open(dir);
         let settings = store.settings();
         crate::theme::choose(&settings.theme);
-        install_fonts(ctx);
-        look(ctx);
         // The music may have gone on without screens: then these take up the player it plays on.
         let kept = bridge::kept(ctx);
         let fresh = kept.is_none();
@@ -260,12 +276,16 @@ impl App {
             player,
             sources,
             pc_files,
+            downloads,
             sleep,
         } = kept.unwrap_or_else(|| {
             usb::start(store.dir());
             let pc_files = PcFiles::default();
             let sources = Sources::new(vec![Box::new(LocalFiles), Box::new(pc_files.clone())]);
+            *pc_files.0.write().unwrap_or_else(|e| e.into_inner()) = settings.pc.clone();
+            let own = bridge::own_folder().unwrap_or_else(|| store.dir().join("music"));
             Kept {
+                downloads: Downloads::open(&own, store.dir(), pc_files.clone()),
                 player: Arc::new(Player::new(sources.clone())),
                 sources,
                 pc_files,
@@ -291,7 +311,7 @@ impl App {
             });
         }
         let held = player.entries().is_empty() && !saved.tracks.is_empty();
-        let files = (sources.clone(), pc_files.clone());
+        let files = (sources.clone(), pc_files.clone(), downloads.clone());
         bridge::keep(player.clone(), files, data, saved, ctx);
         let out = Outputs {
             // Telling the player again would make it start over.
@@ -315,7 +335,12 @@ impl App {
             guide: Default::default(),
             impulse: None,
             pc_files,
-            covers: Covers::new(ctx, sources),
+            downloads,
+            copies: Copies::default(),
+            car: Default::default(),
+            covers: Covers::new(ctx, sources.clone()),
+            sources,
+            social: Default::default(),
             levels: Levels::new((work, measures.loudness)),
             levels_sent: 0,
             scan: None,
@@ -349,6 +374,9 @@ impl App {
         app.follow_outputs();
         app.follow_pc(ctx);
         app.start_scan();
+        crate::social::start(&app.data_dir(), !app.settings.basic);
+        // Not before: the sound must go where the listener chose, as loud as they chose.
+        bridge::begun();
         app
     }
 
@@ -378,15 +406,20 @@ impl App {
             self.scan_again = true;
             return;
         }
-        if !bridge::has(Permission::Music) {
+        let mut folders = vec![self.downloads.dir().to_path_buf()];
+        if bridge::has(Permission::Music) {
+            folders.extend(bridge::music_folders());
+        } else if !self.lib.tracks.iter().all(|t| downloads::is_copy(t)) {
+            // Without the permission the others would be taken for deleted.
             return;
         }
+        folders.retain(|f| f.is_dir());
         self.scan_again = false;
         let (tx, rx) = mpsc::channel();
         let known = self.lib.files();
         self.scanned = 0;
         self.scan = Some(rx);
-        std::thread::spawn(move || library::scan(&bridge::music_folders(), known, now(), &tx));
+        std::thread::spawn(move || library::scan(&folders, known, now(), &tx));
     }
 
     fn finish_scan(&mut self, tracks: Vec<Track>) {
@@ -422,6 +455,11 @@ impl App {
         if self.scan_again {
             self.start_scan();
         }
+    }
+
+    /// Where the music and its covers come from, for other threads.
+    pub fn sources(&self) -> Sources {
+        self.sources.clone()
     }
 
     pub fn data_dir(&self) -> PathBuf {
@@ -511,6 +549,7 @@ impl App {
             self.twins = Twins::default();
         }
         self.changed();
+        self.share_in_mode(basic);
         self.player.readout().turn_off(basic);
         self.player.set_equalizer(self.equalizer());
         self.apply_crossfade();
@@ -683,7 +722,9 @@ impl App {
 
     /// Closes the sheet in front.
     pub fn close(&mut self) {
-        if let Some(Sheet::Name | Sheet::ListName(_) | Sheet::Edit) = self.sheets.pop() {
+        if let Some(Sheet::Name | Sheet::ListName(_) | Sheet::Edit | Sheet::LastFm) =
+            self.sheets.pop()
+        {
             bridge::keyboard(false);
         }
     }
@@ -849,6 +890,7 @@ impl App {
     /// Forgets the PC and its library. Its tracks leave the queue.
     pub fn forget_pc(&mut self) {
         self.settings.pc = None;
+        self.downloads.cancel();
         *self.pc_files.0.write().unwrap_or_else(|e| e.into_inner()) = None;
         self.pc_lib = Arc::new(Library::default());
         let _ = self.store.save_pc_tracks(&[]);
@@ -881,6 +923,7 @@ impl App {
                     self.link.pairing = None;
                     *self.pc_files.0.write().unwrap_or_else(|e| e.into_inner()) = Some(pc.clone());
                     self.settings.pc = Some(pc);
+                    self.downloads.go_on();
                     self.link.code.clear();
                     self.follow_pc(ctx);
                     self.changed();
@@ -952,7 +995,7 @@ impl App {
     }
 
     /// Everything that happens on each frame.
-    fn tick(&mut self, ctx: &Context) {
+    pub fn tick(&mut self, ctx: &Context) {
         if let Some(rx) = &self.scan {
             let mut done = None;
             let ended = loop {
@@ -987,6 +1030,9 @@ impl App {
         self.follow_profile();
         self.tick_pc(ctx);
         self.tick_lists(ctx);
+        self.tick_downloads(ctx);
+        self.tick_car();
+        self.tick_social();
         self.tick_edit(ctx);
         self.tick_twins();
         if self.link.finding.is_some() || self.link.pairing.is_some() || self.link.loading.is_some()

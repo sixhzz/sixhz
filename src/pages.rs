@@ -1245,6 +1245,9 @@ impl App {
             if known && ui.button("Detalhes do arquivo").clicked() {
                 chosen = Some(Action::Details(track.clone()));
             }
+            if !self.settings.basic && ui.button("Card para compartilhar").clicked() {
+                chosen = Some(Action::Card(track.clone()));
+            }
         }
         if let Some((playlist, shown)) = place {
             ui.separator();
@@ -1690,6 +1693,8 @@ impl App {
                 });
                 if !basic {
                     crate::discord::settings(self, ui);
+                    crate::social::lastfm_settings(self, ui);
+                    crate::social::party_settings(self, ui);
                 }
                 crate::remote::settings(self, ui);
 

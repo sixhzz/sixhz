@@ -102,6 +102,8 @@ fn list_menu(app: &mut App, ui: &mut Ui, list: Listed) {
         let tracks = app.lists.shown(list, on_pc).here();
         app.add(tracks, false);
     }
+    let here = app.lists.shown(list, on_pc).here();
+    crate::downloads_page::menu(app, ui, &here);
     if let Listed::Smart(rule) = list
         && ui.button("Salvar como playlist").clicked()
     {
@@ -185,6 +187,9 @@ pub fn page(app: &mut App, ui: &mut Ui, list: Listed) {
     }
     if let Some(how) = play_all(ui, "Tocar tudo") {
         app.play_all(here.clone(), how);
+    }
+    if !app.only_on_pc(&here).is_empty() {
+        crate::downloads_page::button(app, ui, &here);
     }
     ui.add_space(4.0);
     // Let go anywhere, also when the row it began in is no longer drawn.
