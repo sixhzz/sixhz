@@ -492,7 +492,13 @@ pub mod tests {
     /// A path in a folder of this test run. It is deleted when the test that asked for it ends.
     pub fn temp(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("sixhz-test-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        // Another test may be taking the empty folder away at this moment.
+        for _ in 0..100 {
+            if std::fs::create_dir_all(&dir).is_ok() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
         let path = dir.join(name);
         MADE.with_borrow_mut(|made| {
             if !made.0.contains(&path) {
