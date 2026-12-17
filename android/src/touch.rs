@@ -132,7 +132,7 @@ pub fn chip(ui: &mut Ui, text: &str, chosen: bool) -> Response {
         .painter()
         .layout_no_wrap(text.into(), body(15.0), Color32::PLACEHOLDER);
     // The finger gets the full height; the chip looks smaller.
-    let size = vec2(galley.size().x + 28.0, TOUCH);
+    let size = vec2((galley.size().x + 28.0).max(TOUCH), TOUCH);
     let (place, response) = ui.allocate_exact_size(size, Sense::click());
     let rect = Rect::from_center_size(place.center(), vec2(size.x, 38.0));
     let (fill, ink) = if chosen {

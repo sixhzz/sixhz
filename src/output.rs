@@ -7,6 +7,7 @@
 
 use crate::crossfeed::Crossfeed;
 use crate::decode::PcmFormat;
+use crate::dsd::{self, Way};
 use crate::eq::{Equalizer, Processor};
 use crate::meter::Probe;
 use crate::player::{Chunk, Control, Shared, Status};
@@ -81,6 +82,8 @@ pub struct SignalPath {
     /// Bits and rate handed to the device (exclusive) or to the Windows mixer (shared).
     pub out_bits: u32,
     pub out_rate: u32,
+    /// Fewer than those of the file when the device does not take them all.
+    pub out_channels: u16,
     /// Why exclusive mode was asked for and not used, or the chosen output on Android.
     pub fallback: Option<String>,
 }
@@ -91,8 +94,15 @@ impl SignalPath {
     pub fn bit_perfect(&self, untouched: bool) -> bool {
         self.exclusive
             && untouched
+            && self.source.dsd != Some(Way::Pcm)
+            && !self.folded()
             && self.out_rate == self.source.rate
             && self.source.bits.is_some_and(|b| b <= self.out_bits)
+    }
+
+    /// True when channels were mixed together for a device that has fewer of them.
+    pub fn folded(&self) -> bool {
+        self.out_channels < self.source.channels
     }
 
     /// True when the player changes the rate for a device that does not take the file's own.
@@ -134,11 +144,17 @@ pub struct Chain {
     pub cast: Option<String>,
     /// The codec of Bluetooth headphones, when it is known.
     pub wireless: Option<String>,
+    /// What else changes the sound, each with its name and what it does.
+    pub extras: Vec<(&'static str, String)>,
 }
 
 impl Chain {
     fn changes(&self) -> bool {
-        self.gain != 1.0 || self.equalized || self.crossfeed.is_on() || self.replay_gain.is_some()
+        self.gain != 1.0
+            || self.equalized
+            || self.crossfeed.is_on()
+            || self.replay_gain.is_some()
+            || !self.extras.is_empty()
     }
 }
 
@@ -162,9 +178,27 @@ pub fn stages(path: Option<&SignalPath>, chain: &Chain) -> Vec<Stage> {
     let Some(path) = path else {
         return all;
     };
+    all.extend(path.source.dsd.map(|way| match way {
+        Way::Pcm => {
+            let text = format!("Convertido para PCM em {} kHz", khz(path.source.rate));
+            stage("DSD", text, Tone::Changed)
+        }
+        Way::Dop => stage("DSD", "Levado sem mudança, em DoP".into(), Tone::Untouched),
+        Way::Native => stage("DSD", "Nativo, sem mudança".into(), Tone::Untouched),
+    }));
+    if path.folded() {
+        let text = format!(
+            "{} canais misturados em {}",
+            path.source.channels, path.out_channels
+        );
+        all.push(stage("Canais", text, Tone::Changed));
+    }
     if path.resampled() {
         let text = format!("{} → {} kHz", khz(path.source.rate), khz(path.out_rate));
         all.push(stage("Reamostragem", text, Tone::Changed));
+    }
+    for (name, text) in &chain.extras {
+        all.push(stage(name, text.clone(), Tone::Changed));
     }
     if chain.equalized {
         let text = "Ligado, muda o som do arquivo".to_string();
@@ -191,12 +225,15 @@ pub fn stages(path: Option<&SignalPath>, chain: &Chain) -> Vec<Stage> {
     };
     all.push(device);
     let perfect = path.bit_perfect(!chain.changes());
-    let output = format!(
-        "{}: {} bits / {} kHz",
-        path.device,
-        path.out_bits,
-        khz(path.out_rate)
-    );
+    let output = match dsd::raw_rate(path.source) {
+        Some(rate) => format!("{}: {}", path.device, dsd::name(rate)),
+        None => format!(
+            "{}: {} bits / {} kHz",
+            path.device,
+            path.out_bits,
+            khz(path.out_rate)
+        ),
+    };
     let tone = if perfect {
         Tone::Untouched
     } else {
@@ -213,12 +250,12 @@ pub fn stages(path: Option<&SignalPath>, chain: &Chain) -> Vec<Stage> {
 /// Rounding to fewer bits with dither, or a wider container. Mirrors [`Converter::push`]; the
 /// shared mode gets floats, so nothing is rounded there.
 fn bits_stage(path: &SignalPath, chain: &Chain) -> Option<Stage> {
-    if !path.exclusive {
+    if !path.exclusive || path.source.is_raw() {
         return None;
     }
     let bits = path.source.bits.unwrap_or(24);
     let name = "Conversão de bits";
-    let changed = chain.changes() || path.resampled();
+    let changed = chain.changes() || path.resampled() || path.folded();
     if path.out_bits < 32 && (changed || bits > path.out_bits) {
         let text = format!("Dither TPDF para {} bits", path.out_bits);
         return Some(Stage {
@@ -499,11 +536,93 @@ struct Converter {
     rng: u32,
     /// Each sample goes out this many times: twice for a mono file on a stereo-only device.
     copies: usize,
+    /// For a file with more channels than the device has.
+    fold: Option<Fold>,
     /// Measures each sample as it goes out.
     probe: Probe,
 }
 
+/// Mixes many channels into two, as loud as fits: never louder than the file, and never cut.
+struct Fold {
+    /// What each channel gives to the left and to the right.
+    parts: Vec<[f64; 2]>,
+    out: Vec<i32>,
+}
+
+impl Fold {
+    /// The channels in the order of WAV and FLAC files. The one for the subwoofer is left out, as
+    /// is usual: small speakers and headphones only suffer from it.
+    fn new(channels: u16) -> Fold {
+        const LOW: f64 = std::f64::consts::FRAC_1_SQRT_2;
+        let (left, right, both) = ([1.0, 0.0], [0.0, 1.0], [LOW, LOW]);
+        let (back_left, back_right) = ([LOW, 0.0], [0.0, LOW]);
+        let none = [0.0, 0.0];
+        let mut parts = match channels {
+            3 => vec![left, right, both],
+            4 => vec![left, right, back_left, back_right],
+            5 => vec![left, right, both, back_left, back_right],
+            6 => vec![left, right, both, none, back_left, back_right],
+            7 => vec![left, right, both, none, [0.5, 0.5], back_left, back_right],
+            _ => {
+                let (bl, br) = (back_left, back_right);
+                let mut all = vec![left, right, both, none, bl, br, bl, br];
+                all.resize(channels.into(), none);
+                all
+            }
+        };
+        let most = (0..2)
+            .map(|side| parts.iter().map(|p| p[side]).sum::<f64>())
+            .fold(1.0, f64::max);
+        parts.iter_mut().flatten().for_each(|p| *p /= most);
+        Fold {
+            parts,
+            out: Vec::new(),
+        }
+    }
+
+    fn run(&mut self, samples: &[i32]) {
+        self.out.clear();
+        for frame in samples.chunks_exact(self.parts.len()) {
+            let mut sums = [0.0; 2];
+            for (&s, part) in frame.iter().zip(&self.parts) {
+                sums[0] += f64::from(s) * part[0];
+                sums[1] += f64::from(s) * part[1];
+            }
+            self.out.extend(sums.map(|s| s.round() as i32));
+        }
+    }
+}
+
 impl Converter {
+    /// For samples as `format` says, on a device with `channels` channels that plays at `rate`.
+    #[cfg(any(windows, target_os = "android"))]
+    fn new(layout: Layout, format: PcmFormat, rate: u32, channels: u16) -> Converter {
+        let fold = (channels < format.channels).then(|| Fold::new(format.channels));
+        let heard = format.channels.min(channels);
+        Converter {
+            layout,
+            source_bits: format.bits.unwrap_or(24),
+            equalized: false,
+            rng: 0x9E37_79B9,
+            copies: usize::from(channels / heard.max(1)),
+            fold,
+            probe: Probe::new(rate, heard),
+        }
+    }
+
+    /// DSD goes out as it came. It is no wave that the meters could show.
+    fn raw(&self, samples: &[i32], way: Way, out: &mut Vec<u8>) {
+        let skip = 4 - self.layout.bytes();
+        for s in samples {
+            if way == Way::Native {
+                // The first bit in time is in the first byte.
+                out.extend_from_slice(&s.to_be_bytes());
+            } else {
+                out.extend_from_slice(&s.to_le_bytes()[skip..]);
+            }
+        }
+    }
+
     fn noise(&mut self) -> i64 {
         self.rng ^= self.rng << 13;
         self.rng ^= self.rng >> 17;
@@ -585,10 +704,19 @@ fn render(
     out: &mut Vec<u8>,
 ) {
     let idle = equalizer.is_idle();
+    let mut fold = converter.fold.take();
     // Changed samples use all 32 bits: dither on the way to fewer.
-    converter.equalized = resampled || !idle;
+    converter.equalized = resampled || !idle || fold.is_some();
+    let (part, channels) = match &mut fold {
+        Some(fold) => {
+            fold.run(part);
+            (&fold.out[..], 2)
+        }
+        None => (part, channels),
+    };
     let part = if idle { part } else { equalizer.process(part) };
     converter.write(part, channels, level, out);
+    converter.fold = fold;
 }
 
 struct Stream {
@@ -608,7 +736,26 @@ struct Stream {
 
 impl Stream {
     fn frame_bytes(&self) -> usize {
-        self.converter.layout.bytes() * self.format.channels as usize * self.converter.copies
+        self.converter.layout.bytes() * self.channels() * self.converter.copies
+    }
+
+    /// The channels that the sound has after the ones too many were mixed in.
+    fn channels(&self) -> usize {
+        match &self.converter.fold {
+            Some(_) => 2,
+            None => self.format.channels.into(),
+        }
+    }
+
+    /// `frames` frames of silence for the device, which for DSD is a pattern and not zeros.
+    fn silence(&self, frames: usize, out: &mut Vec<u8>) {
+        let way = self.format.dsd.filter(|_| self.format.is_raw());
+        let Some(way) = way else {
+            return out.resize(out.len() + frames * self.frame_bytes(), 0);
+        };
+        let mut samples = Vec::new();
+        dsd::silence(way, frames, self.channels(), &mut false, &mut samples);
+        self.converter.raw(&samples, way, out);
     }
 
     fn start(&mut self) -> Result<()> {
@@ -635,7 +782,12 @@ pub const RATES: [u32; 6] = [44_100, 48_000, 88_200, 96_000, 176_400, 192_000];
 
 /// Rates to ask exclusive mode for, best first: the chosen one, or the file's own. Then one of
 /// the same family, which resamples by a simple ratio, then the highest.
-fn rates(source: u32, chosen: Option<u32>) -> Vec<u32> {
+/// A file in DSD plays at its own rate or not at all.
+fn rates(format: PcmFormat, chosen: Option<u32>) -> Vec<u32> {
+    if format.is_raw() {
+        return vec![format.rate];
+    }
+    let source = format.rate;
     let first = chosen.unwrap_or(source);
     let family: &[u32] = if first.is_multiple_of(11_025) {
         &[88_200, 176_400, 44_100]
@@ -661,20 +813,31 @@ fn widens(format: PcmFormat, changed: bool) -> bool {
 }
 
 /// Exclusive layouts to ask for, best first: the smallest that holds the source, the last ones
-/// for picky devices. A mono file is also offered as stereo, for devices without mono.
+/// for picky devices. A mono file is also offered as stereo, for devices without mono, and so is
+/// one with more than two channels.
 #[cfg(any(windows, target_os = "android"))]
 fn candidates(format: PcmFormat, wide: bool) -> Vec<(u32, u32, u16)> {
-    let layouts: &[(u32, u32)] = match format.bits {
-        Some(b) if b <= 16 && wide => &[(32, 24), (32, 32), (24, 24), (16, 16)],
-        Some(b) if b <= 16 => &[(16, 16), (24, 24), (32, 24), (32, 32)],
-        Some(b) if b > 24 => &[(32, 32), (24, 24), (32, 24), (16, 16)],
-        _ => &[(24, 24), (32, 24), (32, 32), (16, 16)],
+    let layouts = |wide: bool| -> &[(u32, u32)] {
+        match (format.dsd, format.bits) {
+            (Some(Way::Dop), _) => return &[(24, 24), (32, 24), (32, 32)],
+            (Some(Way::Native), _) => return &[(32, 32)],
+            _ => {}
+        }
+        match format.bits {
+            Some(b) if b <= 16 && wide => &[(32, 24), (32, 32), (24, 24), (16, 16)],
+            Some(b) if b <= 16 => &[(16, 16), (24, 24), (32, 24), (32, 32)],
+            Some(b) if b > 24 => &[(32, 32), (24, 24), (32, 24), (16, 16)],
+            _ => &[(24, 24), (32, 24), (32, 32), (16, 16)],
+        }
     };
     let mut channels = vec![format.channels];
-    if format.channels == 1 {
+    if format.channels != 2 && !format.is_raw() {
         channels.push(2);
     }
-    let each = |c: u16| layouts.iter().map(move |&(store, valid)| (store, valid, c));
+    let each = |c: u16| {
+        let layouts = layouts(wide || c < format.channels);
+        layouts.iter().map(move |&(store, valid)| (store, valid, c))
+    };
     channels.into_iter().flat_map(each).collect()
 }
 
@@ -731,18 +894,25 @@ fn open_on(
     if exclusive {
         match open_exclusive(device, format, wide, rates) {
             Ok((stream, bits)) => {
+                let channels = stream.channels() * stream.converter.copies;
                 let path = SignalPath {
                     device: name,
                     source: format,
                     exclusive: true,
                     out_bits: bits,
                     out_rate: stream.rate,
+                    out_channels: channels as u16,
                     fallback: None,
                 };
                 return Ok((stream, path));
             }
+            Err(e) if format.is_raw() => return Err(e),
             Err(e) => fallback = Some(e.to_string()),
         }
+    }
+    if format.is_raw() {
+        // The mixer would make noise of it.
+        return Err(anyhow!("o mixer do Windows não leva DSD"));
     }
     let mut stream = open_shared(device, format)?;
     stream.fallback = fallback.is_some();
@@ -756,6 +926,7 @@ fn open_on(
         exclusive: false,
         out_bits: 32,
         out_rate: mixer_rate,
+        out_channels: format.channels,
         fallback,
     };
     Ok((stream, path))
@@ -836,8 +1007,7 @@ fn open_exclusive(
         _ => anyhow!("{e}"),
     })?;
     let layout = Layout::Int { store, valid };
-    let copies = (channels / format.channels.max(1)) as usize;
-    let mut stream = finish(client, PcmFormat { rate, ..format }, layout, true, copies)?;
+    let mut stream = finish(client, PcmFormat { rate, ..format }, layout, true, channels)?;
     stream.format = format;
     Ok((stream, valid))
 }
@@ -858,7 +1028,7 @@ fn open_shared(device: &Device, format: PcmFormat) -> Result<Stream> {
         buffer_duration_hns: 1_000_000,
     };
     client.initialize_client(&wave, Direction::Render, mode, None)?;
-    finish(client, format, Layout::Float32, false, 1)
+    finish(client, format, Layout::Float32, false, format.channels)
 }
 
 #[cfg(windows)]
@@ -867,7 +1037,7 @@ fn finish(
     format: PcmFormat,
     layout: Layout,
     exclusive: bool,
-    copies: usize,
+    channels: u16,
 ) -> Result<Stream> {
     let port = Wasapi {
         event: client.set_get_eventhandle()?,
@@ -875,7 +1045,7 @@ fn finish(
         buffer_frames: client.get_buffer_size()?,
         client,
         exclusive,
-        frame_bytes: layout.bytes() * format.channels as usize * copies,
+        frame_bytes: layout.bytes() * usize::from(channels),
         rate: format.rate,
     };
     Ok(Stream {
@@ -883,14 +1053,7 @@ fn finish(
         format,
         rate: format.rate,
         resampler: None,
-        converter: Converter {
-            layout,
-            source_bits: format.bits.unwrap_or(24),
-            equalized: false,
-            rng: 0x9E37_79B9,
-            copies,
-            probe: Probe::new(format.rate, format.channels),
-        },
+        converter: Converter::new(layout, format, format.rate, channels),
         exclusive,
         fallback: false,
         wide: false,
@@ -1013,6 +1176,8 @@ struct Engine {
     path: Option<SignalPath>,
     /// What the input last pushed into the resampler is, for the output it gives later.
     pushed: Option<Status>,
+    /// Whether two tracks were mixed in it.
+    mixed: bool,
     /// The device changes seen, and when to look at them: they come in bursts.
     seen: u64,
     look_at: Option<Instant>,
@@ -1044,6 +1209,7 @@ impl Engine {
             learned: Vec::new(),
             path: None,
             pushed: None,
+            mixed: false,
             seen: 0,
             look_at: None,
             settle: Duration::from_millis(400),
@@ -1193,6 +1359,14 @@ impl Engine {
                 return Ok(());
             }
             let (format, generation, uid) = (c.format, c.generation, c.uid);
+            if format.is_raw() && Some(self.shared.dsd_way()) != format.dsd {
+                // Something has to change the sound now, such as the volume. Until it is read
+                // again as PCM, nothing of it goes out.
+                self.quiet();
+                self.current = None;
+                self.control.restart(self.generation);
+                return Ok(());
+            }
             // Another track was asked for: exclusive mode may be free by now.
             let asked = generation != self.fed.0 && uid != self.fed.1;
             // Reopening mid-track would cut the sound, and between tracks of an album it would
@@ -1274,18 +1448,34 @@ impl Engine {
         }
         if self.used.as_ref() != Some(&wanted) {
             self.learned.clear();
+            self.shared.forget_refused();
         }
         self.used = Some(wanted.clone());
         // Before the first sample goes out.
         self.shared.plays_on(&wanted);
         self.devices.ready(&wanted);
         let chosen = self.shared.out_rate();
-        let rates = rates(format.rate, chosen);
+        let rates = rates(format, chosen);
         let wide = self.wide(format);
-        let (mut stream, path) = self
-            .devices
-            .open(&wanted, format, exclusive, wide, &rates)?;
-        if path.exclusive || self.devices.shared_takes_rates() {
+        let opened = (self.devices).open(&wanted, format, exclusive, wide, &rates);
+        let (mut stream, path) = match (opened, format.dsd) {
+            (Err(e), Some(way)) if format.is_raw() => {
+                // The next try is another way, at last as PCM. The reason may also be another
+                // one, such as a device in use, which that try then says.
+                crate::log::write(&format!("no DSD this way ({way:?}): {e:#}"));
+                self.shared.refuse_dsd(way);
+                self.control.restart(self.generation);
+                return Ok(());
+            }
+            (opened, _) => opened?,
+        };
+        if format.dsd == Some(Way::Pcm) && self.shared.dsd_way() != Way::Pcm {
+            // The volume of this device is known only now, and lets DSD through as it is.
+            self.control.restart(self.generation);
+        }
+        if format.is_raw() {
+            // Nothing between the file and the device.
+        } else if path.exclusive || self.devices.shared_takes_rates() {
             self.learned.retain(|l| l.0 != format.rate);
             self.learned.push((format.rate, stream.rate));
             // With a chosen rate even a file at that rate gets one, for the next file's sake.
@@ -1303,6 +1493,9 @@ impl Engine {
     }
 
     fn wide(&self, format: PcmFormat) -> bool {
+        if format.is_raw() {
+            return false;
+        }
         let shared = &self.shared;
         let resampled = match shared.out_rate() {
             Some(rate) => rate != format.rate,
@@ -1317,7 +1510,7 @@ impl Engine {
             shared.leveled(),
             resampled,
         );
-        widens(format, changed)
+        widens(format, changed || shared.room().is_some())
     }
 
     /// True when `stream` plays `format` as it is, without opening the device again: the same
@@ -1326,7 +1519,8 @@ impl Engine {
         if format == stream.format {
             return true;
         }
-        if stream.resampler.is_none() || format.channels != stream.format.channels {
+        let raw = format.is_raw() || stream.format.is_raw();
+        if raw || stream.resampler.is_none() || format.channels != stream.format.channels {
             return false;
         }
         let rate = match self.shared.out_rate() {
@@ -1356,8 +1550,45 @@ impl Engine {
         }
     }
 
-    /// Lets the last samples out of the resampler at the end of the queue.
+    /// Lets the last samples out of the resampler and of the room correction at the end of the
+    /// queue.
     fn let_out(&mut self, stream: &mut Stream) {
+        self.empty_resampler(stream);
+        if stream.format.is_raw() {
+            return;
+        }
+        let mut left = self.equalizer.tail();
+        let channels = stream.format.channels as usize;
+        // Something else may be asked for while this is heard.
+        while left > 0
+            && stream.started
+            && !self.shared.paused.load(Acquire)
+            && self.shared.generation.load(Acquire) == self.generation
+            && stream.port.wait(200)
+        {
+            let Ok(space) = stream.port.space() else {
+                return;
+            };
+            let frames = space.min(left);
+            let silence = vec![0; frames * channels];
+            self.bytes.clear();
+            render(
+                &mut self.equalizer,
+                &mut stream.converter,
+                true,
+                &silence,
+                channels,
+                &mut self.level,
+                &mut self.bytes,
+            );
+            left -= frames;
+            if self.send(stream, space, None).is_err() {
+                return;
+            }
+        }
+    }
+
+    fn empty_resampler(&mut self, stream: &mut Stream) {
         let Some(r) = &mut stream.resampler else {
             return;
         };
@@ -1399,6 +1630,9 @@ impl Engine {
     }
 
     fn fade(&mut self, stream: &mut Stream) -> Result<Option<Status>> {
+        if stream.format.is_raw() {
+            return Ok(None);
+        }
         self.level.aim(0.0, stream.rate);
         let mut heard = None;
         for _ in 0..8 {
@@ -1443,8 +1677,10 @@ impl Engine {
         if version != self.equalizer_version {
             self.equalizer_version = version;
             self.equalizer.set(&self.shared.equalizer());
+            self.equalizer.set_room(self.shared.room());
         }
-        self.equalizer.prepare(stream.rate, stream.format.channels);
+        self.equalizer
+            .prepare(stream.rate, stream.channels() as u16);
         // The sleep timer moves in steps of one fill, which the level glides over.
         let fade = self.shared.fade(std::time::Instant::now());
         while left > 0 {
@@ -1452,7 +1688,7 @@ impl Engine {
             if let Some(r) = &mut stream.resampler {
                 let ready = r.ready().min(left);
                 if ready > 0 {
-                    let changes = r.changes();
+                    let changes = r.changes() || self.mixed;
                     let part = r.take(ready);
                     let (eq, converter) = (&mut self.equalizer, &mut stream.converter);
                     render(
@@ -1496,13 +1732,18 @@ impl Engine {
             };
             let part = &c.samples[self.offset..self.offset + take * channels];
             match &mut stream.resampler {
+                None if c.format.is_raw() => {
+                    let way = c.format.dsd.unwrap_or_default();
+                    stream.converter.raw(part, way, &mut bytes);
+                    left -= take;
+                }
                 Some(r) => r.push(part),
                 None => {
                     let (eq, converter) = (&mut self.equalizer, &mut stream.converter);
                     render(
                         eq,
                         converter,
-                        false,
+                        c.mixed,
                         part,
                         channels,
                         &mut self.level,
@@ -1511,6 +1752,7 @@ impl Engine {
                     left -= take;
                 }
             }
+            self.mixed = c.mixed;
             self.offset += take * channels;
             status = Some(Status {
                 uid: c.uid,
@@ -1536,7 +1778,8 @@ impl Engine {
     /// Hands `self.bytes` to the device and says what is being heard.
     fn send(&mut self, stream: &mut Stream, space: usize, status: Option<Status>) -> Result<()> {
         if stream.exclusive && !stream.port.patient() {
-            self.bytes.resize(space * stream.frame_bytes(), 0);
+            let missing = space.saturating_sub(self.bytes.len() / stream.frame_bytes());
+            stream.silence(missing, &mut self.bytes);
         }
         if !self.bytes.is_empty() {
             stream.port.write(&self.bytes)?;
@@ -1604,6 +1847,7 @@ mod tests {
             equalized: false,
             rng: 1,
             copies: 1,
+            fold: None,
             probe: Probe::default(),
         }
     }
@@ -1719,6 +1963,7 @@ mod tests {
             rate: 44_100,
             channels: 1,
             bits: Some(16),
+            dsd: None,
         };
         let all = candidates(mono, false);
         assert_eq!(all[0], (16, 16, 1));
@@ -1737,6 +1982,7 @@ mod tests {
         };
         let mut c = Converter {
             copies: 2,
+            fold: None,
             ..converter(layout, 16)
         };
         let mut out = Vec::new();
@@ -1750,6 +1996,7 @@ mod tests {
             rate: 44_100,
             channels: 2,
             bits: Some(16),
+            dsd: None,
         };
         let flat = Equalizer::default();
         assert!(!changes_signal(1.0, &flat, false, false));
@@ -1840,6 +2087,7 @@ mod tests {
             rate: 44_100,
             channels: 2,
             bits: Some(16),
+            dsd: None,
         };
         assert_eq!(candidates(cd, widens(cd, false))[0], (16, 16, 2));
     }
@@ -1850,6 +2098,7 @@ mod tests {
             rate: 96_000,
             channels: 2,
             bits: Some(24),
+            dsd: None,
         };
         let path = SignalPath {
             device: String::new(),
@@ -1857,6 +2106,7 @@ mod tests {
             exclusive: true,
             out_bits: 24,
             out_rate: 96_000,
+            out_channels: 2,
             fallback: None,
         };
         assert!(path.bit_perfect(true));
@@ -1895,10 +2145,12 @@ mod tests {
                 rate: 44_100,
                 channels: 2,
                 bits,
+                dsd: None,
             },
             exclusive: true,
             out_bits,
             out_rate: 44_100,
+            out_channels: 2,
             fallback: None,
         }
     }
@@ -1913,6 +2165,7 @@ mod tests {
             gain: 1.0,
             cast: None,
             wireless: None,
+            extras: Vec::new(),
         }
     }
 
@@ -2243,6 +2496,7 @@ mod tests {
                 exclusive,
                 out_bits: 32,
                 out_rate: rate,
+                out_channels: 2,
                 fallback: None,
             };
             Ok((stream, path))
@@ -2297,6 +2551,61 @@ mod tests {
         (engine, tx, commands)
     }
 
+    const CD: PcmFormat = PcmFormat {
+        rate: 44_100,
+        channels: 2,
+        bits: Some(16),
+        dsd: None,
+    };
+
+    #[test]
+    fn many_channels_become_two_that_never_get_too_loud() {
+        for channels in 3..=8u16 {
+            let mut fold = Fold::new(channels);
+            fold.run(&vec![i32::MAX; channels.into()]);
+            let loudest = fold.out[0].max(fold.out[1]);
+            assert!(loudest >= i32::MAX - 1, "{channels}: {loudest}");
+        }
+        // Left, right, centre, subwoofer and the two at the back.
+        let mut fold = Fold::new(6);
+        let one = |c: usize, fold: &mut Fold| {
+            let mut frame = [0; 6];
+            frame[c] = 1 << 24;
+            fold.run(&frame);
+            [fold.out[0], fold.out[1]].map(|s| (f64::from(s) / f64::from(1 << 24) * 2.4142).abs())
+        };
+        let near = |a: [f64; 2], b: [f64; 2]| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 0.001);
+        assert!(near(one(0, &mut fold), [1.0, 0.0]));
+        assert!(near(one(2, &mut fold), [0.707, 0.707]));
+        assert!(near(one(3, &mut fold), [0.0, 0.0]));
+        assert!(near(one(5, &mut fold), [0.0, 0.707]));
+        // The device is asked for all of them first, then for two, with room for the change.
+        let surround = PcmFormat { channels: 6, ..CD };
+        let asked = candidates(surround, false);
+        assert_eq!((asked[0], asked[4]), ((16, 16, 6), (32, 24, 2)));
+    }
+
+    #[test]
+    fn dsd_is_never_resampled_nor_offered_in_fewer_bits() {
+        let dop = PcmFormat {
+            rate: 176_400,
+            bits: Some(24),
+            dsd: Some(Way::Dop),
+            ..CD
+        };
+        assert_eq!(rates(dop, Some(96_000)), [176_400]);
+        assert!(candidates(dop, true).iter().all(|c| c.1 >= 24));
+        let mut path = exclusive_path(Some(24), 24);
+        (path.source, path.out_rate) = (dop, 176_400);
+        let (all, said) = walk(Some(&path), &plain_chain());
+        assert_eq!(all[1], ("DSD", Tone::Untouched));
+        assert_eq!(said, "Bit-perfect");
+        let output = stages(Some(&path), &plain_chain()).pop().unwrap();
+        assert!(output.text.ends_with(": DSD64"), "{}", output.text);
+        path.source.dsd = Some(Way::Pcm);
+        assert!(!path.bit_perfect(true));
+    }
+
     const LOUD: i32 = 1 << 28;
 
     fn chunk(generation: u64, uid: u64, frames: usize) -> Chunk {
@@ -2308,11 +2617,13 @@ mod tests {
                 rate: 44_100,
                 channels: 2,
                 bits: Some(32),
+                dsd: None,
             },
             start: 0,
             samples: vec![LOUD; 2 * frames],
             level: 1.0,
             end: false,
+            mixed: false,
         }
     }
 
@@ -2512,6 +2823,7 @@ mod tests {
 
     #[test]
     fn rates_follow_the_family_of_the_file_then_the_highest() {
+        let rates = |rate, chosen| rates(PcmFormat { rate, ..CD }, chosen);
         let cd = [44_100, 88_200, 176_400, 192_000, 96_000, 48_000];
         assert_eq!(rates(44_100, None), cd);
         let video = [48_000, 96_000, 192_000, 176_400, 88_200, 44_100];
@@ -2542,6 +2854,7 @@ mod tests {
                 rate,
                 channels: 2,
                 bits: Some(16),
+                dsd: None,
             },
             samples: tone(rate, frames),
             ..chunk(generation, uid, 0)

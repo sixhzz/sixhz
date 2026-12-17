@@ -138,6 +138,14 @@ pub fn put_file(path: &Path, from: &Path) -> bool {
     std::fs::copy(from, path).is_ok()
 }
 
+pub static FILE: Mutex<Option<(String, Vec<u8>)>> = Mutex::new(None);
+
+pub fn choose_file() {}
+
+pub fn take_file() -> Option<(String, Vec<u8>)> {
+    FILE.lock().unwrap().take()
+}
+
 pub fn choose_picture() {}
 
 pub fn take_picture() -> Option<Vec<u8>> {

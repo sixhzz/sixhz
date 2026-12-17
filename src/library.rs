@@ -4,7 +4,7 @@ use crate::source::TrackId;
 use lofty::config::{GlobalOptions, ParseOptions, apply_global_options};
 use lofty::file::FileType;
 use lofty::prelude::*;
-use lofty::probe::Probe;
+
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::ErrorKind;
@@ -16,8 +16,8 @@ use std::sync::mpsc::Sender;
 use std::time::UNIX_EPOCH;
 use walkdir::{DirEntry, WalkDir};
 
-pub const EXTENSIONS: [&str; 11] = [
-    "flac", "wav", "aiff", "aif", "m4a", "mp3", "ogg", "oga", "caf", "aac", "mp4",
+pub const EXTENSIONS: [&str; 13] = [
+    "flac", "wav", "aiff", "aif", "m4a", "mp3", "ogg", "oga", "caf", "aac", "mp4", "dsf", "dff",
 ];
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -57,10 +57,10 @@ pub enum Grade {
 }
 
 impl Track {
-    /// More than CD quality: above 16 bits or above 48 kHz.
+    /// More than CD quality: DSD, or above 16 bits or 48 kHz.
     pub fn hi_res(&self) -> bool {
         self.bits
-            .is_some_and(|b| b > 16 || (b == 16 && self.rate > 48_000))
+            .is_some_and(|b| b > 16 || b == 1 || (b == 16 && self.rate > 48_000))
     }
 
     /// Lossy files have no bit depth, so that alone tells them apart.
@@ -74,6 +74,8 @@ impl Track {
 
     pub fn quality(&self) -> String {
         match self.bits {
+            // Its name says the rate, and all of it has one bit.
+            Some(1) => self.codec.clone(),
             Some(b) => format!(
                 "{} {b} bits / {} kHz",
                 self.codec,
@@ -865,16 +867,25 @@ pub fn read(path: &Path) -> Result<Track, Unread> {
     if std::fs::File::open(path)?.metadata()?.len() == 0 {
         return Err(Unread::Because("O arquivo está vazio"));
     }
-    use std::error::Error;
+    let dsd = match crate::dsd::head_of(path) {
+        Some(Ok(head)) => Some(head),
+        Some(Err(e)) => {
+            crate::log::write(&format!("{}: {e:#}", path.display()));
+            let compressed = e.to_string().contains("DST");
+            return Err(if compressed {
+                Unread::Because("O arquivo DFF está comprimido em DST, que o sixhz não toca")
+            } else {
+                DAMAGED
+            });
+        }
+        None => None,
+    };
     let options = ParseOptions::new().read_cover_art(false);
-    let file = Probe::open(path)
-        .and_then(|probe| probe.options(options).read())
-        .map_err(|e| {
-            let mut causes = std::iter::successors(e.source(), |e| (*e).source());
-            causes
-                .find_map(|e| e.downcast_ref::<std::io::Error>())
-                .map_or(DAMAGED, Unread::of)
-        })?;
+    let file = crate::dsd::tags(path, options).map_err(|e| {
+        (e.chain())
+            .find_map(|e| e.downcast_ref::<std::io::Error>())
+            .map_or(DAMAGED, Unread::of)
+    })?;
     let props = file.properties();
     let tag = file.primary_tag().or_else(|| file.first_tag());
     let text = |key: ItemKey| {
@@ -909,7 +920,7 @@ pub fn read(path: &Path) -> Result<Track, Unread> {
     let year = [ItemKey::RecordingDate, ItemKey::Year, ItemKey::ReleaseDate]
         .into_iter()
         .find_map(|k| text(k).get(..4)?.parse().ok());
-    Ok(Track {
+    let mut track = Track {
         id: TrackId::local(path),
         title: or(text(ItemKey::TrackTitle), &stem),
         album: text(ItemKey::AlbumTitle),
@@ -925,7 +936,13 @@ pub fn read(path: &Path) -> Result<Track, Unread> {
         kbps: props.audio_bitrate().unwrap_or(0),
         codec: codec.into(),
         ..Default::default()
-    })
+    };
+    if let Some(head) = dsd {
+        (track.rate, track.bits) = (head.rate, Some(1));
+        (track.seconds, track.kbps) = (head.seconds(), head.kbps());
+        track.codec = crate::dsd::name(head.rate);
+    }
+    Ok(track)
 }
 
 #[cfg(test)]

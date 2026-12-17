@@ -479,7 +479,8 @@ impl Devices for Outputs {
                 equalized: false,
                 rng: 1,
                 copies: 1,
-                probe: Probe::default(),
+                fold: None,
+                probe: crate::meter::Probe::default(),
             },
             exclusive: false,
             fallback: false,
@@ -492,6 +493,7 @@ impl Devices for Outputs {
             exclusive: false,
             out_bits: 32,
             out_rate: format.rate,
+            out_channels: 2,
             fallback: None,
         };
         Ok((stream, path))
@@ -603,6 +605,7 @@ impl Rig {
                     samples: samples.to_vec(),
                     level: 1.0,
                     end: false,
+                    mixed: false,
                 })
                 .unwrap();
         }
@@ -666,6 +669,7 @@ fn stereo(rate: u32, bits: u32) -> PcmFormat {
         rate,
         channels: 2,
         bits: Some(bits),
+        dsd: None,
     }
 }
 
@@ -679,6 +683,7 @@ fn plain(source: &str) -> Chain {
         gain: 1.0,
         cast: None,
         wireless: None,
+        extras: Vec::new(),
     }
 }
 
@@ -742,24 +747,166 @@ fn a_mono_file_is_heard_on_both_sides() {
 }
 
 #[test]
-fn surround_is_refused_with_the_reason() {
+fn surround_goes_to_a_stereo_dac_mixed_into_two_channels() {
     let dac = Fake::hifi();
+    let mut rig = Rig::new(&dac, Some(1.0));
+    let format = PcmFormat {
+        channels: 6,
+        ..stereo(48_000, 24)
+    };
+    // Only the left one sounds, and the subwoofer.
+    let level = 1 << 28;
+    let samples = [level, 0, 0, level, 0, 0].repeat(48_000);
+    rig.send(format, &samples);
+    rig.run(24_000);
+    let path = rig.path();
+    assert!(path.folded() && !path.bit_perfect(true));
+    assert_eq!(stages(Some(&path), &plain("FLAC"))[1].name, "Canais");
+    let heard = dac.samples();
+    let wanted = f64::from(level) / (1.0 + 2f64.sqrt());
+    for pair in heard[2 * 4800..].chunks(2) {
+        assert!((f64::from(pair[0]) - wanted).abs() < 1024.0, "{pair:?}");
+        assert!(pair[1].abs() < 1024, "{pair:?}");
+    }
+}
+
+#[test]
+fn surround_reaches_a_dac_that_has_the_channels() {
+    let mut raw = second(&[(1, 3, 24)], 1024, 1);
+    // Its only format has six channels.
+    let general = [0x24, 1, 2, 0, 1, 1, 0, 0, 0, 2, 3];
+    let at = raw.windows(11).position(|w| w == general).unwrap();
+    raw[at + 9] = 6;
+    let dac = Fake::new(raw, Speed::High, &[48_000]);
     let rig = Rig::new(&dac, Some(1.0));
     let format = PcmFormat {
         channels: 6,
         ..stereo(48_000, 24)
     };
-    rig.send(format, &noise(6 * 4800, 24));
-    let shared = rig.engine.shared.clone();
-    let refused = rig.engine.devices.open(ID, format, true, false, &[48_000]);
-    let trouble = refused.err().unwrap();
+    let opened = rig.engine.devices.open(ID, format, true, false, &[48_000]);
+    let (stream, path) = opened.unwrap();
+    assert_eq!((stream.frame_bytes(), path.out_channels), (18, 6));
+    assert!(path.bit_perfect(true));
+    drop(stream);
+    // A stereo file does not fit it.
+    let opened = (rig.engine.devices).open(ID, stereo(48_000, 24), true, false, &[48_000]);
+    let trouble = opened.err().unwrap();
     let said = trouble.downcast_ref::<Trouble>().unwrap().said();
-    assert!(
-        said.contains("o DAC não aceita 48 kHz com 6 canais"),
-        "{said}"
-    );
-    assert!(!shared.paused.load(Acquire));
+    assert!(said.contains("48 kHz com 2 canais"), "{said}");
     rig.assert_given_back();
+}
+
+fn dsd(way: dsd::Way) -> PcmFormat {
+    let (rate, bits) = match way {
+        dsd::Way::Native => (88_200, 32),
+        _ => (176_400, 24),
+    };
+    PcmFormat {
+        dsd: Some(way),
+        ..stereo(rate, bits)
+    }
+}
+
+/// Tells the engine's player which track plays, as when it was started by a listener.
+fn playing(rig: &Rig) {
+    let status = crate::player::Status {
+        uid: 7,
+        frame: 0,
+        rate: 44_100,
+        turn: 0,
+    };
+    let shared = &rig.engine.shared;
+    shared.set_status(status, shared.generation.load(Acquire));
+}
+
+#[test]
+fn dsd_reaches_the_dac_as_it_is_between_dsd_silence() {
+    for way in [dsd::Way::Dop, dsd::Way::Native] {
+        let dac = Fake::hifi();
+        let mut rig = Rig::new(&dac, Some(1.0));
+        dac.set(|s| s.ranges.push(88_200));
+        rig.engine.shared.choose_dsd(way);
+        // The volume of the DAC is known from before.
+        rig.engine.shared.set_direct_volume(1.0);
+        let format = dsd(way);
+        let mut samples = Vec::new();
+        dsd::silence(way, format.rate as usize, 2, &mut false, &mut samples);
+        for (i, s) in samples.iter_mut().enumerate() {
+            *s ^= (i as i32 % 200) << 8;
+        }
+        rig.send(format, &samples);
+        rig.run(format.rate as usize / 2);
+        let heard = match way {
+            // The bytes come in the order of time.
+            dsd::Way::Native => dac.samples().into_iter().map(i32::swap_bytes).collect(),
+            _ => dac.samples(),
+        };
+        let lead = 2 * (format.rate as usize * 80 / 1000);
+        let mut silence = Vec::new();
+        dsd::silence(way, 2, 2, &mut false, &mut silence);
+        for (s, quiet) in heard[..lead].iter().zip(silence.iter().cycle()) {
+            assert_eq!(s, quiet, "{way:?}");
+        }
+        let sound = &heard[lead..];
+        assert_eq!(sound, &samples[..sound.len()], "{way:?}");
+        let path = rig.path();
+        assert!(path.bit_perfect(true) && path.source.dsd == Some(way));
+        let setting = dac.get(|s| s.way.as_ref().unwrap().setting);
+        assert_eq!(setting, if way == dsd::Way::Native { 9 } else { 2 });
+    }
+}
+
+#[test]
+fn dsd_is_never_played_when_the_volume_is_not_full() {
+    for (before, after) in [(0.3, 0.3), (1.0, 0.5)] {
+        let dac = Fake::hifi();
+        let mut rig = Rig::new(&dac, Some(before));
+        rig.engine.shared.choose_dsd(dsd::Way::Dop);
+        rig.engine.shared.set_direct_volume(1.0);
+        playing(&rig);
+        let format = dsd(dsd::Way::Dop);
+        let mut samples = Vec::new();
+        dsd::silence(dsd::Way::Dop, 88_200, 2, &mut false, &mut samples);
+        rig.send(format, &samples);
+        if before == 1.0 {
+            rig.run(20_000);
+            assert!(rig.plays.try_recv().is_err());
+        }
+        rig.engine.shared.set_direct_volume(after);
+        let generation = rig.engine.shared.generation.load(Acquire);
+        for _ in 0..4 {
+            rig.engine.turn();
+        }
+        // It is read again, now as PCM, and the rest of the DSD is thrown away.
+        assert!(rig.plays.try_recv().is_ok(), "from {before}");
+        assert!(rig.engine.shared.generation.load(Acquire) > generation);
+        assert_eq!(rig.engine.shared.dsd_way(), dsd::Way::Pcm);
+        let got = dac.get(|s| s.heard.len());
+        rig.engine.turn();
+        assert_eq!(dac.get(|s| s.heard.len()), got);
+    }
+}
+
+#[test]
+fn a_dac_without_dsd_gets_it_another_way() {
+    // 16 bits only: neither DoP nor the raw format, which is taken out.
+    let mut raw = second(&[(1, 2, 16)], 1024, 1);
+    let general = [0x24, 1, 2, 0, 1, 0, 0, 0, 0x80];
+    let at = raw.windows(9).position(|w| w == general).unwrap();
+    raw[at + 8] = 0;
+    let dac = Fake::new(raw, Speed::High, &[44_100, 88_200, 176_400]);
+    let mut rig = Rig::new(&dac, Some(1.0));
+    rig.engine.shared.choose_dsd(dsd::Way::Native);
+    rig.engine.shared.set_direct_volume(1.0);
+    playing(&rig);
+    for way in [dsd::Way::Native, dsd::Way::Dop] {
+        assert_eq!(rig.engine.shared.dsd_way(), way);
+        rig.send(dsd(way), &vec![0x0569_6900; 17_640]);
+        rig.engine.turn();
+        assert!(rig.plays.try_recv().is_ok(), "{way:?}");
+    }
+    assert_eq!(rig.engine.shared.dsd_way(), dsd::Way::Pcm);
+    assert!(!rig.engine.shared.paused.load(Acquire));
 }
 
 #[test]
@@ -830,6 +977,7 @@ fn long_run(dac: &Fake, rate: u32, seconds: u64) {
         speed: opened.speed,
         rate,
         frame_bytes: alt.store as usize / 4,
+        silence: vec![0; alt.store as usize / 2],
     };
     let wire = Wire::new(opened, way);
     let end = dac.now() + Duration::from_secs(seconds);
@@ -1093,6 +1241,7 @@ fn everything_that_shapes_the_sound_acts_on_the_dac_too_and_ends_bit_perfect() {
                 samples: samples.to_vec(),
                 level,
                 end: false,
+                mixed: false,
             };
             rig.chunks.try_send(chunk).unwrap();
         }

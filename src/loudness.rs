@@ -6,7 +6,7 @@ use crate::library::{Library, Track};
 use crate::source::TrackId;
 use lofty::config::ParseOptions;
 use lofty::prelude::*;
-use lofty::probe::Probe;
+
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -140,7 +140,7 @@ impl Tagged {
 
     fn from_file(path: &Path) -> Tagged {
         let options = ParseOptions::new().read_cover_art(false);
-        let Ok(file) = Probe::open(path).and_then(|p| p.options(options).read()) else {
+        let Ok(file) = crate::dsd::tags(path, options) else {
             return Tagged::default();
         };
         let get = |key: ItemKey| {

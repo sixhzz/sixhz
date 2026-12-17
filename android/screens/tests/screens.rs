@@ -411,6 +411,50 @@ fn filters_move_with_the_finger_and_a_profile_comes_in() {
     assert_eq!(p.app().sheets, [Sheet::Sound]);
 }
 
+/// A WAV file of 16 bits with these samples.
+fn wav(samples: &[i16], rate: u32) -> Vec<u8> {
+    let size = samples.len() as u32 * 2;
+    let mut all = b"RIFF".to_vec();
+    all.extend((size + 36).to_le_bytes());
+    all.extend(b"WAVEfmt \x10\0\0\0\x01\0\x01\0");
+    all.extend(rate.to_le_bytes());
+    all.extend((rate * 2).to_le_bytes());
+    all.extend(b"\x02\0\x10\0data");
+    all.extend(size.to_le_bytes());
+    all.extend(samples.iter().flat_map(|s| s.to_le_bytes()));
+    all
+}
+
+#[test]
+fn a_room_correction_is_chosen_switched_and_removed() {
+    let mut p = open("room", [360.0, 740.0], 60, Settings::default());
+    p.show(&[Sheet::Sound]);
+    *bridge::FILE.lock().unwrap() = Some(("Sala.wav".into(), wav(&[16_000, 4000, -900], 48_000)));
+    p.settle();
+    assert!(p.app().settings.room.on && p.app().impulse().is_some());
+    assert_eq!(p.app().player.extras().len(), 1);
+    for name in ["Volume igual", "Desligada"] {
+        p.h.get_by_label(name).scroll_to_me();
+        p.settle();
+    }
+    p.look("1-chosen");
+    p.tap("Desligada");
+    assert!(!p.app().settings.room.on && p.app().player.extras().is_empty());
+    p.tap("Ligada");
+    p.tap("Remover");
+    assert!(p.app().settings.room.name.is_empty());
+    *bridge::FILE.lock().unwrap() = Some(("foto.jpg".into(), vec![1, 2, 3]));
+    p.settle();
+    assert!(p.app().settings.room.name.is_empty());
+
+    p.show(&[Sheet::Output]);
+    p.tap("DSD nativo");
+    p.tap("Volume original");
+    assert_eq!(p.app().settings.dsd, sixhz_screens::dsd::Way::Native);
+    assert!(p.app().settings.dsd_quiet);
+    p.look("2-dsd");
+}
+
 impl Phone {
     /// The inside of the curve, below the title of the sheet, as `som.rs` places it.
     fn curve(&mut self) -> Rect {

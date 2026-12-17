@@ -5,6 +5,7 @@ use crate::files::aside;
 pub use crate::files::{DYNAMICS_FILE, LOUDNESS_FILE, SOUNDS_FILE, load_at, replace};
 use crate::library::Track;
 use crate::listens::Listen;
+use crate::onward::AtEnd;
 use crate::queue::SavedQueue;
 use crate::sound;
 use crate::source::TrackId;
@@ -35,14 +36,23 @@ pub struct Settings {
     pub exclusive: bool,
     /// The rate of exclusive mode in Hz, `None` for each file's own.
     pub out_rate: Option<u32>,
+    /// How DSD goes to the DAC, and whether it is made as loud as other music in PCM.
+    pub dsd: crate::dsd::Way,
+    pub dsd_level: bool,
     pub volume: f32,
     pub equalizer: Equalizer,
+    /// The impulse that corrects the room or the headphones.
+    pub room: crate::room::Choice,
     /// The equalizers with a name, made here or on the phone.
     pub presets: Vec<Preset>,
     /// Evens out the loudness of tracks.
     pub leveling: crate::loudness::Leveling,
-    /// Go on with similar tracks when the queue ends.
+    /// What an older version knew: whether the music goes on when the queue ends.
     pub autoplay: bool,
+    /// What happens when the queue ends, `None` until it is chosen. See [`Settings::ending`].
+    pub at_end: Option<AtEnd>,
+    /// For how many seconds a track comes in over the end of the one before, 0 for none.
+    pub crossfade: u8,
     /// Loose files found by a scan go to their artist's folder without asking.
     pub organize_alone: bool,
     /// A level meter beside the volume.
@@ -74,6 +84,19 @@ pub struct Settings {
 }
 
 impl Settings {
+    pub fn ending(&self) -> AtEnd {
+        let before = if self.autoplay {
+            AtEnd::Next
+        } else {
+            AtEnd::Stop
+        };
+        match self.at_end.unwrap_or(before) {
+            // What is alike is not measured in the basic mode.
+            AtEnd::Similar if self.basic => AtEnd::Next,
+            chosen => chosen,
+        }
+    }
+
     /// Follows files that were moved. True when something changed.
     pub fn relink(&mut self, moved: &HashMap<TrackId, TrackId>) -> bool {
         let mut changed = false;
@@ -120,11 +143,16 @@ impl Default for Settings {
             limits: BTreeMap::new(),
             exclusive: false,
             out_rate: None,
+            dsd: Default::default(),
+            dsd_level: true,
             volume: 1.0,
             equalizer: Equalizer::default(),
+            room: Default::default(),
             presets: Vec::new(),
             leveling: Default::default(),
             autoplay: true,
+            at_end: None,
+            crossfade: 0,
             organize_alone: false,
             meter: false,
             online_lyrics: false,

@@ -6,6 +6,7 @@ use crate::eq::Equalizer;
 use crate::library::{self, Library, ScanEvent, Track};
 use crate::listens::Listen;
 use crate::loudness::{Leveling, Levels};
+use crate::onward::AtEnd;
 use crate::open::{self, News, Opener};
 use crate::output::{self, DeviceInfo};
 use crate::pages::PageState;
@@ -131,13 +132,15 @@ pub enum Action {
     SetBasic(bool),
     /// The rate of exclusive mode, `None` for each file's own.
     SetOutRate(Option<u32>),
+    SetDsd(crate::dsd::Way, bool),
     /// Plays on a speaker on the network instead.
     Cast(crate::cast::Device),
     RefreshDevices,
     SetTheme(&'static str),
     /// The size of the whole interface, 1.0 being the usual one.
     SetZoom(f32),
-    SetAutoplay(bool),
+    SetAtEnd(AtEnd),
+    SetCrossfade(u8),
     SetMeter(bool),
     /// Looks for lyrics on lrclib.net when the files have none.
     SetOnlineLyrics(bool),
@@ -285,6 +288,11 @@ pub struct App {
     pub store: Store,
     pub settings: Settings,
     pub lib: Arc<Library>,
+    /// Says what plays after the queue.
+    guide: crate::onward::Guide,
+    /// The impulse of the room correction, once it was needed.
+    pub room: Option<Arc<crate::room::Impulse>>,
+    pub room_file: crate::room_page::Import,
     pub covers: Covers,
     pub qobuz: Account,
     /// Everything heard so far, here and on the phone, in the order it became known.
@@ -362,6 +370,14 @@ pub struct App {
     /// The queue as it is on disk, and when and in which state that was checked.
     saved_queue: SavedQueue,
     queue_checked: (Instant, bool),
+}
+
+/// In the basic mode DSD always becomes PCM.
+fn dsd_way(settings: &Settings) -> crate::dsd::Way {
+    match settings.basic {
+        true => crate::dsd::Way::Pcm,
+        false => settings.dsd,
+    }
 }
 
 /// The Windows media overlay and the keyboard's media keys.
@@ -449,12 +465,14 @@ impl App {
         player.set_volume(settings.volume);
         player.set_limits(limits_of(&settings));
         // The basic mode leaves the sound as it comes, through the mixer of Windows.
+        player.set_dsd(dsd_way(&settings), settings.dsd_level);
         if settings.basic {
             player.set_output(settings.device.clone(), false);
         } else {
             player.set_output(settings.device.clone(), settings.exclusive);
             player.set_out_rate(settings.out_rate);
             player.set_equalizer(settings.equalizer.clone());
+            player.set_crossfade(settings.crossfade);
         }
         player.readout().turn_off(settings.basic);
         let dir = store.dir().to_path_buf();
@@ -462,6 +480,9 @@ impl App {
         let mut app = App {
             player,
             lib: Arc::new(Library::new(store.tracks())),
+            guide: Default::default(),
+            room: None,
+            room_file: Default::default(),
             listens: store.listens(),
             songs: Default::default(),
             recap: RecapPage::default(),
@@ -527,6 +548,7 @@ impl App {
             settings,
         };
         app.expect_output();
+        app.apply_room();
         app.saved_queue = app.store.queue();
         // Without the library, the queue and the measures would be thrown away as unknown.
         app.held = app.lib.tracks.is_empty() && !app.settings.folders.is_empty();
@@ -625,6 +647,10 @@ impl App {
         self.changed();
         self.player.readout().turn_off(basic);
         self.player.set_equalizer(self.equalizer());
+        self.player.set_crossfade(self.crossfade());
+        self.apply_room();
+        self.player
+            .set_dsd(dsd_way(&self.settings), self.settings.dsd_level);
         let exclusive = self.settings.exclusive && !basic;
         let rate = self.settings.out_rate.filter(|_| !basic);
         // Opening the device again would cut the sound for nothing.
@@ -983,8 +1009,7 @@ impl App {
         if self.held {
             return;
         }
-        let wanted = self.settings.autoplay
-            && !self.settings.basic
+        let wanted = self.settings.ending() == AtEnd::Similar
             && self.player.is_playing()
             && self.player.repeat() == Repeat::Off;
         let Some(current) = self.player.current().filter(|_| wanted) else {
@@ -1016,6 +1041,35 @@ impl App {
             }
         }
         self.stop_after = Some(current.uid);
+    }
+
+    /// Tells the player what comes after the queue, unless the sleep timer ends with it.
+    fn follow_ending(&mut self) {
+        let goes_on = self.settings.ending() == AtEnd::Next && !self.sleep.ends_the_queue();
+        let libs = if goes_on { vec![&self.lib] } else { vec![] };
+        self.guide.follow(&self.player, &libs);
+    }
+
+    /// Tells the player which impulse corrects the sound, reading it when it is first needed.
+    pub fn apply_room(&mut self) {
+        let on = self.settings.room.on && !self.settings.basic;
+        if on && self.room.is_none() {
+            self.room = self.settings.room.load(self.store.dir());
+        }
+        self.player.set_room(self.room.clone().filter(|_| on));
+    }
+
+    pub fn data_dir(&self) -> PathBuf {
+        self.store.dir().to_path_buf()
+    }
+
+    /// Only of the advanced mode.
+    fn crossfade(&self) -> u8 {
+        if self.settings.basic {
+            0
+        } else {
+            self.settings.crossfade
+        }
     }
 
     fn add_folder(&mut self, folder: PathBuf) {
@@ -1093,6 +1147,7 @@ impl App {
             }
         }
         self.poll_profile(ctx);
+        self.poll_room(ctx);
         self.open_paths(ctx);
         // Here rather than with the toast: a minimized window draws nothing.
         if (self.undo.as_ref()).is_some_and(|u| u.1.elapsed() > UNDO_TIME) {
@@ -1145,6 +1200,7 @@ impl App {
             self.notify(text);
         }
         self.keep_playing();
+        self.follow_ending();
         self.update_media();
         self.update_taskbar();
         if crate::remote::tick(self, ctx) {
@@ -1596,6 +1652,11 @@ impl App {
                 }
                 Action::SetLimit(id, percent) => self.set_limit(id, percent),
                 Action::SetBasic(basic) => self.set_basic(basic, ctx),
+                Action::SetDsd(way, level) => {
+                    (self.settings.dsd, self.settings.dsd_level) = (way, level);
+                    self.player.set_dsd(dsd_way(&self.settings), level);
+                    self.changed();
+                }
                 Action::SetOutRate(rate) => {
                     self.settings.out_rate = rate;
                     self.player.set_out_rate(rate);
@@ -1608,8 +1669,13 @@ impl App {
                         self.speakers.look(ctx, true);
                     }
                 }
-                Action::SetAutoplay(on) => {
-                    self.settings.autoplay = on;
+                Action::SetAtEnd(ending) => {
+                    self.settings.at_end = Some(ending);
+                    self.changed();
+                }
+                Action::SetCrossfade(seconds) => {
+                    self.settings.crossfade = seconds;
+                    self.player.set_crossfade(self.crossfade());
                     self.changed();
                 }
                 Action::SetMeter(on) => {
@@ -2364,6 +2430,7 @@ impl App {
                     gain: f64::from(self.player.volume()).powi(3),
                     cast: None,
                     wireless: None,
+                    extras: self.player.extras(),
                 };
                 signal_chain(ui, Some(&path), &chain);
                 let readout = self.player.readout();
@@ -2443,6 +2510,7 @@ impl App {
                         gain: 1.0,
                         cast: Some(name.to_string()),
                         wireless: None,
+                        extras: Vec::new(),
                     };
                     signal_chain(ui, None, &chain);
                 } else {
@@ -2865,7 +2933,7 @@ fn fold(width: f32, meter: bool) -> Fit {
 
 /// The quality where the whole of it does not fit, like on the covers: "FLAC 24/96".
 fn short_quality(track: &Track) -> String {
-    match track.bits {
+    match track.bits.filter(|&b| b > 1) {
         Some(b) => format!("{} {b}/{}", track.codec, output::khz(track.rate)),
         None => track.quality(),
     }
@@ -3551,7 +3619,7 @@ mod tests {
         let mut h = launch(&data);
         let app = h.state_mut();
         app.player.set_volume(0.0);
-        app.settings.autoplay = true;
+        app.settings.at_end = Some(AtEnd::Similar);
         let (volume, saved) = (app.player.local_volume(), app.settings.volume);
         while h.state().sounds.missing() > 0 {
             std::thread::sleep(Duration::from_millis(10));

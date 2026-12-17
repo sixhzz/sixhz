@@ -3,6 +3,7 @@
 
 mod analysis;
 mod app;
+mod blend;
 mod cast;
 mod cast_media;
 // The phone's side of the remote control, and more of the phone below that needs no Android: built
@@ -19,6 +20,7 @@ mod decode;
 mod details;
 mod discord;
 mod dr;
+mod dsd;
 mod eq;
 mod eq_page;
 mod files;
@@ -33,6 +35,7 @@ mod loudness;
 mod lyrics;
 mod meter;
 mod mini;
+mod onward;
 mod open;
 mod organize;
 mod output;
@@ -46,6 +49,8 @@ mod queue;
 mod recap;
 mod remote;
 mod resample;
+mod room;
+mod room_page;
 mod signal;
 mod sleep;
 mod smart;

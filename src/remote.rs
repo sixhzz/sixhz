@@ -17,6 +17,7 @@ use crate::cast::{Cast, Device, Event, Order};
 use crate::cast_media::{Fit, Kinds, Piece, Refusal, Shelf};
 use crate::library::{Library, Track};
 use crate::link;
+use crate::onward::AtEnd;
 use crate::pages::note;
 use crate::qobuz::QobuzCovers;
 use crate::queue::{Entry, Repeat, SavedQueue};
@@ -259,7 +260,7 @@ fn run(app: &mut App, command: Command) -> bool {
             };
             // As a search in the app: alone, so similar tracks follow, or with its album.
             match lib.album_of(&id) {
-                Some(i) if how == How::Play && (!app.settings.autoplay || app.settings.basic) => {
+                Some(i) if how == How::Play && app.settings.ending() != AtEnd::Similar => {
                     let tracks = &lib.albums[i].tracks;
                     let at = tracks.iter().position(|t| t.id == id).unwrap_or(0);
                     add(app, tracks.clone(), at, how);

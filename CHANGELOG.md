@@ -1,5 +1,15 @@
 # Novidades
 
+## 0.11.0
+
+Nos dois:
+
+- Quando o álbum ou a pasta acaba, a música segue para o próximo. Dá para mudar em Reprodução. Nos modos básico e avançado.
+- Transição entre as músicas (crossfade), de 2 a 12 segundos. Faixas seguidas do mesmo álbum continuam sem pausa e sem mistura. No modo avançado.
+- Correção de sala: um arquivo de impulso (WAV) corrige o som das caixas ou do fone. No modo avançado.
+- Arquivos DSD (DSF e DFF), convertidos para PCM nos dois modos. No avançado, também por DoP no modo exclusivo do PC e, no DAC direto do celular, por DoP ou DSD nativo.
+- Arquivos com mais de 2 canais: vão inteiros para o DAC que tem os canais, e nos outros são misturados em 2, sem distorcer. Nos modos básico e avançado.
+
 ## 0.10.0
 
 Nos dois:

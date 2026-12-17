@@ -106,6 +106,10 @@ impl Devices for Phone {
             self.was_direct.replace(Some(id.into()));
             return self.dac.open(id, format, wide, rates);
         }
+        if format.is_raw() {
+            // The mixer would make noise of it.
+            return Err(anyhow!("o mixer do Android não leva DSD"));
+        }
         if let Some(dac) = self.was_direct.take() {
             crate::usb::went_back(&dac);
         }
@@ -125,7 +129,7 @@ impl Devices for Phone {
             }
             opened => (opened?, None),
         };
-        let (stream, layout, rate) = opened;
+        let (stream, layout, rate, channels) = opened;
         let bits = match layout {
             Layout::Float32 => 32,
             Layout::Int { valid, .. } => valid,
@@ -136,6 +140,7 @@ impl Devices for Phone {
             exclusive: false,
             out_bits: bits,
             out_rate: rate,
+            out_channels: channels,
             fallback: if waits {
                 Some(direct::Trouble::NotAllowed.to_string())
             } else {
@@ -147,7 +152,13 @@ impl Devices for Phone {
             opened: Instant::now(),
             drops: self.drops.clone(),
         };
-        let mut stream = finish(stream, PcmFormat { rate, ..format }, layout, watch);
+        let mut stream = finish(
+            stream,
+            PcmFormat { rate, ..format },
+            layout,
+            channels,
+            watch,
+        );
         stream.format = format;
         // It is tried again with another track.
         stream.fallback = fallback.is_some();
@@ -187,12 +198,26 @@ fn number(id: &str) -> Option<i32> {
     id.strip_prefix(crate::outs::PREFIX)?.parse().ok()
 }
 
-/// The first of `rates` that Android takes, with the first error when it takes none.
+/// The first of `rates` that Android takes, with the first error when it takes none. A file with
+/// many channels that Android refuses goes out with two.
 fn open_first(
     format: PcmFormat,
     rates: &[u32],
     output: Option<i32>,
-) -> Result<(AudioStream, Layout, u32)> {
+) -> Result<(AudioStream, Layout, u32, u16)> {
+    let opened = open_with(format, rates, output);
+    if opened.is_ok() || format.channels <= 2 {
+        return opened;
+    }
+    let channels = 2;
+    open_with(PcmFormat { channels, ..format }, rates, output)
+}
+
+fn open_with(
+    format: PcmFormat,
+    rates: &[u32],
+    output: Option<i32>,
+) -> Result<(AudioStream, Layout, u32, u16)> {
     // Floats keep every bit of a 24-bit file; an old phone that refuses them gets 16 bits.
     let ints = Layout::Int {
         store: 16,
@@ -207,7 +232,7 @@ fn open_first(
         for (kind, layout) in kinds {
             let refused = match open_stream(PcmFormat { rate, ..format }, kind, output) {
                 Ok(s) if u32::try_from(s.sample_rate()) == Ok(rate) => {
-                    return Ok((s, layout, rate));
+                    return Ok((s, layout, rate, format.channels));
                 }
                 Ok(_) => anyhow!("o Android não aceitou {} kHz", khz(rate)),
                 Err(e) => e,
@@ -236,8 +261,14 @@ fn open_stream(format: PcmFormat, kind: AudioFormat, output: Option<i32>) -> Res
     Ok(stream)
 }
 
-fn finish(stream: AudioStream, format: PcmFormat, layout: Layout, watch: Watch) -> Stream {
-    let frame_bytes = layout.bytes() * format.channels as usize;
+fn finish(
+    stream: AudioStream,
+    format: PcmFormat,
+    layout: Layout,
+    channels: u16,
+    watch: Watch,
+) -> Stream {
+    let frame_bytes = layout.bytes() * usize::from(channels);
     let port = Aaudio {
         stream,
         frame_bytes,
@@ -250,14 +281,7 @@ fn finish(stream: AudioStream, format: PcmFormat, layout: Layout, watch: Watch) 
         format,
         rate: format.rate,
         resampler: None,
-        converter: Converter {
-            layout,
-            source_bits: format.bits.unwrap_or(24),
-            equalized: false,
-            rng: 0x9E37_79B9,
-            copies: 1,
-            probe: Probe::new(format.rate, format.channels),
-        },
+        converter: Converter::new(layout, format, format.rate, channels),
         exclusive: false,
         fallback: false,
         wide: false,

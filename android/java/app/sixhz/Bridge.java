@@ -62,6 +62,9 @@ public final class Bridge {
     /** A JPEG or a PNG for a cover; empty when it could not be read. */
     static native void picture(byte[] image);
 
+    /** A file the listener chose, with its name; empty when it could not be read. */
+    static native void file(String name, byte[] bytes);
+
     private static String permission(int what) {
         if (what == MUSIC) {
             return Build.VERSION.SDK_INT >= 33
@@ -180,6 +183,13 @@ public final class Bridge {
     static boolean putFile(String path, String from) {
         Context context = app;
         return context != null && Files.put(context, path, from);
+    }
+
+    static void chooseFile() {
+        MainActivity a = activity;
+        if (a != null) {
+            MAIN.post(() -> Files.chooseFile(a));
+        }
     }
 
     static void choosePicture() {

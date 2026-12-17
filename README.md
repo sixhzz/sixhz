@@ -6,11 +6,14 @@ Player de música em alta resolução para Windows e Android, leve e escrito em 
 
 ## O que faz
 
-- Toca FLAC, ALAC, WAV, AIFF, MP3, AAC e Ogg Vorbis.
+- Toca FLAC, ALAC, WAV, AIFF, MP3, AAC, Ogg Vorbis e DSD (DSF e DFF, sem compressão DST).
+- DSD convertido para PCM ou, com o volume em 100% e sem nenhum ajuste de som, sem mudança por DoP. Não dá para mudar o volume de um DSD puro, então em qualquer outro caso ele vira PCM.
+- Mais de 2 canais: inteiros no DAC que os tem, ou misturados em 2.
 - Botões de anterior, tocar/pausar e próxima na miniatura da barra de tarefas.
 - Modo exclusivo (WASAPI): o áudio vai direto ao DAC, na resolução original de cada faixa.
 - Taxa de saída: se o dispositivo não aceita a taxa de uma faixa no modo exclusivo, o sixhz converte com alta qualidade para a melhor que ele aceita. Também dá para escolher sempre uma taxa.
-- Passa de uma faixa para outra sem pausa, quando as duas têm o mesmo formato.
+- Passa de uma faixa para outra sem pausa, quando as duas têm o mesmo formato. Se quiser, uma entra suave sobre a outra (crossfade).
+- Correção de sala por convolução, com um arquivo de impulso (WAV) feito no REW, no rePhase e em outros.
 - Mostra o caminho real do som e só diz "bit-perfect" quando nada é alterado.
 - Medidor de nível (pico e RMS) nos detalhes da qualidade e, se quiser, ao lado do volume.
 - Biblioteca por álbum, artista e faixa, com busca que ignora acentos. Cada nome numa faixa com convidados tem sua própria página, com as participações.
@@ -18,7 +21,7 @@ Player de música em alta resolução para Windows e Android, leve e escrito em 
 - Fila, ordem aleatória, repetição, favoritas, playlists e histórico. Ao abrir, a fila volta pausada no ponto em que parou.
 - Retrospectiva: minutos ouvidos, músicas, artistas e álbuns mais tocados e as horas em que você mais ouve, por mês, por ano ou desde o começo.
 - Mesma vibe: escolha uma música e veja as que soam parecido na sua biblioteca. A análise do som é feita no seu computador, uma vez por música.
-- Continua sozinho: quando a fila está acabando, entram músicas na vibe da última que você escolheu. Dá para desligar em Ajustes.
+- Continua sozinho: no fim do álbum ou da pasta vem o próximo, ou músicas na vibe da última que você escolheu. Dá para desligar em Ajustes.
 - Letra sincronizada: a linha cantada fica em destaque e um clique leva até ela.
 - Timer para dormir: para a música depois de um tempo ou no fim da música ou do álbum.
 - Mini player sempre à frente das outras janelas, compacto ou com a capa grande (Ctrl+Shift+M).
@@ -57,7 +60,7 @@ O sixhz para Android (Android 8 ou mais novo, processador de 64 bits ARM) toca a
 - No PC, ligue "Controlar o sixhz pelo celular" em Ajustes. No celular, abra "No PC", toque em "Procurar PCs na rede" ou digite o endereço mostrado no PC, e digite o mesmo código de 6 dígitos. O PC manda cada arquivo como está, e o celular o decodifica.
 - Em "Saída", escolha onde tocar: alto-falante, fone com fio, Bluetooth, USB ou o PC, que continua a fila do ponto em que ela estava.
 - Controle o que toca no PC: capa, volume, favorita e a fila dele. Para ver a fila e passar a música para o PC, o sixhz do PC precisa ser o 0.8.0 ou mais novo.
-- DAC USB direto: toca em DACs USB Audio Class 1 e 2 sem passar pelo mixer do Android, na taxa e nos bits do arquivo, só em estéreo e PCM. O volume é o do sixhz e começa baixo em cada DAC novo. Se o DAC não tiver a taxa do arquivo, o sixhz converte. É novo e foi testado até agora com um DAC simulado.
+- DAC USB direto: toca em DACs USB Audio Class 1 e 2 sem passar pelo mixer do Android, na taxa e nos bits do arquivo, em PCM, DoP ou DSD nativo. O volume é o do sixhz e começa baixo em cada DAC novo. Se o DAC não tiver a taxa do arquivo, o sixhz converte. É novo e foi testado até agora com um DAC simulado.
 - Nas outras saídas, o mixer do Android pode reamostrar o som. O caminho do som, no player, mostra isso.
 - Playlists, favoritas, notas, contagem de plays e tempo ouvido ficam iguais no celular e no PC, enquanto os dois estão abertos e conectados. O equalizador e os perfis de som também, se você ligar.
 - A biblioteca pode ser vista por pastas, e a música continua depois de fechar o app nos recentes.
@@ -123,7 +126,10 @@ Ajustes, playlists, a fila, o índice da biblioteca e o que você ouviu (`listen
 | `source.rs` | De onde vem a música; um serviço novo implementa `MusicSource` |
 | `qobuz.rs` | Login e favoritas do Qobuz |
 | `decode.rs` | Áudio codificado para PCM |
+| `dsd.rs` | Arquivos DSF e DFF, para PCM, DoP ou DSD nativo |
 | `eq.rs`, `eq_page.rs` | Equalizador e balanço, e a página deles |
+| `room.rs`, `room_page.rs` | Correção de sala por convolução |
+| `blend.rs`, `onward.rs` | Crossfade, e o que vem depois do álbum ou da pasta |
 | `output.rs` | PCM para o dispositivo, por WASAPI (no Android, por AAudio) |
 | `signal.rs` | O caminho do som na tela |
 | `player.rs` | Controles e threads de áudio |

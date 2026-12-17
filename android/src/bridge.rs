@@ -58,6 +58,8 @@ static PROFILE: Mutex<Option<Profile>> = Mutex::new(None);
 static GRANTED: Mutex<Option<(Files, bool)>> = Mutex::new(None);
 /// The picture the listener chose for a cover.
 static PICTURE: Mutex<Option<Vec<u8>>> = Mutex::new(None);
+/// The file the listener chose, with its name.
+static FILE: Mutex<Option<(String, Vec<u8>)>> = Mutex::new(None);
 /// When the sleep timer stops the music, which may be with the screen off.
 static STOP_AT: Mutex<Option<Instant>> = Mutex::new(None);
 
@@ -253,6 +255,22 @@ pub extern "system" fn Java_app_sixhz_Bridge_picture<'caller>(
     repaint();
 }
 
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_sixhz_Bridge_file<'caller>(
+    mut env: EnvUnowned<'caller>,
+    _: JClass<'caller>,
+    name: JString<'caller>,
+    bytes: JByteArray<'caller>,
+) {
+    let file = env
+        .with_env(|env| -> jni::errors::Result<_> {
+            Ok((name.try_to_string(env)?, env.convert_byte_array(&bytes)?))
+        })
+        .resolve::<jni::errors::LogErrorAndDefault>();
+    *lock(&FILE) = Some(file);
+    repaint();
+}
+
 /// Runs `work` with the bridge class, on any thread. Its local references go with it.
 fn java<T: Default>(work: impl FnOnce(&mut Env, &Global<JClass>) -> jni::errors::Result<T>) -> T {
     let Some(java) = JAVA.get() else {
@@ -437,6 +455,16 @@ pub fn put_file(path: &Path, from: &Path) -> bool {
 /// Opens the gallery of Android. What is chosen comes through [`take_picture`].
 pub fn choose_picture() {
     tell(jni_str!("choosePicture"), jni_sig!("()V"), &[]);
+}
+
+/// Lets the listener choose any file, which comes through [`take_file`].
+pub fn choose_file() {
+    tell(jni_str!("chooseFile"), jni_sig!("()V"), &[]);
+}
+
+/// The name and the bytes of the file, which are empty when it could not be read.
+pub fn take_file() -> Option<(String, Vec<u8>)> {
+    lock(&FILE).take()
 }
 
 /// A JPEG or a PNG, empty when it could not be read.

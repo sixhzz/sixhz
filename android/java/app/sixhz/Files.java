@@ -15,6 +15,7 @@ import android.media.MediaScannerConnection;
 import android.net.Uri;
 import android.os.Build;
 import android.provider.MediaStore;
+import android.provider.OpenableColumns;
 import java.io.ByteArrayOutputStream;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
@@ -33,11 +34,13 @@ final class Files {
     static final int WRITE = 61;
     static final int TRASH = 62;
     static final int PICTURE = 63;
+    static final int FILE = 64;
 
     private static final String WRITE_PERMISSION = "android.permission.WRITE_EXTERNAL_STORAGE";
     /** The longest side of a cover, and the largest file that is taken as it is. */
     private static final int SIDE = 1400;
     private static final int LARGEST = 3 << 20;
+    private static final int LARGEST_FILE = 64 << 20;
 
     private Files() {}
 
@@ -138,6 +141,40 @@ final class Files {
         } catch (ActivityNotFoundException none) {
             Bridge.picture(new byte[0]);
         }
+    }
+
+    /** Any file, for what is not music nor a picture. Also without a permission. */
+    static void chooseFile(Activity activity) {
+        Intent intent = new Intent(Intent.ACTION_GET_CONTENT)
+            .addCategory(Intent.CATEGORY_OPENABLE)
+            .setType("*/*");
+        try {
+            activity.startActivityForResult(intent, FILE);
+        } catch (ActivityNotFoundException none) {
+            Bridge.file("", new byte[0]);
+        }
+    }
+
+    static void fileChosen(Context context, Uri uri) {
+        new Thread(() -> {
+            String name = "";
+            byte[] bytes;
+            ContentResolver files = context.getContentResolver();
+            String[] columns = {OpenableColumns.DISPLAY_NAME};
+            try (Cursor row = files.query(uri, columns, null, null, null);
+                    InputStream in = files.openInputStream(uri)) {
+                if (row != null && row.moveToFirst() && row.getString(0) != null) {
+                    name = row.getString(0);
+                }
+                bytes = Http.all(in, LARGEST_FILE + 1);
+                if (bytes.length > LARGEST_FILE) {
+                    bytes = new byte[0];
+                }
+            } catch (IOException | RuntimeException | OutOfMemoryError unreadable) {
+                bytes = new byte[0];
+            }
+            Bridge.file(name, bytes);
+        }, "file").start();
     }
 
     static void chosen(Context context, Uri uri) {

@@ -73,6 +73,10 @@ public class MainActivity extends NativeActivity {
             if (result == RESULT_OK && data != null && data.getData() != null) {
                 Files.chosen(Bridge.app, data.getData());
             }
+        } else if (request == Files.FILE) {
+            if (result == RESULT_OK && data != null && data.getData() != null) {
+                Files.fileChosen(Bridge.app, data.getData());
+            }
         } else if (request != Profiles.REQUEST) {
             super.onActivityResult(request, result, data);
         } else if (result == RESULT_OK && data != null && data.getData() != null) {

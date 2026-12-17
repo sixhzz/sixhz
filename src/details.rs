@@ -11,7 +11,7 @@ use crate::widgets::*;
 use eframe::egui::{self, Align, Context, Id, Label, Layout, RichText, Ui, vec2};
 use lofty::config::ParseOptions;
 use lofty::prelude::*;
-use lofty::probe::Probe;
+
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -89,9 +89,8 @@ impl Details {
 
 pub fn read(path: &Path) -> Facts {
     let options = ParseOptions::new().read_cover_art(false);
-    let file = Probe::open(path)
-        .and_then(|p| p.options(options).read())
-        .ok();
+    let file = crate::dsd::tags(path, options).ok();
+    let dsd = crate::dsd::head_of(path).and_then(Result::ok);
     let props = file.as_ref().map(|f| f.properties());
     let tag = |key: ItemKey| {
         let mut tags = file.as_ref()?.tags().iter();
@@ -102,8 +101,14 @@ pub fn read(path: &Path) -> Facts {
         .or_else(|| lame(path))
         .or_else(|| tag(ItemKey::EncoderSettings));
     Facts {
-        channels: props.and_then(|p| p.channels()),
-        kbps: props.and_then(|p| p.audio_bitrate().or(p.overall_bitrate())),
+        channels: match dsd {
+            Some(head) => u8::try_from(head.channels).ok(),
+            None => props.and_then(|p| p.channels()),
+        },
+        kbps: match dsd {
+            Some(head) => Some(head.kbps()),
+            None => props.and_then(|p| p.audio_bitrate().or(p.overall_bitrate())),
+        },
         encoder: encoder
             .map(|e| e.trim().to_string())
             .filter(|e| !e.is_empty()),
@@ -152,6 +157,10 @@ fn lame_in(frame: &[u8]) -> Option<String> {
 fn rows(track: &Track, facts: Option<&Facts>, known: &Known) -> Vec<(&'static str, String)> {
     let rate = format!("{} kHz", crate::output::khz(track.rate));
     let resolution = match track.bits {
+        Some(1) => {
+            let mega = f64::from(track.rate) / 1e6;
+            format!("1 bit / {} MHz", crate::eq::decimal(mega, 1))
+        }
         Some(bits) => format!("{bits} bits / {rate}"),
         None => rate,
     };

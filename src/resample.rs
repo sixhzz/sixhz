@@ -20,6 +20,12 @@ pub fn supports(from: u32, to: u32) -> bool {
     from > 0 && to > 0 && u64::from(to / gcd(from, to)) <= MAX_PHASES
 }
 
+/// The fewest frames of each rate that last equally long.
+pub fn step(from: u32, to: u32) -> (u32, u32) {
+    let g = gcd(from, to).max(1);
+    (from / g, to / g)
+}
+
 fn gcd(a: u32, b: u32) -> u32 {
     if b == 0 { a } else { gcd(b, a % b) }
 }

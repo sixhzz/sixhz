@@ -21,7 +21,8 @@ mod tests;
 
 use super::{Converter, Layout, RATES, SignalPath, Stream, choose, khz};
 use crate::decode::PcmFormat;
-use crate::meter::Probe;
+use crate::dsd;
+
 use crate::player::Shared;
 use anyhow::Result;
 use desc::{Access, Alt, Clock, Descriptors, Function, Range, Speed, Sync};
@@ -479,10 +480,11 @@ impl Dac {
         (rate > 0).then_some(rate)
     }
 
-    /// The setting for samples of `valid` bits stored in `store`, at `rate`.
-    fn alt(&self, store: u32, valid: u32, channels: u16, rate: u32) -> Option<&Alt> {
+    /// The setting for samples of `valid` bits stored in `store`, at `rate`. `raw` is for DSD as
+    /// it is.
+    fn alt(&self, store: u32, valid: u32, channels: u16, rate: u32, raw: bool) -> Option<&Alt> {
         // A mono file goes out twice, so that it is heard on both sides whatever the DAC does.
-        if channels != 2 {
+        if channels < 2 {
             return None;
         }
         // An odd depth is found under the one above it, which loses nothing it could keep.
@@ -491,9 +493,10 @@ impl Dac {
             24 => bits <= 24,
             _ => bits > 24,
         };
-        let frame = store / 8 * 2;
+        let frame = store / 8 * u32::from(channels);
         (self.found.alts.iter())
-            .filter(|a| a.channels == 2 && a.store == store && deep(a.bits))
+            .filter(|a| u16::from(a.channels) == channels && a.raw == raw)
+            .filter(|a| a.store == store && deep(a.bits))
             .filter(|a| {
                 let most = a.data.capacity(self.speed) / frame;
                 Pacer::fits(rate, self.speed, a.data.shift(), most)
@@ -511,7 +514,7 @@ impl Dac {
     /// The rates among those the app offers that some setting takes.
     pub fn rates(&self) -> Vec<u32> {
         let layouts = [(16, 16), (24, 24), (32, 24), (32, 32)];
-        let takes = |rate| (layouts.iter()).any(|&(s, v)| self.alt(s, v, 2, rate).is_some());
+        let takes = |rate| (layouts.iter()).any(|&(s, v)| self.alt(s, v, 2, rate, false).is_some());
         RATES.into_iter().filter(|&rate| takes(rate)).collect()
     }
 
@@ -519,9 +522,10 @@ impl Dac {
     fn set_up(&self, format: PcmFormat, wide: bool, rates: &[u32]) -> Result<(Alt, u32), Trouble> {
         let mut left = rates.to_vec();
         let mut refused = None;
+        let native = format.dsd == Some(dsd::Way::Native);
         loop {
             let found = choose(format, wide, &left, |store, valid, channels, rate| {
-                self.alt(store, valid, channels, rate)
+                self.alt(store, valid, channels, rate, native)
             });
             let Some((_, _, _, rate, alt)) = found else {
                 let text = format!(
@@ -886,26 +890,32 @@ impl Direct {
             store: alt.store,
             valid: alt.bits,
         };
+        let channels = u16::from(alt.channels);
+        let converter = Converter::new(layout, format, rate, channels);
+        let frame_bytes = usize::from(channels) * layout.bytes();
+        let silence = match format.dsd.filter(|_| format.is_raw()) {
+            Some(way) => {
+                let (mut samples, mut bytes) = (Vec::new(), Vec::new());
+                dsd::silence(way, 2, channels.into(), &mut false, &mut samples);
+                converter.raw(&samples, way, &mut bytes);
+                bytes
+            }
+            None => vec![0; 2 * frame_bytes],
+        };
         let way = Way {
             data: alt.data,
             feedback: alt.feedback,
             speed: dac.speed,
             rate,
-            frame_bytes: 2 * layout.bytes(),
+            frame_bytes,
+            silence,
         };
         let stream = Stream {
             port: Box::new(Wire::new(dac.clone(), way)),
             format,
             rate,
             resampler: None,
-            converter: Converter {
-                layout,
-                source_bits: format.bits.unwrap_or(24),
-                equalized: false,
-                rng: 0x9E37_79B9,
-                copies: usize::from(2 / format.channels.clamp(1, 2)),
-                probe: Probe::new(rate, format.channels),
-            },
+            converter,
             exclusive: true,
             fallback: false,
             wide: false,
@@ -917,6 +927,7 @@ impl Direct {
             exclusive: true,
             out_bits: alt.bits,
             out_rate: rate,
+            out_channels: channels,
             fallback: None,
         };
         Ok((stream, path))

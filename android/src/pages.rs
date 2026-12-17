@@ -8,6 +8,7 @@ use crate::crossfeed::Crossfeed;
 use crate::folders::Folders;
 use crate::icons::{self, Icon};
 use crate::library::{Library, Track};
+use crate::onward::AtEnd;
 use crate::queue::Repeat;
 use crate::source::TrackId;
 use crate::touch::{
@@ -879,6 +880,7 @@ fn settings(app: &mut App, ui: &mut Ui) {
                 crate::lyrics::setting(app, ui);
             }
             crate::lists_page::settings(app, ui);
+            playback(app, ui);
             heading(ui, "Tema");
             ui.horizontal_wrapped(|ui| {
                 for shown in &crate::theme::THEMES {
@@ -942,6 +944,43 @@ fn mode(app: &mut App, ui: &mut Ui) {
         } else {
             "Tudo liberado: equalizador, DAC direto, caminho do som, taxas e as outras funções."
         },
+    );
+}
+
+/// What happens between tracks and at the end of the queue.
+fn playback(app: &mut App, ui: &mut Ui) {
+    heading(ui, "Quando a fila acabar");
+    let ending = app.settings.at_end;
+    ui.horizontal_wrapped(|ui| {
+        for (which, name) in [
+            (AtEnd::Next, "Próximo álbum ou pasta"),
+            (AtEnd::Stop, "Parar"),
+        ] {
+            if touch::chip(ui, name, (ending == AtEnd::Stop) == (which == AtEnd::Stop)).clicked() {
+                app.set_at_end(which);
+            }
+        }
+    });
+    if app.settings.basic {
+        return;
+    }
+    heading(ui, "Transição entre as músicas");
+    let now = app.settings.crossfade;
+    ui.horizontal_wrapped(|ui| {
+        for seconds in (0..=crate::blend::MOST).step_by(2) {
+            let name = match seconds {
+                0 => "Desligada".to_string(),
+                s => format!("{s} s"),
+            };
+            if touch::chip(ui, &name, now == seconds).clicked() {
+                app.set_crossfade(seconds);
+            }
+        }
+    });
+    note(
+        ui,
+        "Uma música entra suave sobre o fim da outra (crossfade). As faixas seguidas de um mesmo \
+         álbum continuam emendadas sem pausa.",
     );
 }
 
@@ -1199,7 +1238,7 @@ pub fn cover_and_words(app: &mut App, ui: &mut Ui, cover: &TrackId, words: [&str
 }
 
 fn short_quality(track: &Track) -> String {
-    match track.bits {
+    match track.bits.filter(|&b| b > 1) {
         Some(b) => format!("{} {b}/{} kHz", track.codec, crate::output::khz(track.rate)),
         None => track.quality(),
     }
@@ -1399,6 +1438,7 @@ fn path(app: &mut App, ui: &mut Ui) {
                         Some(Codec::Is(codec)) => Some(codec.clone()),
                         _ => None,
                     },
+                    extras: app.player.extras(),
                 };
                 let mut path = app.player.path();
                 if let Some(path) = path.as_mut().filter(|p| !p.exclusive) {

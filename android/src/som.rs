@@ -116,6 +116,8 @@ pub fn sound(app: &mut App, ui: &mut Ui) {
                 "Passa um pouco de cada lado para o outro, como em caixas de som, e cansa menos o \
                  ouvido nos fones.",
             );
+            heading(ui, "Correção de sala");
+            room(app, ui);
             heading(ui, "Volume igual");
             ui.horizontal_wrapped(|ui| {
                 for (mode, name) in Leveling::CHOICES {
@@ -147,6 +149,37 @@ pub fn sound(app: &mut App, ui: &mut Ui) {
     if e != app.settings.equalizer {
         app.set_equalizer(e);
     }
+}
+
+/// The impulse file that corrects the headphones or the speakers.
+fn room(app: &mut App, ui: &mut Ui) {
+    let saved = app.settings.room.clone();
+    if !saved.name.is_empty() {
+        ui.horizontal_wrapped(|ui| {
+            for (on, name) in [(false, "Desligada"), (true, "Ligada")] {
+                if chip(ui, name, saved.on == on).clicked() {
+                    app.set_room_on(on);
+                }
+            }
+        });
+        let about = app.impulse().map(crate::room::Impulse::describe);
+        let about = about.map_or_else(|| saved.name.clone(), |a| format!("{}: {a}", saved.name));
+        note(ui, &about);
+        ui.add_space(6.0);
+    }
+    ui.horizontal_wrapped(|ui| {
+        if chip(ui, "Escolher o arquivo de impulso", false).clicked() {
+            crate::bridge::choose_file();
+        }
+        if !saved.name.is_empty() && chip(ui, "Remover", false).clicked() {
+            app.remove_room();
+        }
+    });
+    note(
+        ui,
+        "Um filtro de convolução (arquivo WAV de impulso, como os do REW) corrige o som dos \
+         seus fones ou das caixas. O volume baixa o necessário para o som não distorcer.",
+    );
 }
 
 /// The curve of all that acts, with a point for each band or filter to move with the finger.
@@ -652,6 +685,7 @@ pub fn output(app: &mut App, ui: &mut Ui) {
             limits_of_outputs(app, ui);
             if !app.settings.basic {
                 rates(app, ui);
+                dsd(app, ui);
             }
         }
         ui.add_space(24.0);
@@ -782,6 +816,43 @@ fn places(app: &mut App, ui: &mut Ui) {
 fn warning(ui: &mut Ui, text: &str) {
     let text = RichText::new(text).color(theme().accent).size(15.0);
     ui.add(egui::Label::new(text).wrap());
+}
+
+/// How files in DSD reach the DAC.
+fn dsd(app: &mut App, ui: &mut Ui) {
+    use crate::dsd::Way;
+    heading(ui, "Arquivos DSD");
+    let (now, level) = (app.settings.dsd, !app.settings.dsd_quiet);
+    ui.horizontal_wrapped(|ui| {
+        for (way, name) in Way::ALL {
+            if chip(ui, name, way == now).clicked() {
+                app.set_dsd(way, level);
+            }
+        }
+    });
+    let text = match now {
+        Way::Pcm => "Os arquivos DSF e DFF viram PCM no sixhz e tocam em qualquer saída.",
+        _ => {
+            "O DSD vai sem mudança para o DAC, só na saída direta. Não dá para mudar o volume de \
+             um DSD: ele só sai assim com o volume em 100% e sem equalizador, volume igual, \
+             crossfade nem correção de sala. Fora disso, ou se o DAC não aceitar, vira PCM e as \
+             proteções de volume continuam valendo."
+        }
+    };
+    note(ui, text);
+    ui.add_space(6.0);
+    ui.horizontal_wrapped(|ui| {
+        for (on, name) in [(true, "Igualar o volume"), (false, "Volume original")] {
+            if chip(ui, name, level == on).clicked() {
+                app.set_dsd(now, on);
+            }
+        }
+    });
+    note(
+        ui,
+        "O DSD é gravado mais baixo. Igualar sobe até 6 dB quando ele vira PCM, para ficar como as \
+         outras músicas.",
+    );
 }
 
 fn rates(app: &mut App, ui: &mut Ui) {

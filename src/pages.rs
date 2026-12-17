@@ -3,6 +3,7 @@
 use crate::app::{Action, App, View};
 use crate::library::{Album, Credit, Grade, Library, Track, fold};
 use crate::listens::{Listen, Period, Recap};
+use crate::onward::AtEnd;
 use crate::qobuz::{self, Tab};
 use crate::source::TrackId;
 use crate::theme::THEMES;
@@ -431,7 +432,10 @@ impl App {
         self.cover(ui, cover, 6.0, album.cover_key(), &album.title);
         if album.hi_res() {
             let t = &album.tracks[0];
-            let text = format!("{}/{}", t.bits.unwrap_or(0), crate::output::khz(t.rate));
+            let text = match t.bits.unwrap_or(0) {
+                1 => t.codec.clone(),
+                bits => format!("{bits}/{}", crate::output::khz(t.rate)),
+            };
             badge(ui, cover, &text);
         } else if album.grade() == Some(Grade::Lossy) {
             lossy_tag(ui, cover, &album.tracks[0].codec);
@@ -1101,7 +1105,7 @@ impl App {
             return self.player.toggle();
         }
         // Without the similar ones, the other results are what follows.
-        let similar = self.settings.autoplay && !self.settings.basic;
+        let similar = self.settings.ending() == AtEnd::Similar;
         let alone = list == List::Search && similar;
         self.actions.push(if alone {
             Action::Play(vec![track.clone()], 0)
@@ -1610,9 +1614,7 @@ impl App {
                 ui.label(RichText::new("Tamanho da interface").font(bold(16.0)));
                 self.zoom_choices(ui);
 
-                if !basic {
-                    self.playback_choices(ui);
-                }
+                self.playback_choices(ui);
 
                 ui.add_space(24.0);
                 ui.label(RichText::new("Pastas de música").font(bold(16.0)));
@@ -1723,15 +1725,53 @@ impl App {
     fn playback_choices(&mut self, ui: &mut Ui) {
         ui.add_space(24.0);
         ui.label(RichText::new("Reprodução").font(bold(16.0)));
-        let mut on = self.settings.autoplay;
-        if ui
-            .checkbox(&mut on, "Continuar com músicas parecidas")
-            .clicked()
-        {
-            self.actions.push(Action::SetAutoplay(on));
+        ui.label("Quando a fila acabar");
+        let ending = self.settings.ending();
+        ui.horizontal_wrapped(|ui| {
+            for (which, name) in [
+                (AtEnd::Next, "Próximo álbum ou pasta"),
+                (AtEnd::Similar, "Músicas parecidas"),
+                (AtEnd::Stop, "Parar"),
+            ] {
+                if which == AtEnd::Similar && self.settings.basic {
+                    continue;
+                }
+                if chip(ui, ending == which, name).clicked() && ending != which {
+                    self.actions.push(Action::SetAtEnd(which));
+                }
+            }
+        });
+        let text = match ending {
+            AtEnd::Next => {
+                "Depois de um álbum vem o próximo do artista, e depois o próximo artista. Depois \
+                 de uma pasta vem a próxima pasta."
+            }
+            AtEnd::Similar => {
+                "Quando a fila está acabando, o sixhz põe músicas na mesma vibe da última que \
+                 você escolheu."
+            }
+            AtEnd::Stop => "A música para no fim da fila.",
+        };
+        ui.add(Label::new(RichText::new(text).color(theme().muted)).wrap());
+        if self.settings.basic {
+            return;
         }
-        let text = "Quando a fila está acabando, o sixhz põe músicas na mesma vibe da última que \
-                    você escolheu.";
+        ui.add_space(12.0);
+        ui.label("Transição entre as músicas (crossfade)");
+        let now = self.settings.crossfade;
+        ui.horizontal_wrapped(|ui| {
+            for seconds in (0..=crate::blend::MOST).step_by(2) {
+                let name = match seconds {
+                    0 => "Desligada".to_string(),
+                    s => format!("{s} s"),
+                };
+                if chip(ui, now == seconds, &name).clicked() && now != seconds {
+                    self.actions.push(Action::SetCrossfade(seconds));
+                }
+            }
+        });
+        let text = "Uma música entra suave sobre o fim da outra. As faixas seguidas de um mesmo \
+                    álbum continuam emendadas sem pausa, como foram gravadas.";
         ui.add(Label::new(RichText::new(text).color(theme().muted)).wrap());
         ui.add_space(8.0);
         if secondary_button(ui, icon::EQUALIZER, "Abrir o equalizador").clicked() {
@@ -1779,6 +1819,7 @@ impl App {
                     Com o volume do sixhz em 100%, a reprodução é bit-perfect.";
         ui.add(Label::new(RichText::new(text).color(theme().muted)).wrap());
         self.rate_choice(ui);
+        self.dsd_choice(ui);
         ui.add_space(12.0);
         let mut on = self.settings.meter;
         if ui.checkbox(&mut on, "Mostrar medidor de nível").clicked() {
@@ -1810,6 +1851,34 @@ impl App {
         });
         let text = "No modo exclusivo, Original mantém a taxa de cada arquivo e é bit-perfect sempre que o dispositivo aceita.";
         ui.add(egui::Label::new(RichText::new(text).color(theme().muted)).wrap());
+    }
+
+    /// How DSD files reach the DAC.
+    fn dsd_choice(&mut self, ui: &mut Ui) {
+        use crate::dsd::Way;
+        ui.add_space(12.0);
+        ui.label(RichText::new("Arquivos DSD").font(bold(14.0)));
+        let (now, mut level) = (self.settings.dsd, self.settings.dsd_level);
+        ui.horizontal_wrapped(|ui| {
+            for (way, name) in Way::ALL.into_iter().filter(|w| w.0 != Way::Native) {
+                if chip(ui, now == way, name).clicked() && now != way {
+                    self.actions.push(Action::SetDsd(way, level));
+                }
+            }
+        });
+        let text = if now == Way::Pcm {
+            "Os arquivos DSF e DFF viram PCM no sixhz e tocam em qualquer dispositivo."
+        } else {
+            "O DSD vai sem mudança para o DAC, no modo exclusivo. Não dá para mudar o volume de um \
+             DSD: ele só sai assim com o volume em 100% e sem limite, equalizador, volume igual, \
+             crossfade nem correção de sala. Fora disso, ou se o DAC não aceitar, vira PCM e as \
+             proteções de volume continuam valendo."
+        };
+        ui.add(Label::new(RichText::new(text).color(theme().muted)).wrap());
+        let text = "Igualar o volume do DSD convertido com o das outras músicas (até +6 dB)";
+        if ui.checkbox(&mut level, text).clicked() {
+            self.actions.push(Action::SetDsd(now, level));
+        }
     }
 
     fn leveling_choice(&mut self, ui: &mut Ui) {

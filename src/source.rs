@@ -98,7 +98,7 @@ impl MusicSource for LocalFiles {
 fn embedded(track: &Path) -> Option<Vec<u8>> {
     // Covers are read on the threads of the window and of the server for phones.
     crate::library::allow_large_covers();
-    let file = lofty::read_from_path(track).ok()?;
+    let file = crate::dsd::tags(track, Default::default()).ok()?;
     file.tags()
         .iter()
         .flat_map(|t| t.pictures())

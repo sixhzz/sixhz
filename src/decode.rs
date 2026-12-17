@@ -3,10 +3,12 @@
 //! Samples travel as left-justified `i32`: a 16-bit sample sits in the top 16 bits, a 24-bit one
 //! in the top 24. That is exact for every integer format up to 32 bits.
 
+use crate::dsd::{self, Way};
 use crate::source::Media;
 use anyhow::{Result, anyhow};
-use std::io::{ErrorKind, SeekFrom};
+use std::io::{ErrorKind, Read, Seek, SeekFrom};
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use symphonia::core::audio::conv::ConvertibleSample;
 use symphonia::core::codecs::audio::well_known::{CODEC_ID_AAC, CODEC_ID_ALAC};
 use symphonia::core::codecs::audio::{AudioDecoder, AudioDecoderOptions};
 use symphonia::core::errors::{Error, SeekErrorKind};
@@ -24,6 +26,15 @@ pub struct PcmFormat {
     pub channels: u16,
     /// Bits that carry signal. `None` for lossy codecs, which have no bit depth of their own.
     pub bits: Option<u32>,
+    /// The file is in DSD, and how the samples carry it.
+    pub dsd: Option<Way>,
+}
+
+impl PcmFormat {
+    /// DSD as it is: nothing may touch these samples, not even the volume.
+    pub fn is_raw(self) -> bool {
+        matches!(self.dsd, Some(Way::Dop | Way::Native))
+    }
 }
 
 /// A damaged file can make a codec panic. That costs the file, not the thread that reads it.
@@ -131,6 +142,75 @@ fn music_span(reader: &mut dyn FormatReader, frames: u64, start: Option<u64>) ->
 }
 
 pub struct Source {
+    kind: Kind,
+    pub position: u64,
+}
+
+enum Kind {
+    Coded(Box<Coded>),
+    Dsd(Box<dsd::Reader>),
+}
+
+impl Source {
+    /// A start after the end is not an error: there is just nothing left. DSD comes as PCM.
+    pub fn open(media: Media, start_secs: f64) -> Result<Source> {
+        Source::open_as(media, start_secs, Way::Pcm)
+    }
+
+    /// With DSD the way the output takes it.
+    pub fn open_as(mut media: Media, start_secs: f64, way: Way) -> Result<Source> {
+        let failed = |e: std::io::Error| explain("erro de leitura", e.into());
+        if media.stream.is_seekable() {
+            let mut head = Vec::new();
+            (&mut media.stream)
+                .take(16)
+                .read_to_end(&mut head)
+                .map_err(failed)?;
+            media.stream.rewind().map_err(failed)?;
+            if dsd::is_dsd(&head) {
+                let reader = dsd::Reader::open(media.stream, start_secs, way)?;
+                return Ok(Source {
+                    position: reader.position(),
+                    kind: Kind::Dsd(Box::new(reader)),
+                });
+            }
+        }
+        let coded = Coded::open(media, start_secs)?;
+        Ok(Source {
+            position: coded.position,
+            kind: Kind::Coded(Box::new(coded)),
+        })
+    }
+
+    pub fn is_dsd(&self) -> bool {
+        matches!(self.kind, Kind::Dsd(_))
+    }
+
+    /// Decodes the next block into `out` (cleared first). `Ok(None)` means the track ended.
+    pub fn next(&mut self, out: &mut Vec<i32>) -> Result<Option<PcmFormat>> {
+        self.next_as(out)
+    }
+
+    /// The same with samples of another kind, such as floats, which may go over full scale.
+    pub fn next_as<S: ConvertibleSample>(&mut self, out: &mut Vec<S>) -> Result<Option<PcmFormat>> {
+        match &mut self.kind {
+            Kind::Coded(coded) => {
+                let format = coded.next_as(out)?;
+                self.position = coded.position;
+                Ok(format)
+            }
+            Kind::Dsd(reader) => {
+                out.clear();
+                let format = reader.next(|s| out.push(S::from_sample(s)))?;
+                self.position = reader.position();
+                Ok(format)
+            }
+        }
+    }
+}
+
+/// What symphonia decodes.
+struct Coded {
     reader: Box<dyn FormatReader>,
     decoder: Box<dyn AudioDecoder>,
     track_id: u32,
@@ -141,12 +221,11 @@ pub struct Source {
     length: Option<u64>,
     /// Frames still to drop: the delay, or after a seek that landed before the target.
     skip: u64,
-    pub position: u64,
+    position: u64,
 }
 
-impl Source {
-    /// A start after the end is not an error: there is just nothing left.
-    pub fn open(mut media: Media, start_secs: f64) -> Result<Source> {
+impl Coded {
+    fn open(mut media: Media, start_secs: f64) -> Result<Coded> {
         let mut mp4 = None;
         if media.stream.is_seekable() {
             mp4 = mp4_start(&mut *media.stream);
@@ -188,7 +267,7 @@ impl Source {
         let frames = track.num_frames.filter(|n| aac && *n > 0);
         let span = frames.map(|n| music_span(&mut *reader, n, mp4));
         let delay = span.map_or(0, |s| s.0);
-        let mut source = Source {
+        let mut source = Coded {
             reader,
             decoder,
             track_id,
@@ -232,8 +311,7 @@ impl Source {
         Ok(())
     }
 
-    /// Decodes the next block into `out` (cleared first). `Ok(None)` means the track ended.
-    pub fn next(&mut self, out: &mut Vec<i32>) -> Result<Option<PcmFormat>> {
+    fn next_as<S: ConvertibleSample>(&mut self, out: &mut Vec<S>) -> Result<Option<PcmFormat>> {
         loop {
             let left = self.length.map(|n| n.saturating_sub(self.position));
             if left == Some(0) {
@@ -271,9 +349,10 @@ impl Source {
                 rate: buf.spec().rate(),
                 channels: buf.spec().channels().count() as u16,
                 bits: self.bits,
+                dsd: None,
             };
             out.clear();
-            buf.copy_to_vec_interleaved::<i32>(out);
+            buf.copy_to_vec_interleaved::<S>(out);
             let channels = format.channels as u64;
             if self.skip > 0 {
                 let drop = self.skip.min(frames);

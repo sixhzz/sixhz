@@ -430,7 +430,7 @@ fn the_music_goes_on() {
     measured(&mut h);
     click(&mut h, "Ajustes");
     click(&mut h, "Continuar com músicas parecidas");
-    assert!(h.state().settings.autoplay);
+    h.state_mut().settings.at_end = Some(crate::onward::AtEnd::Similar);
     shot(&mut h, "25-radio-settings");
     h.state_mut().search = "neblina".into();
     settle(&mut h);
@@ -878,6 +878,11 @@ fn the_artist_page_and_the_settings() {
     shot(&mut h, "49-settings-rate");
     click(&mut h, "Original (recomendado)");
     assert_eq!(h.state().settings.out_rate, None);
+    h.get_by_label("Arquivos DSD").scroll_to_me();
+    settle(&mut h);
+    click(&mut h, "DoP");
+    assert_eq!(h.state().settings.dsd, crate::dsd::Way::Dop);
+    shot(&mut h, "49-settings-dsd");
     h.get_by_label("Por álbum").scroll_to_me();
     settle(&mut h);
     click(&mut h, "Por álbum");

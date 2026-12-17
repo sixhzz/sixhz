@@ -92,6 +92,8 @@ pub struct Alt {
     /// Bits each sample takes, and how many of them count.
     pub store: u32,
     pub bits: u32,
+    /// For DSD as it is, in words of 32 bits, and not for PCM.
+    pub raw: bool,
     /// The terminal where the sound enters the DAC.
     pub link: u8,
     /// Empty for class 2, whose clock knows them.
@@ -302,6 +304,7 @@ struct Open {
     link: u8,
     channels: u8,
     pcm: bool,
+    raw: bool,
     store: u32,
     bits: u32,
     rates: Vec<Range>,
@@ -312,8 +315,10 @@ impl Open {
     fn general(&mut self, d: &[u8]) {
         self.link = byte(d, 3);
         if self.second {
-            // Bit 0 of the formats is PCM; the raw data of DSD is another one.
-            self.pcm = byte(d, 5) == 1 && number(d, 6, 4) & 1 != 0;
+            // Bit 0 of the formats is PCM, and the last one raw data, which is how DSD goes.
+            let formats = number(d, 6, 4);
+            self.pcm = byte(d, 5) == 1 && formats & 1 != 0;
+            self.raw = byte(d, 5) == 1 && !self.pcm && formats >> 31 != 0;
             self.channels = byte(d, 10);
         } else {
             self.pcm = number(d, 5, 2) == 1;
@@ -322,7 +327,7 @@ impl Open {
 
     fn format(&mut self, d: &[u8]) {
         if byte(d, 3) != 1 {
-            self.pcm = false;
+            (self.pcm, self.raw) = (false, false);
             return;
         }
         let at = if self.second { 4 } else { 5 };
@@ -376,8 +381,11 @@ impl Open {
     fn close(self) -> Option<Alt> {
         let out = |e: &&(Endpoint, u8, u8)| e.0.address & 0x80 == 0;
         let &(data, _, partner) = self.endpoints.iter().find(out)?;
-        let whole = matches!(self.store, 16 | 24 | 32) && self.bits >= 16;
-        if !self.pcm || !whole || self.channels == 0 || data.size & 0x7FF == 0 {
+        let whole = match self.raw {
+            true => self.store == 32,
+            false => self.pcm && matches!(self.store, 16 | 24 | 32) && self.bits >= 16,
+        };
+        if !whole || self.channels == 0 || data.size & 0x7FF == 0 {
             return None;
         }
         // An input next to it that says it is feedback, or that the output names. One that only
@@ -392,7 +400,8 @@ impl Open {
             setting: self.setting,
             channels: self.channels,
             store: self.store,
-            bits: self.bits,
+            bits: if self.raw { 32 } else { self.bits },
+            raw: self.raw,
             link: self.link,
             rates: self.rates,
             data,
@@ -712,7 +721,10 @@ pub mod tests {
             .iter()
             .map(|a| (a.setting, a.store, a.bits))
             .collect();
-        assert_eq!(formats, [(1, 16, 16), (2, 24, 24), (3, 32, 32)], "DSD too?");
+        let pcm = [(1, 16, 16), (2, 24, 24), (3, 32, 32)];
+        assert_eq!((&formats[..3], formats[3]), (&pcm[..], (9, 32, 32)));
+        // The last one is for DSD.
+        assert_eq!(d.alts.iter().position(|a| a.raw), Some(3));
         let alt = &d.alts[0];
         assert_eq!((alt.channels, alt.link, alt.interface), (2, 2, 1));
         assert_eq!(alt.data.sync, Sync::Async);

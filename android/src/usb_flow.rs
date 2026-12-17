@@ -133,6 +133,16 @@ pub struct Way {
     pub speed: Speed,
     pub rate: u32,
     pub frame_bytes: usize,
+    /// Two frames without sound: zeros, or for DSD the pattern that means it.
+    pub silence: Vec<u8>,
+}
+
+impl Way {
+    /// Makes `out` `size` bytes long with silence. What is there is whole frames.
+    fn fill(&self, out: &mut Vec<u8>, size: usize) {
+        let missing = size.saturating_sub(out.len());
+        out.extend(self.silence.iter().cycle().take(missing));
+    }
 }
 
 struct Flow {
@@ -176,10 +186,12 @@ impl Wire {
         let in_part = |e: &Endpoint| ((way.speed.ticks() * PART / 1000) >> e.shift()).max(1);
         let packets = in_part(&way.data) as usize;
         let ear_packets = way.feedback.as_ref().map_or(0, in_part) as usize;
+        let mut fifo = Vec::new();
+        way.fill(&mut fifo, frames(way.rate, LEAD) * way.frame_bytes);
         let flow = Flow {
             pacer: Pacer::new(way.rate, way.speed, way.data.shift(), most),
             ear: way.feedback.map(|_| Ear::new(way.speed)),
-            fifo: vec![0; frames(way.rate, LEAD) * way.frame_bytes],
+            fifo,
             gone: 0,
             next: Vec::new(),
             flying: VecDeque::new(),
@@ -291,7 +303,7 @@ impl Wire {
                 if f.flown >= self.frames(LOW) {
                     break;
                 }
-                f.fifo.resize(f.gone + bytes, 0);
+                self.way.fill(&mut f.fifo, f.gone + bytes);
             }
             let mut t = f.spare.pop().unwrap_or_default();
             let size = self.way.frame_bytes as u32;

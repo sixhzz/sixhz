@@ -2,10 +2,12 @@
 //! left and right.
 
 use crate::crossfeed::{Crossfeed, Crossfeeder};
+use crate::room::{Impulse, Room};
 use serde::{Deserialize, Serialize};
 use std::f64::consts::{PI, SQRT_2, TAU};
 use std::ops::RangeInclusive;
 use std::path::Path;
+use std::sync::Arc;
 
 pub const COUNT: usize = 10;
 /// The middle of each band, in hertz, one octave apart.
@@ -378,6 +380,10 @@ pub struct Processor {
     memory: Vec<[[f64; 2]; COUNT]>,
     /// Comes after the bands, still in full precision. Only stereo has it.
     crossfeed: Crossfeeder,
+    /// Comes before everything else.
+    room: Room,
+    /// What comes in, in full precision.
+    sound: Vec<f64>,
     frame: Vec<f64>,
     out: Vec<i32>,
 }
@@ -403,6 +409,8 @@ impl Processor {
             headroom: 1.0,
             memory: Vec::new(),
             crossfeed: Crossfeeder::new(),
+            room: Room::default(),
+            sound: Vec::new(),
             frame: Vec::new(),
             out: Vec::new(),
         };
@@ -419,6 +427,15 @@ impl Processor {
         self.crossfeed.set(equalizer.crossfeed);
     }
 
+    pub fn set_room(&mut self, impulse: Option<Arc<Impulse>>) {
+        self.room.set(impulse);
+    }
+
+    /// Frames that still come out after the music ends.
+    pub fn tail(&self) -> usize {
+        self.room.tail()
+    }
+
     /// The shape of the samples to come. A new one starts with the final values.
     pub fn prepare(&mut self, rate: u32, channels: u16) {
         let new = (rate as f64, channels.max(1) as usize);
@@ -430,17 +447,19 @@ impl Processor {
             self.crossfeed.reset();
         }
         self.crossfeed.prepare(rate);
+        self.room.prepare(rate, self.channels);
     }
 
     /// Forgets the sound before, when another track or place starts.
     pub fn forget(&mut self) {
+        self.room.forget();
         self.crossfeed.reset();
     }
 
     /// True while there is nothing to do, and the samples should not come through here.
     pub fn is_idle(&self) -> bool {
         let crossfeed = self.channels == 2 && !self.crossfeed.is_idle();
-        self.target.is_flat() && self.now.is_flat() && !crossfeed
+        self.target.is_flat() && self.now.is_flat() && !crossfeed && self.room.is_idle()
     }
 
     fn rebuild(&mut self) {
@@ -480,7 +499,11 @@ impl Processor {
     pub fn process(&mut self, samples: &[i32]) -> &[i32] {
         let mut out = std::mem::take(&mut self.out);
         out.clear();
-        for part in samples.chunks(STEP * self.channels) {
+        let mut sound = std::mem::take(&mut self.sound);
+        sound.clear();
+        sound.extend(samples.iter().map(|&s| f64::from(s)));
+        self.room.run(&mut sound);
+        for part in sound.chunks(STEP * self.channels) {
             let mut sides = self.sides();
             let mut mixes = self.filters.map(|f| f.mix);
             if self.now != self.target {
@@ -505,7 +528,7 @@ impl Processor {
                 }
                 self.frame.clear();
                 for (c, &s) in frame.iter().enumerate() {
-                    let mut x = s as f64 * sides[c.min(1)];
+                    let mut x = s * sides[c.min(1)];
                     let memory = &mut self.memory[c];
                     for ((f, mix), m) in self.filters.iter().zip(mixes).zip(memory) {
                         x = f.run(x, mix, m);
@@ -526,6 +549,7 @@ impl Processor {
             }
             self.crossfeed.settle();
         }
+        self.sound = sound;
         self.out = out;
         &self.out
     }

@@ -15,6 +15,7 @@ use crate::link::{self, Here, Listing};
 use crate::lists::{Listed, Lists};
 use crate::loudness::{Leveling, Levels};
 use crate::lyrics::LyricsPage;
+use crate::onward::AtEnd;
 use crate::output::DeviceInfo;
 use crate::outs::{self, Chosen, Out, Rate};
 use crate::pc::Remote;
@@ -160,6 +161,10 @@ pub struct App {
     store: Store,
     pub lib: Arc<Library>,
     pub pc_lib: Arc<Library>,
+    /// Says what plays after the queue.
+    guide: crate::onward::Guide,
+    /// The impulse of the room correction, once it was needed.
+    impulse: Option<Arc<crate::room::Impulse>>,
     pc_files: PcFiles,
     covers: Covers,
     levels: Levels,
@@ -307,6 +312,8 @@ impl App {
             store,
             lib,
             pc_lib,
+            guide: Default::default(),
+            impulse: None,
             pc_files,
             covers: Covers::new(ctx, sources),
             levels: Levels::new((work, measures.loudness)),
@@ -335,6 +342,9 @@ impl App {
             held,
             settings,
         };
+        app.apply_crossfade();
+        app.apply_dsd();
+        app.apply_room();
         app.follow_levels();
         app.follow_outputs();
         app.follow_pc(ctx);
@@ -503,6 +513,9 @@ impl App {
         self.changed();
         self.player.readout().turn_off(basic);
         self.player.set_equalizer(self.equalizer());
+        self.apply_crossfade();
+        self.apply_dsd();
+        self.apply_room();
         if basic {
             // What was measured is let go of, and the thread that measures ends.
             if let Some(saved) = self.levels.save() {
@@ -558,6 +571,78 @@ impl App {
             _ => Arc::new(self.levels.table(&self.lib)),
         };
         self.player.set_leveling(leveling, table);
+    }
+
+    pub fn set_at_end(&mut self, ending: AtEnd) {
+        self.settings.at_end = ending;
+        self.changed();
+    }
+
+    pub fn set_crossfade(&mut self, seconds: u8) {
+        self.settings.crossfade = seconds;
+        self.apply_crossfade();
+        self.changed();
+    }
+
+    /// Only of the advanced mode.
+    fn apply_crossfade(&self) {
+        let basic = self.settings.basic;
+        self.player
+            .set_crossfade(if basic { 0 } else { self.settings.crossfade });
+    }
+
+    /// Tells the player which impulse corrects the sound, reading it when it is first needed.
+    fn apply_room(&mut self) {
+        let on = self.settings.room.on && !self.settings.basic;
+        if on && self.impulse.is_none() {
+            self.impulse = self.settings.room.load(self.store.dir());
+        }
+        self.player.set_room(self.impulse.clone().filter(|_| on));
+    }
+
+    pub fn impulse(&self) -> Option<&crate::room::Impulse> {
+        self.impulse.as_deref()
+    }
+
+    pub fn set_room_on(&mut self, on: bool) {
+        self.settings.room.on = on;
+        self.apply_room();
+        self.changed();
+    }
+
+    /// The file the listener chose for the correction of the room.
+    fn take_room(&mut self, name: &str, bytes: Vec<u8>) {
+        if bytes.is_empty() {
+            return self.notify("Não foi possível ler o arquivo.");
+        }
+        match crate::room::Choice::take(self.store.dir(), name, bytes) {
+            Ok((choice, impulse)) => {
+                self.settings.room = choice;
+                self.impulse = Some(impulse);
+                self.apply_room();
+                self.changed();
+            }
+            Err(text) => self.notify(text),
+        }
+    }
+
+    pub fn remove_room(&mut self) {
+        self.settings.room.remove(self.store.dir());
+        self.impulse = None;
+        self.apply_room();
+        self.changed();
+    }
+
+    /// Tells the player what comes after the queue, unless the sleep timer ends with it. It goes
+    /// on knowing while there are no screens.
+    fn follow_ending(&mut self) {
+        let goes_on = self.settings.at_end != AtEnd::Stop && !self.sleep.ends_the_queue();
+        let libs = if goes_on {
+            vec![&self.lib, &self.pc_lib]
+        } else {
+            vec![]
+        };
+        self.guide.follow(&self.player, &libs);
     }
 
     /// Plays `tracks` from `start` on, here or on the PC, wherever the music goes now.
@@ -659,6 +744,21 @@ impl App {
         if self.remote.on {
             self.bring_back();
         }
+    }
+
+    pub fn set_dsd(&mut self, way: crate::dsd::Way, level: bool) {
+        (self.settings.dsd, self.settings.dsd_quiet) = (way, !level);
+        self.changed();
+        self.apply_dsd();
+    }
+
+    /// In the basic mode DSD always becomes PCM.
+    fn apply_dsd(&self) {
+        let way = match self.settings.basic {
+            true => crate::dsd::Way::Pcm,
+            false => self.settings.dsd,
+        };
+        self.player.set_dsd(way, !self.settings.dsd_quiet);
     }
 
     pub fn set_rate(&mut self, rate: Rate) {
@@ -906,6 +1006,10 @@ impl App {
         }
         if let Some(text) = crate::sleep::tick(self, ctx) {
             self.notify(text);
+        }
+        self.follow_ending();
+        if let Some((name, bytes)) = bridge::take_file() {
+            self.take_room(&name, bytes);
         }
         bridge::stop_at(self.sleep.fade_end());
         if self.levels.update()

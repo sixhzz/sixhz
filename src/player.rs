@@ -1,16 +1,20 @@
 //! Playback control. The interface talks to [`Player`]; a decoder thread reads ahead and an
 //! output thread feeds the device, so neither a slow disk nor a slow frame interrupts the sound.
 
+use crate::blend::Blend;
 use crate::cast::{Cast, Device, Note};
 use crate::decode::{PcmFormat, Source, guarded};
+use crate::dsd::Way;
 use crate::eq::Equalizer;
 use crate::library::Track;
 use crate::listens::{Listen, Meter};
 use crate::loudness::{self, Leveling, Table};
+use crate::onward::Onward;
 use crate::output::{self, SignalPath};
 use crate::queue::{Entry, Queue, Repeat, SavedQueue};
+use crate::room::Impulse;
 use crate::source::{Sources, TrackId};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed, Release};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender, TrySendError};
@@ -33,6 +37,8 @@ pub struct Chunk {
     pub level: f64,
     /// Marks the end of the queue; carries no audio.
     pub end: bool,
+    /// Another track is mixed into this one, so the samples are no longer those of a file.
+    pub mixed: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -72,7 +78,14 @@ struct State {
     exclusive: bool,
     /// The rate exclusive mode plays at, `None` for each file's own.
     out_rate: Option<u32>,
+    /// How DSD goes to the DAC, whether it is made as loud as other music when it is converted,
+    /// and the ways the output in use turned out not to take.
+    dsd: Way,
+    dsd_level: bool,
+    dsd_refused: Vec<Way>,
     equalizer: Equalizer,
+    /// The correction of the room or the headphones.
+    room: Option<Arc<Impulse>>,
     leveling: Leveling,
     gains: Table,
     /// The gain in dB given to the latest queue entries the decoder opened.
@@ -112,6 +125,10 @@ pub struct Shared {
     pub devices: AtomicU64,
     /// Sleeps while paused, until [`Shared::wake`].
     output: OnceLock<Thread>,
+    /// How long one track comes in over the end of another, in seconds. 0 is off.
+    crossfade: AtomicU32,
+    /// What plays after the end of the queue, when the listener wants the music to go on.
+    onward: Mutex<Option<Arc<Onward>>>,
 }
 
 impl Shared {
@@ -139,7 +156,49 @@ impl Shared {
             ended: AtomicU64::new(0),
             devices: AtomicU64::new(0),
             output: OnceLock::new(),
+            crossfade: AtomicU32::new(0),
+            onward: Mutex::default(),
         })
+    }
+
+    fn crossfade(&self) -> f64 {
+        f64::from(self.crossfade.load(Relaxed))
+    }
+
+    /// True when `to` comes in over the end of `from`. The tracks of an album follow each other
+    /// as they were recorded.
+    fn blends(&self, from: u64, to: u64) -> bool {
+        let queue = self.queue();
+        let (Some(a), Some(b)) = (queue.get(from), queue.get(to)) else {
+            return false;
+        };
+        from != to && (queue.shuffle || !loudness::album_in_order(&[&a.track, &b.track], 0))
+    }
+
+    /// Puts what comes next at the end of the queue when `last` is the end of it. The search for
+    /// it does not hold the queue, which the output thread also needs.
+    fn lengthen(&self, last: u64) {
+        let onward = (self.onward.lock()).unwrap_or_else(|e| e.into_inner());
+        let Some(onward) = onward.clone() else {
+            return;
+        };
+        let ends = |queue: &Queue| {
+            queue.index(last).is_some()
+                && queue.end_after != Some(last)
+                && queue.after(last).is_none()
+        };
+        let tracks: Vec<Arc<Track>> = {
+            let queue = self.queue();
+            if !ends(&queue) {
+                return;
+            }
+            queue.entries.iter().map(|e| e.track.clone()).collect()
+        };
+        let next = onward(&tracks);
+        let mut queue = self.queue();
+        if !next.is_empty() && ends(&queue) {
+            queue.append_auto(next);
+        }
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
@@ -217,13 +276,18 @@ impl Shared {
         self.state().equalizer.clone()
     }
 
+    pub fn room(&self) -> Option<Arc<Impulse>> {
+        self.state().room.clone()
+    }
+
     /// True when the loudness of tracks is evened out, which changes the samples.
     pub fn leveled(&self) -> bool {
         self.state().leveling != Leveling::Off
     }
 
     /// The gain in dB for the entry that starts now, as the mode and the queue around it say.
-    fn level_db(&self, uid: u64) -> f64 {
+    /// `dsd` is for DSD turned into PCM, which is recorded 6 dB lower than other music.
+    fn level_db(&self, uid: u64, dsd: bool) -> f64 {
         let mut s = self.state();
         let queue = self.queue();
         let tracks: Vec<&Track> = queue.entries.iter().map(|e| &*e.track).collect();
@@ -231,7 +295,13 @@ impl Shared {
             return 0.0;
         };
         let in_order = !queue.shuffle && loudness::album_in_order(&tracks, at);
-        let db = loudness::choose(s.leveling, s.gains.get(&tracks[at].id), in_order);
+        let gains = s.gains.get(&tracks[at].id).copied();
+        let mut db = loudness::choose(s.leveling, gains.as_ref(), in_order);
+        if dsd && s.dsd_level && db == 0.0 {
+            let known = gains.and_then(|g| g.album.or(g.track));
+            let peak = known.and_then(|g| g.peak);
+            db = loudness::Gain { db: 6.0, peak }.safe_db().max(0.0);
+        }
         drop(queue);
         s.levels.retain(|l| l.0 != uid);
         s.levels.push((uid, db));
@@ -255,6 +325,49 @@ impl Shared {
 
     pub fn set_path(&self, path: Option<SignalPath>) {
         self.state().path = path;
+    }
+
+    /// The way DSD goes out now. As it is only when nothing has to change the sound: the volume
+    /// cannot be turned down in DSD, so with any other volume than the full one it becomes PCM,
+    /// and the limits and low volumes that protect the listener always hold.
+    pub fn dsd_way(&self) -> Way {
+        let s = self.state();
+        let direct = (s.device.as_ref()).is_some_and(|d| d.starts_with(output::USB));
+        let gain = if direct {
+            self.direct_gain()
+        } else {
+            self.gain()
+        };
+        let untouched = gain == 1.0
+            && !s.equalizer.changes_sound()
+            && s.leveling == Leveling::Off
+            && s.room.is_none()
+            && self.crossfade() == 0.0;
+        if !untouched || !(direct || s.exclusive) {
+            return Way::Pcm;
+        }
+        let ways: &[Way] = match s.dsd {
+            Way::Pcm => &[],
+            Way::Dop => &[Way::Dop],
+            Way::Native => &[Way::Native, Way::Dop],
+        };
+        let takes = |w: &&Way| !s.dsd_refused.contains(w);
+        ways.iter().find(takes).copied().unwrap_or_default()
+    }
+
+    #[cfg(test)]
+    pub fn choose_dsd(&self, way: Way) {
+        self.state().dsd = way;
+    }
+
+    /// The output does not take DSD this way.
+    pub fn refuse_dsd(&self, way: Way) {
+        self.state().dsd_refused.push(way);
+    }
+
+    /// Another output may take what the last one did not.
+    pub fn forget_refused(&self) {
+        self.state().dsd_refused.clear();
     }
 
     pub fn set_status(&self, status: Status, generation: u64) {
@@ -656,6 +769,9 @@ impl Player {
 
     pub fn next(&self) {
         let playing = self.shared.state().playing;
+        if let Some(uid) = playing {
+            self.shared.lengthen(uid);
+        }
         let next = playing.and_then(|u| self.shared.queue().skip_from(u));
         if let Some(uid) = next {
             self.start(uid, 0.0);
@@ -763,9 +879,72 @@ impl Player {
         }
     }
 
+    /// For how many seconds one track comes in over the end of another, 0 to join them as they
+    /// are. Takes effect from the next track that is read.
+    pub fn set_crossfade(&self, seconds: u8) {
+        let seconds = seconds.min(crate::blend::MOST);
+        self.shared.crossfade.store(seconds.into(), Relaxed);
+    }
+
+    /// See [`crate::onward::Guide`].
+    pub fn set_onward(&self, onward: Option<Arc<Onward>>) {
+        *(self.shared.onward.lock()).unwrap_or_else(|e| e.into_inner()) = onward;
+        self.queue_changed();
+    }
+
     /// Heard within a tenth of a second: it works on what is about to go to the device.
     pub fn set_equalizer(&self, equalizer: Equalizer) {
         self.shared.state().equalizer = equalizer;
+        self.shared.equalizer_version.fetch_add(1, AcqRel);
+    }
+
+    /// What changes the sound besides what the equalizer page has, for the signal path.
+    pub fn extras(&self) -> Vec<(&'static str, String)> {
+        let s = self.shared.state();
+        let mut all = Vec::new();
+        if let Some(room) = &s.room {
+            all.push(("Correção de sala", room.name.clone()));
+        }
+        let converted = s
+            .path
+            .as_ref()
+            .is_some_and(|p| p.source.dsd == Some(Way::Pcm));
+        let level = s.levels.iter().find(|l| Some(l.0) == s.playing);
+        if converted
+            && s.leveling == Leveling::Off
+            && let Some((_, db)) = level.filter(|l| l.1 > 0.0)
+        {
+            let text = format!(
+                "+{} dB, igual às outras músicas",
+                crate::eq::decimal(*db, 1)
+            );
+            all.push(("Volume do DSD", text));
+        }
+        all
+    }
+
+    /// How DSD goes to the DAC, and whether it is made as loud as other music in PCM.
+    pub fn set_dsd(&self, way: Way, level: bool) {
+        let mut s = self.shared.state();
+        if (s.dsd, s.dsd_level) == (way, level) {
+            return;
+        }
+        (s.dsd, s.dsd_level) = (way, level);
+        let plays = s.path.as_ref().is_some_and(|p| p.source.dsd.is_some());
+        drop(s);
+        if plays {
+            self.reopen();
+        }
+    }
+
+    /// Corrects the room with this impulse, or with none.
+    pub fn set_room(&self, room: Option<Arc<Impulse>>) {
+        let rate = self.path().map(|p| p.out_rate);
+        if let (Some(room), Some(rate)) = (&room, rate) {
+            // Here, so that the output thread finds it ready.
+            room.prepare(rate);
+        }
+        self.shared.state().room = room;
         self.shared.equalizer_version.fetch_add(1, AcqRel);
     }
 
@@ -797,6 +976,7 @@ impl Player {
 
     /// Opens the device again with the new output settings, from where the music is.
     fn reopen(&self) {
+        self.shared.forget_refused();
         self.shared.config_version.fetch_add(1, AcqRel);
         self.shared.wake();
         if self.is_playing() {
@@ -917,6 +1097,9 @@ impl Player {
     fn cast_finished(&self) {
         let uid = self.shared.state().playing;
         self.shared.finished(self.shared.generation.load(Acquire));
+        if let Some(uid) = uid {
+            self.shared.lengthen(uid);
+        }
         let next = uid.and_then(|u| self.shared.queue().follows(u, false));
         if let Some(next) = next {
             self.start(next, 0.0);
@@ -1019,6 +1202,75 @@ struct Job {
     level: f64,
     /// Some sound came from it, or it was opened at a later point and ends at once.
     heard: bool,
+    /// How long the library says it is, 0 when that is not known.
+    seconds: f64,
+}
+
+impl Job {
+    /// For how long this track may share the sound with another, when `wanted` is asked for.
+    fn overlap(&self, wanted: f64) -> f64 {
+        if self.seconds > 0.0 {
+            wanted.min(self.seconds / 2.0)
+        } else {
+            wanted
+        }
+    }
+}
+
+/// Where one track meets the next. Near its end a track is kept back, until it is known what it
+/// is mixed with.
+#[derive(Default)]
+struct Seam {
+    held: VecDeque<Chunk>,
+    /// The end of the track before, until the first sound of this one.
+    leaving: Vec<Chunk>,
+    blend: Option<Blend>,
+}
+
+impl Seam {
+    /// Takes the next piece of `job`, and puts in `out` what can be heard by now.
+    fn push(&mut self, mut chunk: Chunk, job: &Job, wanted: f64, out: &mut VecDeque<Chunk>) {
+        // DSD cannot be mixed.
+        let wanted = if chunk.format.is_raw() { 0.0 } else { wanted };
+        if !self.leaving.is_empty() {
+            let tail = std::mem::take(&mut self.leaving);
+            let (before, blend) = Blend::new(tail, &chunk, job.overlap(wanted));
+            out.extend(before);
+            self.blend = blend;
+        }
+        if let Some(blend) = &mut self.blend {
+            blend.mix(&mut chunk);
+            if blend.is_over() {
+                self.blend = None;
+            }
+        }
+        let overlap = job.overlap(wanted);
+        let end = chunk.start as f64 / f64::from(chunk.format.rate) + chunk.seconds();
+        // Half a second more, for a length that is not exact.
+        let near = overlap > 0.0 && job.seconds > 0.0 && end >= job.seconds - overlap - 0.5;
+        if !near && self.held.is_empty() {
+            return out.push_back(chunk);
+        }
+        self.held.push_back(chunk);
+        let mut held: f64 = self.held.iter().map(Chunk::seconds).sum();
+        while let Some(first) = self.held.front()
+            && held - first.seconds() >= overlap
+        {
+            held -= first.seconds();
+            out.extend(self.held.pop_front());
+        }
+    }
+
+    /// The track ended. With `blends` its end waits for the first sound of the next one.
+    fn end(&mut self, blends: bool, out: &mut VecDeque<Chunk>) {
+        out.extend(self.leaving.drain(..));
+        self.blend = None;
+        if blends {
+            self.leaving = std::mem::take(&mut self.held).into();
+        } else {
+            out.append(&mut self.held);
+        }
+    }
 }
 
 /// How long the decoder waits for room, at first and at most.
@@ -1028,18 +1280,19 @@ const LONG: Duration = Duration::from_secs(1);
 fn decoder(shared: Arc<Shared>, commands: Receiver<Play>, chunks: SyncSender<Chunk>) {
     let mut run = Run::new(0);
     let mut job: Option<Job> = None;
-    let mut pending: Option<Chunk> = None;
+    let mut pending: VecDeque<Chunk> = VecDeque::new();
+    let mut seam = Seam::default();
     let mut block = Vec::new();
     let mut wait = SHORT;
     loop {
         // Take the newest command: when someone drags the seek bar only the last one matters.
-        let idle = job.is_none() && pending.is_none();
+        let idle = job.is_none() && pending.is_empty();
         let first = if idle {
             match commands.recv() {
                 Ok(c) => Some(c),
                 Err(_) => return,
             }
-        } else if pending.is_some() {
+        } else if !pending.is_empty() {
             match commands.recv_timeout(wait) {
                 Ok(c) => Some(c),
                 Err(RecvTimeoutError::Timeout) => None,
@@ -1052,21 +1305,22 @@ fn decoder(shared: Arc<Shared>, commands: Receiver<Play>, chunks: SyncSender<Chu
             let play = std::iter::from_fn(|| commands.try_recv().ok())
                 .last()
                 .unwrap_or(first);
-            pending = None;
+            pending.clear();
+            seam = Seam::default();
             wait = SHORT;
             run = Run::new(play.generation);
             job = run.open(&shared, play.uid, play.position);
             if job.is_none() {
-                pending = Some(end_of_queue(play.generation));
+                pending.push_back(end_of_queue(play.generation));
             }
         }
 
-        if pending.is_none() {
+        if pending.is_empty() {
             let Some(j) = &mut job else { continue };
             match guarded(|| read(j, &mut block)) {
                 Ok(Some(chunk)) => {
                     j.heard = true;
-                    pending = Some(chunk);
+                    seam.push(chunk, j, shared.crossfade(), &mut pending);
                 }
                 ended => {
                     if let Err(e) = ended {
@@ -1076,21 +1330,24 @@ fn decoder(shared: Arc<Shared>, commands: Receiver<Play>, chunks: SyncSender<Chu
                     job = run
                         .next(&shared, uid, !heard)
                         .and_then(|n| run.open(&shared, n, 0.0));
+                    let blends = job.as_ref().is_some_and(|n| shared.blends(uid, n.uid));
+                    seam.end(blends, &mut pending);
                     if job.is_none() {
-                        pending = Some(end_of_queue(run.generation));
+                        pending.push_back(end_of_queue(run.generation));
                     }
                 }
             }
         }
 
-        if let Some(chunk) = pending.take() {
+        while let Some(chunk) = pending.pop_front() {
             match chunks.try_send(chunk) {
                 Ok(()) => wait = SHORT,
                 Err(TrySendError::Full(c)) => {
-                    pending = Some(c);
+                    pending.push_front(c);
                     // Three seconds are ready. While paused that lasts, and resuming sends a command.
                     let paused = shared.paused.load(Acquire);
                     wait = (wait * 2).min(if paused { LONG } else { SHORT * 25 });
+                    break;
                 }
                 Err(TrySendError::Disconnected(_)) => return,
             }
@@ -1122,6 +1379,10 @@ impl Run {
     /// track is skipped even when it should repeat, and a whole queue of them ends the music.
     fn next(&mut self, shared: &Shared, from: u64, silent: bool) -> Option<u64> {
         self.silent = if silent { self.silent + 1 } else { 0 };
+        // Not after files that cannot be played: they would go on and on.
+        if !silent {
+            shared.lengthen(from);
+        }
         let mut s = shared.state();
         let queue = shared.queue();
         let to = queue.follows(from, silent);
@@ -1142,11 +1403,13 @@ impl Run {
     fn open(&mut self, shared: &Shared, uid: u64, position: f64) -> Option<Job> {
         let (mut uid, mut position) = (uid, position);
         loop {
-            let id = shared.queue().get(uid)?.track.id.clone();
+            let track = shared.queue().get(uid)?.track.clone();
+            let id = track.id.clone();
             match guarded(|| open_at(shared, &id, position)) {
-                Ok(source) => {
+                Ok((source, way)) => {
                     // Set once per track, so that the volume never jumps in the middle of one.
-                    let db = shared.level_db(uid);
+                    let dsd = source.is_dsd() && way == Way::Pcm;
+                    let db = shared.level_db(uid, dsd);
                     return Some(Job {
                         generation: self.generation,
                         uid,
@@ -1154,6 +1417,7 @@ impl Run {
                         source,
                         level: 10f64.powf(db / 20.0),
                         heard: position > 0.0,
+                        seconds: track.seconds,
                     });
                 }
                 Err(e) => report(shared, uid, &e),
@@ -1165,10 +1429,11 @@ impl Run {
 }
 
 /// A file that cannot go to `position` is played from its beginning.
-fn open_at(shared: &Shared, id: &TrackId, position: f64) -> anyhow::Result<Source> {
+fn open_at(shared: &Shared, id: &TrackId, position: f64) -> anyhow::Result<(Source, Way)> {
+    let way = shared.dsd_way();
     let open = |position| {
         let media = shared.sources.open(id)?;
-        Source::open(media, position)
+        Ok((Source::open_as(media, position, way)?, way))
     };
     match open(position) {
         Err(_) if position > 0.0 => open(0.0),
@@ -1185,11 +1450,13 @@ fn end_of_queue(generation: u64) -> Chunk {
             rate: 44_100,
             channels: 2,
             bits: None,
+            dsd: None,
         },
         start: 0,
         samples: Vec::new(),
         level: 1.0,
         end: true,
+        mixed: false,
     }
 }
 
@@ -1223,6 +1490,7 @@ fn read(job: &mut Job, block: &mut Vec<i32>) -> anyhow::Result<Option<Chunk>> {
         samples,
         level: job.level,
         end: false,
+        mixed: false,
     }))
 }
 
@@ -1245,6 +1513,90 @@ mod tests {
         Sources::new(vec![Box::new(LocalFiles)])
     }
 
+    /// A tone of a given level that the library knows the length of.
+    fn steady(name: &str, rate: u32, seconds: u32, value: i32) -> Arc<Track> {
+        let path = temp(name);
+        let samples = vec![value; (rate * seconds) as usize * 2];
+        write_wav(&path, &samples, rate, 2, 16);
+        let mut track = (*track(&path)).clone();
+        track.seconds = f64::from(seconds);
+        Arc::new(track)
+    }
+
+    fn rest(chunks: &Receiver<Chunk>) -> Vec<Chunk> {
+        std::iter::from_fn(|| Some(next(chunks)).filter(|c| !c.end)).collect()
+    }
+
+    #[test]
+    fn a_track_comes_in_over_the_end_of_another() {
+        let a = steady("fade-a.wav", 44_100, 5, 1 << 28);
+        let b = steady("fade-b.wav", 48_000, 5, 1 << 28);
+        let shared = Shared::new(local());
+        shared.crossfade.store(2, Relaxed);
+        let (shared, chunks) = decode_with(shared, vec![a, b], 0.0, Repeat::Off);
+        let all = rest(&chunks);
+        let uids: Vec<u64> = shared.queue().entries.iter().map(|e| e.uid).collect();
+        let of = |uid: u64| all.iter().filter(move |c| c.uid == uid);
+        let long = |uid| of(uid).map(Chunk::seconds).sum::<f64>();
+        assert!((long(uids[0]) - 3.0).abs() < 0.001, "{}", long(uids[0]));
+        assert!((long(uids[1]) - 5.0).abs() < 0.001);
+        assert!(of(uids[0]).all(|c| !c.mixed));
+        let mixed: f64 = of(uids[1]).filter(|c| c.mixed).map(Chunk::seconds).sum();
+        assert!((1.99..2.2).contains(&mixed), "{mixed}");
+        // Nothing is missing, and each piece follows the one before.
+        for uid in uids {
+            let mut at = 0;
+            for c in of(uid) {
+                assert_eq!(c.start, at);
+                at += c.frames() as u64;
+            }
+        }
+        // Never quieter than one of them alone.
+        let least = all.iter().flat_map(|c| &c.samples).min().unwrap();
+        assert!(*least > (1 << 28) - (1 << 20), "{least}");
+    }
+
+    #[test]
+    fn an_album_is_not_mixed_and_without_crossfade_nothing_is() {
+        let one = |n: u32| {
+            let mut t = (*steady(&format!("album-{n}.wav"), 44_100, 3, 1 << 20)).clone();
+            (t.album, t.number) = ("Disco".into(), n);
+            Arc::new(t)
+        };
+        let album = vec![one(1), one(2)];
+        for (seconds, tracks) in [
+            (4, album.clone()),
+            (0, vec![album[1].clone(), album[0].clone()]),
+        ] {
+            let shared = Shared::new(local());
+            shared.crossfade.store(seconds, Relaxed);
+            let chunks = decode_with(shared, tracks, 0.0, Repeat::Off).1;
+            let all = rest(&chunks);
+            assert!(all.iter().all(|c| !c.mixed));
+            assert_eq!(all.iter().map(Chunk::frames).sum::<usize>(), 6 * 44_100);
+        }
+    }
+
+    #[test]
+    fn the_music_goes_on_after_the_queue_until_nothing_comes_next() {
+        let [a, b] = [1, 2].map(|n| steady(&format!("on-{n}.wav"), 44_100, 1, 1 << 20));
+        let shared = Shared::new(local());
+        let then = b.clone();
+        let onward = move |queue: &[Arc<Track>]| match queue.len() {
+            1 => vec![then.clone()],
+            _ => Vec::new(),
+        };
+        *shared.onward.lock().unwrap() = Some(Arc::new(onward));
+        let (shared, chunks) = decode_with(shared, vec![a], 0.0, Repeat::Off);
+        assert_eq!(
+            rest(&chunks).iter().map(Chunk::frames).sum::<usize>(),
+            2 * 44_100
+        );
+        let queue = shared.queue();
+        assert_eq!(queue.entries.len(), 2);
+        assert!(queue.entries[1].auto && queue.entries[1].track.id == b.id);
+    }
+
     /// Runs the decoder thread alone, from the first track at `position`.
     fn decode(
         sources: Sources,
@@ -1252,7 +1604,15 @@ mod tests {
         position: f64,
         repeat: Repeat,
     ) -> (Arc<Shared>, Receiver<Chunk>) {
-        let shared = Shared::new(sources);
+        decode_with(Shared::new(sources), tracks, position, repeat)
+    }
+
+    fn decode_with(
+        shared: Arc<Shared>,
+        tracks: Vec<Arc<Track>>,
+        position: f64,
+        repeat: Repeat,
+    ) -> (Arc<Shared>, Receiver<Chunk>) {
         let uid = shared.queue().replace(tracks, 0).unwrap();
         shared.queue().repeat = repeat;
         let (commands, rx) = mpsc::channel();

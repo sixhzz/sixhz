@@ -10,6 +10,8 @@
 #[path = "../../src/analysis.rs"]
 pub mod analysis;
 pub mod app;
+#[path = "../../src/blend.rs"]
+pub mod blend;
 pub mod bridge;
 pub mod cast;
 #[path = "../../src/client.rs"]
@@ -23,6 +25,8 @@ pub mod crossfeed;
 pub mod decode;
 #[path = "../../src/dr.rs"]
 pub mod dr;
+#[path = "../../src/dsd.rs"]
+pub mod dsd;
 pub mod edit;
 #[path = "../../src/eq.rs"]
 pub mod eq;
@@ -46,6 +50,8 @@ pub mod loudness;
 pub mod lyrics;
 #[path = "../../src/meter.rs"]
 pub mod meter;
+#[path = "../../src/onward.rs"]
+pub mod onward;
 #[path = "../../src/output.rs"]
 pub mod output;
 pub mod outs;
@@ -58,6 +64,8 @@ pub mod queue;
 pub mod recap;
 #[path = "../../src/resample.rs"]
 pub mod resample;
+#[path = "../../src/room.rs"]
+pub mod room;
 #[path = "../../src/signal.rs"]
 pub mod signal;
 #[path = "../../src/sleep.rs"]

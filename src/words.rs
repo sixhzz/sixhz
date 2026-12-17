@@ -9,7 +9,7 @@ use lofty::id3::v2::{
     Frame, FrameFlags, Id3v2Tag, SyncTextContentType, SynchronizedTextFrame, TimestampFormat,
 };
 use lofty::prelude::*;
-use lofty::probe::Probe;
+
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::Path;
@@ -192,9 +192,7 @@ fn tagged(path: &Path) -> Option<Words> {
         return Some(Words::Synced(lines));
     }
     let options = ParseOptions::new().read_cover_art(false);
-    let file = Probe::open(path)
-        .and_then(|p| p.options(options).read())
-        .ok()?;
+    let file = crate::dsd::tags(path, options).ok()?;
     let texts = (file.tags().iter())
         .flat_map(|t| [ItemKey::Lyrics, ItemKey::UnsyncLyrics].map(|k| t.get_string(k)))
         .flatten();

@@ -6,6 +6,7 @@ use crate::eq::Equalizer;
 pub use crate::files::{DYNAMICS_FILE, LOUDNESS_FILE, SOUNDS_FILE, load_at, replace};
 use crate::library::Track;
 use crate::loudness::Leveling;
+use crate::onward::AtEnd;
 use crate::outs::{Chosen, Rate};
 use crate::queue::SavedQueue;
 use crate::tuning::Preset;
@@ -30,13 +31,23 @@ pub struct Settings {
     /// The most the volume may be on each output.
     pub limits: crate::limits::Limits,
     pub equalizer: Equalizer,
+    /// The impulse that corrects the room or the headphones.
+    pub room: crate::room::Choice,
     /// The equalizers the listener gave a name.
     pub presets: Vec<Preset>,
     /// Evens out the loudness of tracks.
     pub leveling: Leveling,
+    /// What happens when the queue ends.
+    pub at_end: AtEnd,
+    /// For how many seconds a track comes in over the end of the one before, 0 for none.
+    pub crossfade: u8,
     /// Where the sound goes, and the rate it is handed over at.
     pub output: Chosen,
     pub rate: Rate,
+    /// How DSD goes to a DAC driven directly, and whether it stays as quiet as it was recorded
+    /// when it becomes PCM.
+    pub dsd: crate::dsd::Way,
+    pub dsd_quiet: bool,
     /// The equalizer and its presets are kept the same on the PC too.
     pub sync_sound: bool,
     /// The words of songs may be asked of lrclib.net.

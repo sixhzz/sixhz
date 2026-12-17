@@ -188,6 +188,10 @@ fn sound(path: &Path) -> Result<impl PartialEq> {
 /// Writes at `copy` the file `path` with the change made, and checks that it can still be read and
 /// that the sound has the same length and format.
 pub fn make(path: &Path, change: &Change, copy: &Path) -> Result<()> {
+    ensure!(
+        crate::dsd::head_of(path).is_none(),
+        "o sixhz não muda as informações de arquivos DSD"
+    );
     std::fs::copy(path, copy).context("não foi possível copiar o arquivo")?;
     write(copy, change).context("as informações não puderam ser gravadas")?;
     ensure!(
@@ -224,6 +228,18 @@ pub fn same(a: &Path, b: &Path) -> std::io::Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_dsd_file_is_left_as_it_is() {
+        let dir = std::env::temp_dir().join("sixhz-tags-dsd");
+        std::fs::create_dir_all(&dir).unwrap();
+        let (path, copy) = (dir.join("a.dsf"), dir.join("copy.dsf"));
+        std::fs::write(&path, b"DSD ").unwrap();
+        let _ = std::fs::remove_file(&copy);
+        let said = make(&path, &Change::default(), &copy).unwrap_err();
+        assert!(said.to_string().contains("DSD"), "{said}");
+        assert!(!copy.exists());
+    }
     use crate::decode::tests::{ffmpeg, noise, temp, write_wav};
     use lofty::TextEncoding;
     use lofty::id3::v2::{ExtendedTextFrame, Frame, Id3v2Tag};

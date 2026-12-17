@@ -129,6 +129,8 @@ impl App {
                 ui.add_space(14.0);
                 crossfeed(ui, &mut e);
                 ui.add_space(14.0);
+                self.room_part(ui);
+                ui.add_space(14.0);
                 ui.add(Label::new(RichText::new(text).color(theme().muted)).wrap());
                 ui.add_space(20.0);
             });
