@@ -63,6 +63,10 @@ pub enum View {
     Tracks,
     Favorites,
     Playlist(usize),
+    /// One of the playlists that make themselves, or the list of them.
+    Smart(Option<crate::smart::Rule>),
+    /// The same song in more than one file.
+    Twins,
     Recap,
     Vibe,
     Equalizer,
@@ -77,7 +81,7 @@ impl View {
     fn is_advanced(&self) -> bool {
         matches!(
             self,
-            View::Recap | View::Vibe | View::Equalizer | View::Lyrics | View::Qobuz
+            View::Twins | View::Recap | View::Vibe | View::Equalizer | View::Lyrics | View::Qobuz
         )
     }
 
@@ -288,6 +292,8 @@ pub struct App {
     /// Finds the songs that the phone names. See `sync_pc.rs`.
     pub songs: sync::Index,
     pub recap: RecapPage,
+    pub smart: crate::smart_page::SmartPage,
+    pub twins: crate::twins_page::TwinsPage,
     pub sounds: Sounds,
     pub levels: Levels,
     /// The `Levels::version` the player last got.
@@ -425,7 +431,7 @@ fn wheel_notches(input: &egui::InputState) -> f32 {
     input.events.iter().map(notches).sum()
 }
 
-fn now() -> u64 {
+pub fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
@@ -459,6 +465,8 @@ impl App {
             listens: store.listens(),
             songs: Default::default(),
             recap: RecapPage::default(),
+            smart: Default::default(),
+            twins: Default::default(),
             sounds: Sounds::new((work.clone(), measures.sounds)),
             levels: Levels::new((work.clone(), measures.loudness)),
             levels_sent: 0,
@@ -777,6 +785,25 @@ impl App {
         self.view.relink(moved);
         for (view, _) in &mut self.back {
             view.relink(moved);
+        }
+    }
+
+    /// Files that went to the Recycle Bin leave their place in the lists to the ones that stay.
+    pub fn replace_files(&mut self, instead: &HashMap<TrackId, TrackId>) {
+        if self.settings.relink(instead) {
+            self.changed();
+            self.save();
+        }
+        let lib = self.lib.clone();
+        let find = |id: &TrackId| lib.track(instead.get(id)?).cloned();
+        self.player.relink(find);
+        self.save_queue();
+        if let Some((_, _, undo)) = &mut self.undo {
+            undo.relink(instead, find);
+        }
+        self.view.relink(instead);
+        for (view, _) in &mut self.back {
+            view.relink(instead);
         }
     }
 
@@ -1113,6 +1140,7 @@ impl App {
         }
         self.save_verified();
         crate::organize::tick(self, ctx);
+        self.follow_twins(ctx);
         if let Some(text) = crate::sleep::tick(self, ctx) {
             self.notify(text);
         }
@@ -1768,6 +1796,7 @@ impl App {
             .max_height(room)
             .auto_shrink([false, false])
             .show(ui, |ui| {
+                self.nav_item(ui, View::Smart(None), icon::REFRESH, "Automáticas");
                 for i in 0..self.settings.playlists.len() {
                     let name = self.settings.playlists[i].name.clone();
                     let response = self.nav_item(ui, View::Playlist(i), icon::PLAYLIST, &name);

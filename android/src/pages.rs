@@ -112,6 +112,9 @@ pub fn page(app: &mut App, ui: &mut Ui) {
         Page::Artist(shelf, i) => artist(app, ui, shelf, i),
         Page::Folder(shelf, i) => folder(app, ui, shelf, i),
         Page::List(list) => crate::lists_page::page(app, ui, list),
+        Page::Smart => crate::lists_page::smart(app, ui),
+        Page::Twins => crate::twins_page::page(app, ui),
+        Page::Recap => crate::recap::page(app, ui),
         Page::Notices => notices(ui),
     }
 }
@@ -137,8 +140,18 @@ fn music_card(ui: &mut Ui) {
 }
 
 fn home(app: &mut App, ui: &mut Ui) {
-    touch::title(ui, "Biblioteca");
-    ui.add_space(8.0);
+    ui.horizontal(|ui| {
+        let width = ui.available_width() - TOUCH - 8.0;
+        ui.allocate_ui(vec2(width, TOUCH), |ui| {
+            ui.set_min_size(vec2(width, TOUCH));
+            touch::title(ui, "Biblioteca");
+        });
+        let name = "Retrospectiva";
+        if !app.settings.basic && icon_button(ui, Icon::Chart, 22.0, theme().text, name).clicked() {
+            app.open_recap(ui);
+        }
+    });
+    crate::edit::left_card(app, ui);
     if !bridge::has(Permission::Music) {
         music_card(ui);
         playlists_alone(app, ui);
@@ -431,6 +444,13 @@ pub fn track_menu(
             if out.as_ref().is_none_or(|o| o.0 != heart) && ui.button(heart).clicked() {
                 app.toggle_favorite(track);
             }
+        }
+        let all = tracks();
+        if !app.settings.basic
+            && crate::edit::fits(&all)
+            && ui.button(crate::edit::label(&all)).clicked()
+        {
+            app.edit_tags(all);
         }
         if let Some((text, gone)) = out {
             *gone = ui.button(text).clicked();
@@ -848,6 +868,16 @@ fn settings(app: &mut App, ui: &mut Ui) {
             } else if pill(ui, "Procurar músicas de novo", false).clicked() {
                 app.start_scan();
             }
+            let about = "A mesma música em formatos ou pastas diferentes";
+            if !app.settings.basic
+                && choice(ui, Icon::Copies, "Músicas repetidas", about, false).clicked()
+            {
+                app.pages.push(Page::Twins);
+            }
+            if !app.settings.basic {
+                heading(ui, "Letras");
+                crate::lyrics::setting(app, ui);
+            }
             crate::lists_page::settings(app, ui);
             heading(ui, "Tema");
             ui.horizontal_wrapped(|ui| {
@@ -1010,6 +1040,8 @@ pub fn sheet(app: &mut App, ctx: &egui::Context, sheet: Sheet, insets: [f32; 4])
                         fixed(ui, &mut |ui| crate::lists_page::delete(app, ui, i));
                     }
                     Sheet::Rating => fixed(ui, &mut |ui| crate::lists_page::rating(app, ui)),
+                    Sheet::Lyrics => crate::lyrics::page(app, ui),
+                    Sheet::Edit => fixed(ui, &mut |ui| crate::edit::page(app, ui)),
                 }
             });
         });
@@ -1069,11 +1101,14 @@ fn big_player(app: &mut App, ui: &mut Ui) {
     }
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 0.0;
-        output_button(app, ui, TOUCH * if basic { 2.0 } else { 3.0 });
+        output_button(app, ui, TOUCH * if basic { 2.0 } else { 4.0 });
         let lit = |on| if on { theme().accent } else { theme().text };
         let tuned = lit(app.settings.equalizer.changes_sound());
         if !basic && icon_button(ui, Icon::Equalizer, 22.0, tuned, "Som").clicked() {
             app.open(Sheet::Sound);
+        }
+        if !basic && icon_button(ui, Icon::Lyrics, 22.0, theme().text, "Letra").clicked() {
+            app.open(Sheet::Lyrics);
         }
         let moon = lit(app.sleep.timer().is_some());
         if icon_button(ui, Icon::Moon, 22.0, moon, "Timer para dormir").clicked() {
@@ -1102,23 +1137,21 @@ pub fn output_button(app: &mut App, ui: &mut Ui, others: f32) {
         Icon::Speaker
     };
     let middle = rect.center().y;
-    icons::paint(
-        ui.painter(),
-        pos2(rect.left() + 22.0, middle),
-        18.0,
-        icon,
-        theme().accent,
-    );
+    // On a narrow screen there is only room for the picture.
+    let short = width < 96.0;
+    let x = if short {
+        rect.center().x
+    } else {
+        rect.left() + 22.0
+    };
+    let ink = theme().accent;
+    icons::paint(ui.painter(), pos2(x, middle), 18.0, icon, ink);
     let name = app.output_name();
-    let at = pos2(rect.left() + 40.0, middle - 10.0);
-    line(
-        ui.painter(),
-        at,
-        width - 50.0,
-        &name,
-        body(14.5),
-        theme().text,
-    );
+    if !short {
+        let at = pos2(rect.left() + 40.0, middle - 10.0);
+        let room = width - 50.0;
+        line(ui.painter(), at, room, &name, body(14.5), theme().text);
+    }
     response.widget_info(|| {
         egui::WidgetInfo::labeled(egui::Role::Button, true, format!("Saída: {name}"))
     });

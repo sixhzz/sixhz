@@ -741,7 +741,10 @@ fn scan_with(
                 .extension()
                 .map(|e| e.to_string_lossy().to_lowercase())
                 .unwrap_or_default();
+            // What Android keeps in its trash stays in the folder under such a name.
+            let trashed = (entry.file_name().to_string_lossy()).starts_with(".trashed-");
             if !EXTENSIONS.contains(&ext.as_str())
+                || trashed
                 || entry.file_type().is_dir()
                 || found.contains_key(path)
             {

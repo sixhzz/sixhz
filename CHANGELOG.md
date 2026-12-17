@@ -1,5 +1,18 @@
 # Novidades
 
+## 0.10.0
+
+Nos dois:
+
+- Playlists automáticas: mais tocadas do mês e de sempre, nunca ouvidas, adicionadas recentemente, esquecidas, com 4 ou 5 estrelas e em alta resolução. Dá para salvar uma como playlist comum. Nos modos básico e avançado.
+- Músicas repetidas: acha a mesma música em formatos ou pastas diferentes, e você escolhe qual fica. As outras vão para a Lixeira, e as playlists passam a usar a que fica. No modo avançado.
+
+Android, no modo avançado:
+
+- Editor de informações: título, artista, álbum, ano, número e capa, de uma música ou do álbum todo. O som do arquivo não é alterado.
+- Letras, acompanhando a música: do arquivo, de um .lrc ao lado dele, do PC e, para quem ligar, de lrclib.net.
+- Retrospectiva: o resumo do que você ouviu no celular e no PC.
+
 ## 0.9.0
 
 Nos dois:

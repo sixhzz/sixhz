@@ -39,6 +39,8 @@ pub struct Settings {
     pub rate: Rate,
     /// The equalizer and its presets are kept the same on the PC too.
     pub sync_sound: bool,
+    /// The words of songs may be asked of lrclib.net.
+    pub online_lyrics: bool,
     /// The id of one in `theme.rs`.
     pub theme: String,
     /// The PC the phone paired with.

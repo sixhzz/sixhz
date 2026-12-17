@@ -7,6 +7,7 @@ use crate::icons::{self, Icon};
 use crate::library::Track;
 use crate::lists::{Listed, ago};
 use crate::pages::{ROW, rows_from, track_menu};
+use crate::smart::RULES;
 use crate::sync::STARS;
 use crate::touch::{self, TOUCH, choice, icon_button, note, pill, play_all, row};
 use crate::widgets::*;
@@ -19,23 +20,27 @@ fn songs(n: usize) -> String {
 
 /// The favourites and the playlists, in the library.
 pub fn section(app: &mut App, ui: &mut Ui) {
-    let lists: Vec<(Listed, String, usize)> = std::iter::once((
-        Listed::Favorites,
-        "Favoritas".to_string(),
-        app.lists.favorites().len(),
-    ))
-    .chain(
-        (app.lists.playlists().iter().enumerate())
-            .map(|(i, l)| (Listed::List(i), l.name.clone(), l.songs.len())),
-    )
-    .collect();
+    let about = "Mais tocadas, nunca ouvidas, recentes e outras";
+    let mut lists: Vec<(Option<Listed>, String, String)> = vec![
+        (
+            Some(Listed::Favorites),
+            "Favoritas".into(),
+            songs(app.lists.favorites().len()),
+        ),
+        (None, "Automáticas".into(), about.into()),
+    ];
+    let own = app.lists.playlists().iter().enumerate();
+    lists.extend(own.map(|(i, l)| {
+        let n = songs(l.songs.len());
+        (Some(Listed::List(i)), l.name.clone(), n)
+    }));
     ui.add_space(4.0);
     if pill(ui, "Nova playlist", true).clicked() {
         app.lists.adding.clear();
         ask_name(app, None);
     }
     ui.add_space(6.0);
-    if lists.len() == 1 {
+    if lists.len() == 2 {
         note(
             ui,
             "Segure uma música, um álbum ou uma pasta para colocar numa playlist.",
@@ -45,12 +50,19 @@ pub fn section(app: &mut App, ui: &mut Ui) {
         .id_salt("lists")
         .auto_shrink(false)
         .show_rows(ui, ROW, lists.len(), |ui, rows| {
-            for (list, name, n) in &lists[rows] {
+            for (list, name, about) in &lists[rows] {
                 let icon = match list {
-                    Listed::Favorites => Icon::HeartFull,
-                    Listed::List(_) => Icon::Queue,
+                    Some(Listed::Favorites) => Icon::HeartFull,
+                    Some(Listed::List(_)) => Icon::Queue,
+                    Some(Listed::Smart(_)) | None => Icon::Magic,
                 };
-                let response = choice(ui, icon, name, &songs(*n), false);
+                let response = choice(ui, icon, name, about, false);
+                let Some(list) = list else {
+                    if response.clicked() {
+                        app.pages.push(Page::Smart);
+                    }
+                    continue;
+                };
                 response.context_menu(|ui| {
                     ui.spacing_mut().button_padding = vec2(18.0, 14.0);
                     list_menu(app, ui, *list);
@@ -60,6 +72,23 @@ pub fn section(app: &mut App, ui: &mut Ui) {
                 }
             }
         });
+}
+
+/// The playlists that make themselves from a rule.
+pub fn smart(app: &mut App, ui: &mut Ui) {
+    touch::title(ui, "Automáticas");
+    note(
+        ui,
+        "Playlists que se montam sozinhas, com as músicas do celular e do PC.",
+    );
+    ui.add_space(6.0);
+    rows_from(ui, "smart", None).show_rows(ui, ROW, RULES.len(), |ui, rows| {
+        for rule in &RULES[rows] {
+            if choice(ui, Icon::Magic, rule.name(), rule.about(), false).clicked() {
+                app.pages.push(Page::List(Listed::Smart(*rule)));
+            }
+        }
+    });
 }
 
 /// What can be done with a whole list.
@@ -72,6 +101,13 @@ fn list_menu(app: &mut App, ui: &mut Ui, list: Listed) {
     if ui.button("Adicionar à fila").clicked() {
         let tracks = app.lists.shown(list, on_pc).here();
         app.add(tracks, false);
+    }
+    if let Listed::Smart(rule) = list
+        && ui.button("Salvar como playlist").clicked()
+    {
+        app.lists.adding = app.lists.shown(list, on_pc).songs.clone();
+        app.lists.name = rule.name().into();
+        app.open(Sheet::ListName(None));
     }
     if let Listed::List(i) = list {
         if ui.button("Mudar o nome").clicked() {
@@ -100,6 +136,7 @@ pub fn page(app: &mut App, ui: &mut Ui, list: Listed) {
                 return;
             }
         },
+        Listed::Smart(rule) => rule.name().to_string(),
     };
     let shown = app.lists.shown(list, app.remote.on);
     ui.horizontal(|ui| {
@@ -124,8 +161,15 @@ pub fn page(app: &mut App, ui: &mut Ui, list: Listed) {
     if missing > 0 {
         facts.push(count(missing, "não encontrada", "não encontradas"));
     }
+    if let Listed::Smart(rule) = list {
+        note(ui, rule.about());
+    }
     note(ui, &facts.join(" · "));
     ui.add_space(6.0);
+    if matches!(list, Listed::Smart(_)) && !app.lists.ready() {
+        crate::pages::spinner(ui, "Contando o que você ouviu…");
+        return;
+    }
     if shown.songs.is_empty() {
         note(
             ui,
@@ -134,6 +178,7 @@ pub fn page(app: &mut App, ui: &mut Ui, list: Listed) {
                 Listed::List(_) => {
                     "Segure uma música, um álbum ou uma pasta e escolha “Adicionar a uma playlist”."
                 }
+                Listed::Smart(rule) => rule.empty(),
             },
         );
         return;
@@ -204,7 +249,9 @@ fn song_row(
     if held {
         ui.painter().rect_filled(rect, 8.0, theme().hover);
     }
-    let text = Rect::from_min_max(rect.min + vec2(6.0, 0.0), rect.max - vec2(TOUCH, 0.0));
+    let own = !matches!(list, Listed::Smart(_));
+    let side = if own { TOUCH } else { 6.0 };
+    let text = Rect::from_min_max(rect.min + vec2(6.0, 0.0), rect.max - vec2(side, 0.0));
     match track {
         Some(t) => touch::two_lines(
             ui,
@@ -221,6 +268,15 @@ fn song_row(
             theme().muted,
         ),
     }
+    if !own {
+        if let Some(t) = track {
+            track_menu(app, &response, None, || vec![t.clone()]);
+        }
+        if response.clicked() {
+            app.play(here.to_vec(), i);
+        }
+        return;
+    }
     let grip = pos2(rect.right() - TOUCH / 2.0, rect.center().y);
     let place = Rect::from_center_size(grip, Vec2::splat(TOUCH));
     let handle = ui.interact(place, egui::Id::unique(("grip", i)), Sense::drag());
@@ -232,7 +288,7 @@ fn song_row(
     }
     let out = match list {
         Listed::Favorites => "Tirar das favoritas",
-        Listed::List(_) => "Tirar da playlist",
+        _ => "Tirar da playlist",
     };
     let mut gone = false;
     match track {

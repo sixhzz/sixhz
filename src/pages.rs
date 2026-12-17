@@ -256,6 +256,8 @@ impl App {
             View::Qobuz => self.qobuz_page(ui),
             View::Playlist(i) => self.playlist_page(ui, &lib, i),
             _ if lib.tracks.is_empty() => self.welcome(ui),
+            View::Smart(rule) => self.smart_page(ui, &lib, rule),
+            View::Twins => self.twins_page(ui, &lib),
             View::Home => self.home(ui, &lib),
             View::Vibe => self.vibe_page(ui, &lib),
             View::Albums => self.albums_page(ui, &lib),
@@ -1642,6 +1644,7 @@ impl App {
                 if !basic {
                     self.verify_files(ui);
                     crate::organize::settings(self, ui);
+                    crate::twins_page::settings(self, ui);
                 }
 
                 ui.add_space(24.0);
@@ -2446,7 +2449,7 @@ fn tile_size(width: f32, columns: usize) -> f32 {
     ((width + GAP) / columns as f32 - GAP).floor()
 }
 
-fn title(ui: &mut Ui, text: &str, about: &str) {
+pub fn title(ui: &mut Ui, text: &str, about: &str) {
     ui.label(RichText::new(text).font(serif(32.0)));
     if !about.is_empty() {
         ui.label(RichText::new(about).color(theme().muted));
@@ -2475,7 +2478,7 @@ pub fn note(ui: &mut Ui, text: &str) {
 }
 
 /// What a page says when it has nothing to show.
-fn empty(ui: &mut Ui, symbol: &str, title: &str, text: &str) {
+pub fn empty(ui: &mut Ui, symbol: &str, title: &str, text: &str) {
     ui.add_space((ui.available_height() * 0.16).min(90.0));
     ui.vertical_centered(|ui| {
         ui.label(RichText::new(symbol).font(glyph(34.0)).color(theme().muted));
@@ -2485,7 +2488,7 @@ fn empty(ui: &mut Ui, symbol: &str, title: &str, text: &str) {
     });
 }
 
-fn summary(tracks: &[Arc<Track>]) -> String {
+pub fn summary(tracks: &[Arc<Track>]) -> String {
     let seconds = tracks.iter().map(|t| t.seconds).sum();
     format!(
         "{}, {}",

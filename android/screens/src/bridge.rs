@@ -8,7 +8,7 @@ use crate::queue::SavedQueue;
 use crate::sleep::Sleep;
 use crate::source::Sources;
 use eframe::egui::Context;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -95,6 +95,64 @@ pub fn codec() -> Codec {
 
 pub fn link_codec() {
     LINKED.fetch_add(1, SeqCst);
+}
+
+/// The folders with music, for the tests that read some.
+pub static MUSIC: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+pub fn music_folders() -> Vec<PathBuf> {
+    MUSIC.lock().unwrap().clone()
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Files {
+    Write,
+    Trash,
+}
+
+/// What the listener answers to Android, and what was asked.
+pub static GRANT: AtomicBool = AtomicBool::new(true);
+pub static ASKED: Mutex<Option<(Files, Vec<PathBuf>)>> = Mutex::new(None);
+pub static PICTURE: Mutex<Option<Vec<u8>>> = Mutex::new(None);
+/// Answers the requests to the internet.
+pub type Web = fn(&str, &str) -> Option<(u16, Vec<u8>)>;
+pub static WEB: Mutex<Option<Web>> = Mutex::new(None);
+
+pub fn ask_files(what: Files, paths: &[PathBuf]) {
+    *ASKED.lock().unwrap() = Some((what, paths.to_vec()));
+}
+
+/// What goes to the trash is gone once it is allowed.
+pub fn take_grant(what: Files) -> Option<bool> {
+    let (_, paths) = ASKED.lock().unwrap().take_if(|a| a.0 == what)?;
+    let yes = GRANT.load(SeqCst);
+    if yes && what == Files::Trash {
+        for path in paths {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+    Some(yes)
+}
+
+pub fn put_file(path: &Path, from: &Path) -> bool {
+    std::fs::copy(from, path).is_ok()
+}
+
+pub fn choose_picture() {}
+
+pub fn take_picture() -> Option<Vec<u8>> {
+    PICTURE.lock().unwrap().take()
+}
+
+pub fn http(
+    method: &str,
+    address: &str,
+    _: &[(&str, &str)],
+    _: Option<&[u8]>,
+    _: i32,
+) -> Option<(u16, Vec<u8>)> {
+    let web = *WEB.lock().unwrap();
+    web.and_then(|web| web(method, address))
 }
 
 pub fn choose_profile() {}

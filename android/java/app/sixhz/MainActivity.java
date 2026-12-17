@@ -2,6 +2,7 @@ package app.sixhz;
 
 import android.app.NativeActivity;
 import android.content.Intent;
+import android.content.pm.PackageManager;
 import android.graphics.Color;
 import android.os.Build;
 import android.os.Bundle;
@@ -66,7 +67,13 @@ public class MainActivity extends NativeActivity {
     /** The document picker answered; nothing when the listener left it without choosing. */
     @Override
     protected void onActivityResult(int request, int result, Intent data) {
-        if (request != Profiles.REQUEST) {
+        if (request == Files.WRITE || request == Files.TRASH) {
+            Bridge.granted(request, result == RESULT_OK);
+        } else if (request == Files.PICTURE) {
+            if (result == RESULT_OK && data != null && data.getData() != null) {
+                Files.chosen(Bridge.app, data.getData());
+            }
+        } else if (request != Profiles.REQUEST) {
             super.onActivityResult(request, result, data);
         } else if (result == RESULT_OK && data != null && data.getData() != null) {
             Profiles.chosen(this, data.getData());
@@ -75,6 +82,10 @@ public class MainActivity extends NativeActivity {
 
     @Override
     public void onRequestPermissionsResult(int code, String[] names, int[] results) {
+        if (code == Files.WRITE) {
+            Bridge.granted(code, results.length > 0 && results[0] == PackageManager.PERMISSION_GRANTED);
+            return;
+        }
         Bridge.answered();
     }
 

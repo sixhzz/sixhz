@@ -953,6 +953,56 @@ fn tagged(path: &std::path::Path, title: &str, artist: &str, album_artist: &str,
     tag.save_to_path(path, WriteOptions::default()).unwrap();
 }
 
+/// Takes the files away for good: what a test made does not go to the real Recycle Bin.
+struct NoBin;
+
+impl crate::organize::Bin for NoBin {
+    fn recycle(&self, files: &[PathBuf]) -> std::io::Result<()> {
+        files.iter().try_for_each(std::fs::remove_file)
+    }
+}
+
+#[test]
+#[ignore = "needs a sound device"]
+fn playlists_make_themselves_and_repeated_songs_leave_a_link() {
+    let music = temp("twins-music");
+    let _ = std::fs::remove_dir_all(&music);
+    let (a, b) = (music.join("Céu/a.wav"), music.join("Céu/b.wav"));
+    tagged(&a, "Sol", "Ana", "Ana", 1);
+    tagged(&b, "Sol", "Ana", "Ana", 1);
+    tagged(&music.join("Céu/c.wav"), "Lua", "Ana", "Ana", 2);
+    tagged(&music.join("Coletânea/d.wav"), "Lua", "Ana", "Vários", 2);
+    let mut h = open_at("twins", music, false);
+    click(&mut h, "Automáticas");
+    shot(&mut h, "90-smart");
+    click(&mut h, "Nunca ouvidas");
+    shot(&mut h, "91-never");
+    open_settings(&mut h);
+    h.get_by_label("Procurar repetidas").scroll_to_me();
+    settle(&mut h);
+    click(&mut h, "Procurar repetidas");
+    shot(&mut h, "92-twins");
+    let files = h.state().lib.files();
+    let groups = crate::twins::find(&files);
+    let going = crate::twins::going(&groups, None);
+    assert_eq!(going.files.len(), 1);
+    let gone = crate::source::TrackId::local(&going.files[0]);
+    let state = h.state_mut();
+    state.settings.favorites.push(gone.clone());
+    h.get_by_label_contains("para a Lixeira (").click();
+    settle(&mut h);
+    shot(&mut h, "93-ask");
+    click(&mut h, "Cancelar");
+    let ctx = h.ctx.clone();
+    (h.state_mut()).recycle_twins(&ctx, going, std::sync::Arc::new(NoBin));
+    wait(&mut h, "the bin", |a| {
+        a.lib.files().len() == 3 && !a.scanning()
+    });
+    let favorites = &h.state().settings.favorites;
+    assert!(!favorites.contains(&gone) && favorites.len() == 1);
+    assert!(a.exists() != b.exists());
+}
+
 /// Each name in a line of artists is a person of their own, with a page that has their guest tracks.
 #[test]
 #[ignore = "needs a sound device"]

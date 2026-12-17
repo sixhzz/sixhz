@@ -48,22 +48,30 @@ mod remote;
 mod resample;
 mod signal;
 mod sleep;
+mod smart;
+mod smart_page;
 mod sound;
 mod source;
 mod store;
 mod sync;
 mod sync_pc;
+#[cfg(test)]
+#[path = "../android/src/tags.rs"]
+mod tags;
 mod taskbar;
 mod theme;
 #[cfg(test)]
 #[path = "../android/src/tuning.rs"]
 mod tuning;
+mod twins;
+mod twins_page;
 #[cfg(test)]
 mod ui_tests;
 mod verify;
 mod vibe;
 mod widgets;
 mod window;
+mod words;
 
 use eframe::egui::ViewportBuilder;
 use store::Store;

@@ -15,13 +15,13 @@ use crate::queue::SavedQueue;
 use crate::sleep::Sleep;
 use crate::source::Sources;
 use eframe::egui::Context;
-use jni::objects::{Global, JClass, JIntArray, JObject, JString};
+use jni::objects::{Global, JByteArray, JClass, JIntArray, JObject, JString};
 use jni::signature::MethodSignature;
 use jni::strings::JNIStr;
 use jni::sys::{jboolean, jint, jlong};
 use jni::{Env, EnvUnowned, JValue, JavaVM, jni_sig, jni_str};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
@@ -54,6 +54,10 @@ static VISIBLE: AtomicBool = AtomicBool::new(true);
 /// Told at once when the app comes on screen or leaves it: no frame is drawn to notice.
 static ON_SHOWN: Mutex<Option<Shown>> = Mutex::new(None);
 static PROFILE: Mutex<Option<Profile>> = Mutex::new(None);
+/// The last answer to [`ask_files`].
+static GRANTED: Mutex<Option<(Files, bool)>> = Mutex::new(None);
+/// The picture the listener chose for a cover.
+static PICTURE: Mutex<Option<Vec<u8>>> = Mutex::new(None);
 /// When the sleep timer stops the music, which may be with the screen off.
 static STOP_AT: Mutex<Option<Instant>> = Mutex::new(None);
 
@@ -84,6 +88,29 @@ pub enum Permission {
     Notifications = 1,
     /// BLUETOOTH_CONNECT, from Android 12.
     Bluetooth = 2,
+}
+
+/// The shared folders where Android keeps music and downloads, on the phone and on a memory card.
+pub fn music_folders() -> Vec<PathBuf> {
+    let mut roots = vec![PathBuf::from("/storage/emulated/0")];
+    if let Ok(cards) = std::fs::read_dir("/storage") {
+        for card in cards.flatten() {
+            let name = card.file_name();
+            if name != "emulated" && name != "self" {
+                roots.push(card.path());
+            }
+        }
+    }
+    let inside = |root: &PathBuf| ["Music", "Download"].map(|f| root.join(f));
+    let all = roots.iter().flat_map(inside);
+    all.filter(|f| f.is_dir()).collect()
+}
+
+/// What the app asks to do with files of the listener, as `Files.java` numbers them.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Files {
+    Write = 61,
+    Trash = 62,
 }
 
 /// Called by `MainActivity` before anything else.
@@ -195,6 +222,34 @@ pub extern "system" fn Java_app_sixhz_Bridge_profile<'caller>(
         })
         .resolve::<jni::errors::LogErrorAndDefault>();
     *PROFILE.lock().unwrap_or_else(|e| e.into_inner()) = profile;
+    repaint();
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_sixhz_Bridge_granted<'caller>(
+    _: EnvUnowned<'caller>,
+    _: JClass<'caller>,
+    what: jint,
+    yes: jboolean,
+) {
+    let what = match what {
+        62 => Files::Trash,
+        _ => Files::Write,
+    };
+    *lock(&GRANTED) = Some((what, yes));
+    repaint();
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_sixhz_Bridge_picture<'caller>(
+    mut env: EnvUnowned<'caller>,
+    _: JClass<'caller>,
+    image: JByteArray<'caller>,
+) {
+    let image = env
+        .with_env(|env| env.convert_byte_array(&image))
+        .resolve::<jni::errors::LogErrorAndDefault>();
+    *lock(&PICTURE) = Some(image);
     repaint();
 }
 
@@ -348,6 +403,99 @@ pub fn paste_profile() {
 
 pub fn take_profile() -> Option<Profile> {
     PROFILE.lock().unwrap_or_else(|e| e.into_inner()).take()
+}
+
+/// Android asks the listener whether the app may do this with the files. The answer comes through
+/// [`take_grant`].
+pub fn ask_files(what: Files, paths: &[PathBuf]) {
+    *lock(&GRANTED) = None;
+    java(|env, class| {
+        let list = texts(env, paths.iter().map(|p| p.to_string_lossy()))?;
+        let args = [JValue::Int(what as jint), (&list).into()];
+        let signature = jni_sig!("(I[Ljava/lang/String;)V");
+        env.call_static_method(class, jni_str!("askFiles"), signature, &args)
+            .map(drop)
+    });
+}
+
+pub fn take_grant(what: Files) -> Option<bool> {
+    lock(&GRANTED).take_if(|g| g.0 == what).map(|g| g.1)
+}
+
+/// Writes the file `from` over the music file `path`, which [`ask_files`] was granted for.
+pub fn put_file(path: &Path, from: &Path) -> bool {
+    java(|env, class| {
+        let path = env.new_string(path.to_string_lossy())?;
+        let from = env.new_string(from.to_string_lossy())?;
+        let signature = jni_sig!("(Ljava/lang/String;Ljava/lang/String;)Z");
+        let args = [(&path).into(), (&from).into()];
+        let done = env.call_static_method(class, jni_str!("putFile"), signature, &args);
+        done?.z()
+    })
+}
+
+/// Opens the gallery of Android. What is chosen comes through [`take_picture`].
+pub fn choose_picture() {
+    tell(jni_str!("choosePicture"), jni_sig!("()V"), &[]);
+}
+
+/// A JPEG or a PNG, empty when it could not be read.
+pub fn take_picture() -> Option<Vec<u8>> {
+    lock(&PICTURE).take()
+}
+
+fn texts<'a, T: AsRef<str>>(
+    env: &mut Env<'a>,
+    list: impl ExactSizeIterator<Item = T>,
+) -> jni::errors::Result<JObject<'a>> {
+    let empty = env.new_string("")?;
+    let array = env.new_object_array(list.len() as jint, jni_str!("java/lang/String"), &empty)?;
+    for (i, text) in list.enumerate() {
+        let text = env.new_string(text.as_ref())?;
+        array.set_element(env, i, &text)?;
+    }
+    Ok(array.into())
+}
+
+/// A request to the internet, over the TLS of Android: the status and the answer. Blocks, so never
+/// on the thread of the screens.
+pub fn http(
+    method: &str,
+    address: &str,
+    headers: &[(&str, &str)],
+    body: Option<&[u8]>,
+    seconds: i32,
+) -> Option<(u16, Vec<u8>)> {
+    let mut answer = java(|env, class| {
+        let method = env.new_string(method)?;
+        let address = env.new_string(address)?;
+        let pairs: Vec<&str> = headers.iter().flat_map(|h| [h.0, h.1]).collect();
+        let headers = texts(env, pairs.into_iter())?;
+        let body: JObject = match body {
+            Some(bytes) => env.byte_array_from_slice(bytes)?.into(),
+            None => JObject::null(),
+        };
+        let args = [
+            (&method).into(),
+            (&address).into(),
+            (&headers).into(),
+            (&body).into(),
+            JValue::Int(seconds),
+        ];
+        let signature = jni_sig!("(Ljava/lang/String;Ljava/lang/String;[Ljava/lang/String;[BI)[B");
+        let answer = env.call_static_method(class, jni_str!("http"), signature, &args);
+        let answer = answer?.l()?;
+        if answer.is_null() {
+            return Ok(Vec::new());
+        }
+        let answer = JByteArray::cast_local(env, answer)?;
+        env.convert_byte_array(&answer)
+    });
+    if answer.len() < 4 {
+        return None;
+    }
+    let status = u16::from_be_bytes([answer[2], answer[3]]);
+    Some((status, answer.split_off(4)))
 }
 
 /// Calls `tell` when the app comes on screen or leaves it, and once now. Replaces the one before.

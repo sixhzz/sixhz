@@ -720,6 +720,10 @@ impl Organizer {
         self.job.is_some()
     }
 
+    pub fn bin(&self) -> Arc<dyn Bin> {
+        self.bin.clone()
+    }
+
     fn run(&mut self, ctx: &Context, work: impl FnOnce() -> Finished + Send + 'static) {
         let (tx, rx) = mpsc::channel();
         let ctx = ctx.clone();

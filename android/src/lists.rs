@@ -9,6 +9,7 @@ use crate::client::{self, Pc};
 use crate::files;
 use crate::library::Track;
 use crate::listens::Listen;
+use crate::smart::{self, Plays, Rule};
 use crate::source::TrackId;
 use crate::sync::{self, Ask, Change, Index, List, Rated, Song, Sound, State};
 use eframe::egui::Context;
@@ -22,7 +23,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const LISTS: &str = "lists.json";
 /// What was heard on the PC and on its other phones.
-const PC_LISTENS: &str = "listens-pc.jsonl";
+pub const PC_LISTENS: &str = "listens-pc.jsonl";
 /// After a change, so that a few in a row go together.
 const SOON: Duration = Duration::from_secs(4);
 /// Between two looks at what changed on the PC, while the app is open.
@@ -56,11 +57,12 @@ struct Saved {
     met: Met,
 }
 
-/// The favourites or one of the playlists.
+/// The favourites, one of the playlists, or one that makes itself.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Listed {
     Favorites,
     List(usize),
+    Smart(Rule),
 }
 
 /// A list as the page shows it: each song with its track, when there is a file for it.
@@ -77,10 +79,14 @@ impl Shown {
     }
 }
 
+/// What a shown list came from: the version of the lists, the plays, the hour, the list and whether
+/// it is for the PC.
+type Key = (u64, usize, u64, Listed, bool);
+
 /// How often each song was played, on the phone and on the PC.
 #[derive(Default)]
 struct Heard {
-    plays: HashMap<(String, String), usize>,
+    plays: Plays,
     known: HashSet<u64>,
     /// The bytes of the phone's own listens that are counted.
     read: u64,
@@ -100,8 +106,8 @@ impl Heard {
         let hasher = std::hash::BuildHasherDefault::<std::hash::DefaultHasher>::default();
         let mut new = listens;
         new.retain(|l| self.known.insert(hasher.hash_one(sync::listen_key(l))));
-        for l in new.iter().filter(|l| l.is_play()) {
-            *self.plays.entry(l.song()).or_default() += 1;
+        for l in &new {
+            self.plays.add(l);
         }
         new
     }
@@ -201,7 +207,7 @@ pub struct Lists {
     version: u64,
     marked: u64,
     /// The list shown last, with the version it is of and whether it is for the PC.
-    shown: Option<(u64, Listed, bool, Arc<Shown>)>,
+    shown: Option<(Key, Arc<Shown>)>,
     heard: Option<Heard>,
     counting: Option<Receiver<Heard>>,
     counted: Instant,
@@ -267,6 +273,7 @@ impl Lists {
         match list {
             Listed::Favorites => Some(&self.state.favorites),
             Listed::List(i) => self.state.playlists.get(i).map(|l| &l.songs),
+            Listed::Smart(_) => None,
         }
     }
 
@@ -274,6 +281,7 @@ impl Lists {
         match list {
             Listed::Favorites => Some(&mut self.state.favorites),
             Listed::List(i) => self.state.playlists.get_mut(i).map(|l| &mut l.songs),
+            Listed::Smart(_) => None,
         }
     }
 
@@ -338,16 +346,43 @@ impl Lists {
     }
 
     pub fn shown(&mut self, list: Listed, on_pc: bool) -> Arc<Shown> {
-        if let Some((version, of, for_pc, shown)) = &self.shown
-            && (*version, *of, *for_pc) == (self.version, list, on_pc)
+        let plays = self.heard.as_ref().map_or(0, |h| h.plays.total());
+        let (plays, hour) = match list {
+            Listed::Smart(_) => (plays, unix() / 3600),
+            _ => (0, 0),
+        };
+        let key = (self.version, plays, hour, list, on_pc);
+        if let Some((of, shown)) = &self.shown
+            && *of == key
         {
             return shown.clone();
         }
-        let songs = self.songs(list).cloned().unwrap_or_default();
-        let tracks = songs.iter().map(|s| self.find(s, on_pc)).collect();
-        let shown = Arc::new(Shown { songs, tracks });
-        self.shown = Some((self.version, list, on_pc, shown.clone()));
+        let shown = Arc::new(match list {
+            Listed::Smart(rule) => self.smart(rule, on_pc),
+            _ => {
+                let songs = self.songs(list).cloned().unwrap_or_default();
+                let tracks = songs.iter().map(|s| self.find(s, on_pc)).collect();
+                Shown { songs, tracks }
+            }
+        });
+        self.shown = Some((key, shown.clone()));
         shown
+    }
+
+    /// The songs of the phone and of the PC that fit a rule.
+    fn smart(&mut self, rule: Rule, on_pc: bool) -> Shown {
+        self.mark();
+        let (own, pc) = (self.own.library(), self.pc.library());
+        let both = if on_pc { [pc, own] } else { [own, pc] };
+        let tracks = both.into_iter().flat_map(|lib| &lib.tracks);
+        let none = Plays::default();
+        let plays = self.heard.as_ref().map_or(&none, |h| &h.plays);
+        let stars = |t: &Track| self.stars.get(&t.id).copied().unwrap_or(0);
+        let found = smart::pick(rule, tracks, plays, stars, unix());
+        Shown {
+            songs: found.iter().map(|t| song_of(t)).collect(),
+            tracks: found.into_iter().map(Some).collect(),
+        }
     }
 
     fn save(&mut self) -> anyhow::Result<()> {
@@ -411,12 +446,8 @@ impl App {
 
     /// How often the song was played, on the phone and on the PC.
     pub fn plays(&self, track: &Track) -> usize {
-        let of = Listen::new(track, 0).song();
         let heard = self.lists.heard.as_ref();
-        heard
-            .and_then(|h| h.plays.get(&of))
-            .copied()
-            .unwrap_or_default()
+        heard.map_or(0, |h| h.plays.count(track))
     }
 
     /// Whether the song of a list is the one in `track`.

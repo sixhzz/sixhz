@@ -295,12 +295,54 @@ impl Recap {
             .chain(&mut self.artists)
             .chain(&mut self.albums)
         {
-            top.track = lib
-                .track(&top.last.id)
+            let found = (lib.track(&top.last.id))
                 .or_else(|| names.get(&top.last.song()).copied())
                 .cloned();
+            // The phone looks in two libraries, one after the other.
+            top.track = found.or(top.track.take());
         }
     }
+}
+
+pub const MONTHS: [&str; 12] = [
+    "janeiro",
+    "fevereiro",
+    "março",
+    "abril",
+    "maio",
+    "junho",
+    "julho",
+    "agosto",
+    "setembro",
+    "outubro",
+    "novembro",
+    "dezembro",
+];
+
+/// "2 de março", with the year when the period does not say it.
+pub fn date(day: NaiveDate, period: Period) -> String {
+    let text = format!("{} de {}", day.day(), MONTHS[day.month0() as usize]);
+    match period {
+        Period::All => format!("{text} de {}", day.year()),
+        _ => text,
+    }
+}
+
+pub fn minutes_heard(seconds: f64) -> u64 {
+    (seconds / 60.0).round().max(1.0) as u64
+}
+
+/// 12345 as "12.345".
+pub fn thousands(n: u64) -> String {
+    let digits = n.to_string();
+    let mut text = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            text.push('.');
+        }
+        text.push(c);
+    }
+    text
 }
 
 #[cfg(test)]

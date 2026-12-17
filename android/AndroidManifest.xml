@@ -8,6 +8,10 @@
     <uses-permission
         android:name="android.permission.READ_EXTERNAL_STORAGE"
         android:maxSdkVersion="32" />
+    <!-- To correct the tags of a file, until Android 10. From 11 on Android asks file by file. -->
+    <uses-permission
+        android:name="android.permission.WRITE_EXTERNAL_STORAGE"
+        android:maxSdkVersion="29" />
     <!-- The notification with the controls, from Android 13. -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <!-- To go on playing with the screen off. -->

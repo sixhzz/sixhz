@@ -23,6 +23,7 @@ pub mod crossfeed;
 pub mod decode;
 #[path = "../../src/dr.rs"]
 pub mod dr;
+pub mod edit;
 #[path = "../../src/eq.rs"]
 pub mod eq;
 #[path = "../../src/files.rs"]
@@ -42,6 +43,7 @@ pub mod lists_page;
 pub mod log;
 #[path = "../../src/loudness.rs"]
 pub mod loudness;
+pub mod lyrics;
 #[path = "../../src/meter.rs"]
 pub mod meter;
 #[path = "../../src/output.rs"]
@@ -53,12 +55,15 @@ pub mod pc;
 pub mod player;
 #[path = "../../src/queue.rs"]
 pub mod queue;
+pub mod recap;
 #[path = "../../src/resample.rs"]
 pub mod resample;
 #[path = "../../src/signal.rs"]
 pub mod signal;
 #[path = "../../src/sleep.rs"]
 pub mod sleep;
+#[path = "../../src/smart.rs"]
+pub mod smart;
 pub mod som;
 #[path = "../../src/sound.rs"]
 pub mod sound;
@@ -67,13 +72,20 @@ pub mod source;
 pub mod store;
 #[path = "../../src/sync.rs"]
 pub mod sync;
+pub mod tags;
 #[path = "../../src/theme.rs"]
 pub mod theme;
 pub mod touch;
 pub mod tuning;
+#[path = "../../src/twins.rs"]
+pub mod twins;
+pub mod twins_page;
 pub mod usb;
+pub mod web;
 #[path = "../../src/widgets.rs"]
 pub mod widgets;
+#[path = "../../src/words.rs"]
+pub mod words;
 
 use android_activity::AndroidApp;
 use eframe::{EframeWinitApplication, UserEvent};

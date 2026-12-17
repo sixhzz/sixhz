@@ -1808,6 +1808,7 @@ fn route(head: &Head, local: SocketAddr, peer: IpAddr, shared: &Shared) -> Respo
         ("GET", "/api/search") => search(head, shared),
         ("GET", link::LIBRARY) => Response::json(&shared.catalog().listing()),
         ("GET", path) if path.starts_with(link::FILE) => file(head, shared),
+        ("GET", path) if path.starts_with(link::WORDS) => words(head, shared),
         ("GET", path) if path.starts_with(link::COVER) => cover(head, shared),
         ("GET", path) if path.starts_with("/media/") => media(head, shared),
         ("POST", path) if path.starts_with("/api/") => command(head, &path[5..], peer, shared),
@@ -1847,16 +1848,29 @@ fn served(piece: Result<Piece, Refusal>) -> Response {
 /// A file of the library for the phone app, as it is: the phone decodes every format this PC
 /// plays. Only a track of the catalog, never a path from the request, and in any range.
 fn file(head: &Head, shared: &Shared) -> Response {
-    let token = (head.path.strip_prefix(link::FILE))
-        .filter(|t| t.len() == 16)
-        .and_then(|t| u64::from_str_radix(t, 16).ok());
-    let catalog = shared.catalog();
-    let path = token.and_then(|t| catalog.tracks.get(&t)?.id.path().map(|p| p.to_path_buf()));
-    let Some(path) = path else {
+    let Some(path) = path_of(head, link::FILE, shared) else {
         return Response::text(404, "Não encontrado");
     };
     let range = head.header("range");
     served(Piece::open(&path, "application/octet-stream", range))
+}
+
+/// The file behind the token in the address of a request.
+fn path_of(head: &Head, before: &str, shared: &Shared) -> Option<PathBuf> {
+    let token = (head.path.strip_prefix(before)).filter(|t| t.len() == 16)?;
+    let token = u64::from_str_radix(token, 16).ok()?;
+    let catalog = shared.catalog();
+    Some(catalog.tracks.get(&token)?.id.path()?.to_path_buf())
+}
+
+/// The words of a track that are on this PC, in a file or in its tags.
+fn words(head: &Head, shared: &Shared) -> Response {
+    let Some(path) = path_of(head, link::WORDS, shared) else {
+        return Response::text(404, "Não encontrado");
+    };
+    // A file that makes the tag reader panic just has no lyrics.
+    let found = std::panic::catch_unwind(|| crate::words::local(&path));
+    Response::json(&found.ok().flatten().map(|l| l.words))
 }
 
 fn page(shared: &Shared, by_link: bool) -> Response {

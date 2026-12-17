@@ -56,6 +56,12 @@ public final class Bridge {
     /** The text of an equalizer profile; null when it could not be read. */
     static native void profile(String name, String text);
 
+    /** The listener let the app change its files, or not. See Files. */
+    static native void granted(int what, boolean yes);
+
+    /** A JPEG or a PNG for a cover; empty when it could not be read. */
+    static native void picture(byte[] image);
+
     private static String permission(int what) {
         if (what == MUSIC) {
             return Build.VERSION.SDK_INT >= 33
@@ -162,6 +168,30 @@ public final class Bridge {
         if (a != null) {
             MAIN.post(() -> Profiles.paste(a));
         }
+    }
+
+    static void askFiles(int what, String[] paths) {
+        MainActivity a = activity;
+        if (a != null) {
+            MAIN.post(() -> Files.ask(a, what, paths));
+        }
+    }
+
+    static boolean putFile(String path, String from) {
+        Context context = app;
+        return context != null && Files.put(context, path, from);
+    }
+
+    static void choosePicture() {
+        MainActivity a = activity;
+        if (a != null) {
+            MAIN.post(() -> Files.choosePicture(a));
+        }
+    }
+
+    static byte[] http(String method, String address, String[] headers, byte[] body,
+                       int seconds) {
+        return Http.send(method, address, headers, body, seconds);
     }
 
     static void watchOutputs(Context context) {

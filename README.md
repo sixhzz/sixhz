@@ -114,7 +114,7 @@ Os testes de formatos usam o `ffmpeg` e são pulados só se ele não estiver ins
 
 ## Onde ficam os dados
 
-Ajustes, playlists, a fila, o índice da biblioteca e o que você ouviu (`listens.jsonl`) ficam em `.sixhz`, na sua pasta de usuário, com cópias diárias dos ajustes em `backup` e os erros em `sixhz.log`. Nada disso sai do computador, a não ser o que o controle pelo celular mostra aos aparelhos da sua rede e as músicas que você manda tocar numa caixa ou no celular. Para a internet só vai o que você liga em Ajustes: a música que está tocando, para o Discord; a busca da capa dela, no Deezer ou na Apple Music; e o título e o artista, para buscar a letra em lrclib.net. Só uma janela do sixhz abre por vez; abrir de novo traz a que já existe para a frente. O programa não altera os arquivos de música.
+Ajustes, playlists, a fila, o índice da biblioteca e o que você ouviu (`listens.jsonl`) ficam em `.sixhz`, na sua pasta de usuário, com cópias diárias dos ajustes em `backup` e os erros em `sixhz.log`. Nada disso sai do computador, a não ser o que o controle pelo celular mostra aos aparelhos da sua rede e as músicas que você manda tocar numa caixa ou no celular. Para a internet só vai o que você liga em Ajustes: a música que está tocando, para o Discord; a busca da capa dela, no Deezer ou na Apple Music; e o título e o artista, para buscar a letra em lrclib.net. Só uma janela do sixhz abre por vez; abrir de novo traz a que já existe para a frente. O programa só altera os arquivos de música quando você pede: para corrigir as informações no celular, organizar as pastas ou mandar repetidas para a Lixeira.
 
 ## Código
 

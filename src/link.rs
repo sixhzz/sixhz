@@ -22,6 +22,9 @@ pub const FILE: &str = "/api/file/";
 /// Followed by a token: the cover of that track's album, as JPEG.
 pub const COVER: &str = "/cover/";
 
+/// Followed by a token: the words of that track that the PC has, as `words::Words`, or null.
+pub const WORDS: &str = "/api/words/";
+
 /// What plays, as the page sees it. With `?v=<version>` it waits for something newer.
 pub const STATE: &str = "/api/state";
 /// Read, the play queue of the PC; posted, the one that takes its place. A [`Queue`] either way.

@@ -6,17 +6,21 @@ use egui_kittest::{Harness, kittest::NodeT, kittest::Queryable};
 use sixhz_screens::app::{App, Sheet, Tab};
 use sixhz_screens::bridge::{self, Profile};
 use sixhz_screens::client::Pc;
+use sixhz_screens::edit;
 use sixhz_screens::eq::{Equalizer, Filter, Kind, Mode, Parametric};
 use sixhz_screens::library::Track;
 use sixhz_screens::link;
+use sixhz_screens::listens::Listen;
 use sixhz_screens::lists::Listed;
 use sixhz_screens::loudness::Leveling;
 use sixhz_screens::output::DeviceInfo;
 use sixhz_screens::outs::{Chosen, Rate};
 use sixhz_screens::queue::SavedQueue;
+use sixhz_screens::smart::Rule;
 use sixhz_screens::source::TrackId;
 use sixhz_screens::store::{self, Settings};
 use sixhz_screens::sync;
+use sixhz_screens::tags;
 use sixhz_screens::tuning::Number;
 use sixhz_screens::usb;
 use std::io::{Read, Write};
@@ -96,6 +100,9 @@ fn filter(kind: Kind, hz: f32, gain: f32, q: f32) -> Filter {
     }
 }
 
+/// What was heard before the app with this name opens.
+static HEARD: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+
 /// The app as it opens with this library, paused in the middle of its queue.
 fn open(name: &str, size: [f32; 2], tracks: usize, settings: Settings) -> Phone {
     let one = ANDROID.lock().unwrap_or_else(|e| e.into_inner());
@@ -122,6 +129,11 @@ fn open(name: &str, size: [f32; 2], tracks: usize, settings: Settings) -> Phone 
     store::save(&dir, "pc-library.json", &of_pc).unwrap();
     store::save(&dir, "settings.json", &settings).unwrap();
     store::save_queue(&dir, &queue, &SavedQueue::default()).unwrap();
+    for (of, heard) in HEARD.lock().unwrap().iter() {
+        if of == name {
+            std::fs::write(dir.join("listens.jsonl"), heard).unwrap();
+        }
+    }
     let h = Harness::builder()
         .with_size(size)
         .with_pixels_per_point(2.0)
@@ -166,6 +178,16 @@ impl Phone {
         let start = Instant::now();
         while !done(self.h.state()) {
             assert!(start.elapsed() < Duration::from_secs(10), "{what}");
+            std::thread::sleep(Duration::from_millis(20));
+            self.h.step();
+        }
+    }
+
+    /// Waits for these words to be on the screen.
+    fn shown(&mut self, words: &str) {
+        let start = Instant::now();
+        while self.h.query_all_by_label_contains(words).next().is_none() {
+            assert!(start.elapsed() < Duration::from_secs(10), "{words}");
             std::thread::sleep(Duration::from_millis(20));
             self.h.step();
         }
@@ -797,6 +819,177 @@ fn playlists_hearts_and_stars_are_made_here_and_the_same_on_the_pc() {
         p.until("the deletion", |_| {
             pc.lists.lock().unwrap().playlists.len() == 1
         });
+    }
+}
+
+fn now() -> u64 {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    now.unwrap().as_secs()
+}
+
+#[test]
+fn what_was_heard_makes_playlists_and_a_retrospective() {
+    for (name, size) in SIZES {
+        let tracks = own_tracks(60);
+        let mut heard = String::new();
+        for (i, track) in tracks.iter().enumerate().take(20) {
+            for n in 0..=(20 - i as u64) {
+                let listen = Listen {
+                    heard: 180.0,
+                    ..Listen::new(track, now() - n * 7_000)
+                };
+                heard += &serde_json::to_string(&listen).unwrap();
+                heard.push('\n');
+            }
+        }
+        let name = format!("heard-{name}");
+        HEARD.lock().unwrap().push((name.clone(), heard));
+        let mut p = open(&name, size, 60, Settings::default());
+        p.until("the count of the plays", |a| a.lists.ready());
+        p.tap("Playlists");
+        p.look("1-lists");
+        p.tap("Automáticas");
+        p.look("2-rules");
+        p.tap("Mais tocadas do mês");
+        p.look("3-most");
+        let most = p.app().lists.shown(Listed::Smart(Rule::MonthTop), false);
+        assert_eq!(most.songs.len(), 20);
+        assert_eq!(most.songs[0].title, tracks[0].title);
+        let never = p.app().lists.shown(Listed::Smart(Rule::Never), false);
+        assert_eq!(never.songs.len(), 40);
+        p.app().pages.clear();
+        p.settle();
+        p.tap("Retrospectiva");
+        p.until("the sum", |_| true);
+        p.settle();
+        p.look("4-recap");
+        for (i, part) in ["As mais ouvidas", "Seus artistas", "Quando você ouve"]
+            .iter()
+            .enumerate()
+        {
+            p.h.get_by_label(part).scroll_to_me();
+            p.look(&format!("{}-recap", i + 5));
+        }
+    }
+}
+
+/// A short sound, with what its tags say.
+fn music(path: &std::path::Path, title: &str, rate: u32) {
+    let data = vec![0u8; rate as usize * 4];
+    let mut wav = b"RIFF".to_vec();
+    wav.extend((36 + data.len() as u32).to_le_bytes());
+    wav.extend(b"WAVEfmt \x10\0\0\0\x01\0\x02\0");
+    wav.extend(rate.to_le_bytes());
+    wav.extend((rate * 4).to_le_bytes());
+    wav.extend([4, 0, 16, 0]);
+    wav.extend(b"data");
+    wav.extend((data.len() as u32).to_le_bytes());
+    wav.extend(data);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, wav).unwrap();
+    let change = tags::Change {
+        title: Some(title.into()),
+        artist: Some("Ana".into()),
+        album: Some("Céu".into()),
+        ..Default::default()
+    };
+    let copy = path.with_extension("copy.wav");
+    tags::make(path, &change, &copy).unwrap();
+    std::fs::rename(copy, path).unwrap();
+}
+
+#[test]
+fn tags_are_corrected_and_repeated_songs_go_to_the_trash() {
+    for (name, size) in SIZES {
+        let music_dir = std::env::temp_dir().join(format!("sixhz-screens-music-{name}"));
+        let _ = std::fs::remove_dir_all(&music_dir);
+        let (a, b) = (music_dir.join("a.wav"), music_dir.join("sub/b.wav"));
+        music(&a, "Sol", 44_100);
+        music(&b, "Sol", 96_000);
+        music(&music_dir.join("c.wav"), "Lua", 44_100);
+        let mut p = open(&format!("tags-{name}"), size, 0, Settings::default());
+        *bridge::MUSIC.lock().unwrap() = vec![music_dir.clone()];
+        p.app().start_scan();
+        p.until("the music", |a| !a.scanning());
+        p.settle();
+        let lib = p.app().lib.clone();
+        assert_eq!(lib.files().len(), 3);
+
+        // The name of a song is corrected in its file.
+        let moon = lib.files().into_iter().find(|t| t.title == "Lua").unwrap();
+        p.app().edit_tags(vec![moon.clone()]);
+        p.look("1-edit");
+        edit::type_title(p.app(), "Lua cheia");
+        p.settle();
+        p.tap("Salvar no arquivo");
+        let there = |a: &App, title: &str| a.lib.files().iter().any(|t| t.title == title);
+        p.until("the correction", |a| there(a, "Lua cheia") && !a.scanning());
+        let read = sixhz_screens::library::read(moon.id.path().unwrap()).unwrap();
+        assert_eq!((read.title.as_str(), &*read.artist), ("Lua cheia", "Ana"));
+        assert!(p.app().sheets.is_empty());
+
+        // The worse of the two goes, and only when Android is told so.
+        p.app().tab = Tab::Settings;
+        p.settle();
+        p.tap("Músicas repetidas");
+        p.look("2-twins");
+        bridge::GRANT.store(false, SeqCst);
+        p.tap("Mover 1 arquivo para a lixeira");
+        bridge::GRANT.store(true, SeqCst);
+        assert!(a.exists() && b.exists());
+        p.tap("Mover 1 arquivo para a lixeira");
+        p.until("the trash", |a| !a.scanning() && a.lib.files().len() == 2);
+        assert!(!a.exists() && b.exists());
+        p.look("3-none");
+        bridge::MUSIC.lock().unwrap().clear();
+    }
+}
+
+#[test]
+fn the_words_follow_the_music_and_the_internet_is_only_asked_when_allowed() {
+    let folder = std::env::temp_dir().join("sixhz-screens-words");
+    let _ = std::fs::remove_dir_all(&folder);
+    let mut lines = String::new();
+    for i in 0..60 {
+        let text = "Um verso de mentira para ver como fica na tela";
+        lines += &format!("[{:02}:{:02}.00]{text} {i}\n", i * 5 / 60, i * 5 % 60);
+    }
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("x.lrc"), lines).unwrap();
+    for (name, size) in SIZES {
+        let mut p = open(&format!("words-{name}"), size, 60, Settings::default());
+        p.show(&[Sheet::Player]);
+        p.tap("Letra");
+        p.until("no words", |_| true);
+        p.look("1-none");
+        fn answer(_: &str, address: &str) -> Option<(u16, Vec<u8>)> {
+            assert!(address.starts_with("https://lrclib.net/api/get?artist_name=Artista%200&"));
+            let words = r#"{"plainLyrics":"Verso um\nVerso dois","syncedLyrics":null}"#;
+            Some((200, words.into()))
+        }
+        *bridge::WEB.lock().unwrap() = Some(answer);
+        p.tap("Buscar letras na internet");
+        p.shown("Verso dois");
+        p.look("2-online");
+        assert!(p.h.query_by_label_contains("Verso dois").is_some());
+        *bridge::WEB.lock().unwrap() = None;
+        // A file beside the music comes first.
+        let track = Track {
+            id: TrackId::local(&folder.join("x.flac")),
+            ..made_up(0, String::new())
+        };
+        let saved = SavedQueue {
+            tracks: vec![(track.id.clone(), 0)],
+            current: Some(0),
+            position: 73.0,
+            ..Default::default()
+        };
+        let track = Arc::new(track);
+        let find = |_: &TrackId| Some(track.clone());
+        assert!(p.app().player.take_over(&saved, find, false));
+        p.shown("tela 14");
+        p.look("3-synced");
+        assert!(p.h.query_by_label_contains("tela 14").is_some());
     }
 }
 

@@ -218,6 +218,14 @@ impl Pc {
         Ok(serde_json::from_slice(&body)?)
     }
 
+    /// The words of the track with `token` that the PC has.
+    #[cfg_attr(windows, allow(dead_code))]
+    pub fn words(&self, token: &str) -> Option<crate::words::Words> {
+        let mut answer = self.get(&format!("{}{token}", link::WORDS), "").ok()?;
+        answer.expect(200).ok()?;
+        serde_json::from_slice(&answer.body().ok()?).ok()?
+    }
+
     /// The cover of the album of the track with `token`, as JPEG.
     pub fn cover(&self, token: &str) -> Option<Vec<u8>> {
         let mut answer = self.get(&format!("{}{token}", link::COVER), "").ok()?;

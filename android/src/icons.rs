@@ -44,6 +44,12 @@ pub enum Icon {
     Grip,
     Star,
     StarFull,
+    /// A page of words.
+    Lyrics,
+    Chart,
+    /// A list that makes itself.
+    Magic,
+    Copies,
 }
 
 /// Draws `icon` in a square of `size` around `center`.
@@ -295,6 +301,38 @@ pub fn paint(painter: &Painter, center: Pos2, size: f32, icon: Icon, color: Colo
                     filled(vec![at((i + 9) % 10), at(i), at(i + 1)]);
                 }
                 filled((1..10).step_by(2).map(at).collect());
+            }
+        }
+        Icon::Lyrics => {
+            for (y, end) in [(-0.6, 0.8), (-0.2, 0.35), (0.2, 0.65), (0.6, 0.05)] {
+                segment(p(-0.8, y), p(end, y));
+            }
+        }
+        Icon::Chart => {
+            for (x, top) in [(-0.6, 0.1), (0.0, -0.75), (0.6, -0.3)] {
+                let rect = Rect::from_min_max(p(x - 0.17, top), p(x + 0.17, 0.8));
+                painter.rect_filled(rect, 0.06 * s, color);
+            }
+        }
+        Icon::Copies => {
+            let front = Rect::from_min_max(p(-0.8, -0.35), p(0.35, 0.8));
+            painter.rect_stroke(front, 0.14 * s, line, StrokeKind::Middle);
+            segment(p(-0.35, -0.8), p(0.8, -0.8));
+            segment(p(0.8, -0.8), p(0.8, 0.35));
+        }
+        Icon::Magic => {
+            // Two stars of four tips, a large and a small one.
+            for (x, y, r) in [(-0.2, 0.15, 0.75), (0.62, -0.6, 0.35)] {
+                for (dx, dy) in [(0.0, -1.0), (1.0, 0.0), (0.0, 1.0), (-1.0, 0.0)] {
+                    let (w, h) = (dy * 0.22, dx * 0.22);
+                    filled(vec![
+                        p(x + dx * r, y + dy * r),
+                        p(x + w * r, y + h * r),
+                        p(x - w * r, y - h * r),
+                    ]);
+                }
+                let middle = Rect::from_center_size(p(x, y), Vec2::splat(0.44 * r * s));
+                painter.rect_filled(middle, 0.0, color);
             }
         }
         Icon::Refresh => {

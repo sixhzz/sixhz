@@ -7,22 +7,26 @@
 use crate::bridge::{self, Kept, Permission};
 use crate::client::{self, Pc, PcFiles};
 use crate::covers::Covers;
+use crate::edit::Edit;
 use crate::eq::Equalizer;
 use crate::folders::Folders;
 use crate::library::{self, Library, ScanEvent, Track};
 use crate::link::{self, Here, Listing};
 use crate::lists::{Listed, Lists};
 use crate::loudness::{Leveling, Levels};
+use crate::lyrics::LyricsPage;
 use crate::output::DeviceInfo;
 use crate::outs::{self, Chosen, Out, Rate};
 use crate::pc::Remote;
 use crate::player::Player;
+use crate::recap::RecapPage;
 use crate::sleep::Sleep;
 use crate::som::Som;
 use crate::source::{LocalFiles, Sources, TrackId};
 use crate::store::{Settings, Store};
 use crate::touch::Start;
 use crate::tuning::Number;
+use crate::twins_page::Twins;
 use crate::usb;
 use crate::widgets::*;
 use eframe::egui::{self, Context, Key};
@@ -65,6 +69,11 @@ pub enum Page {
     /// One of [`Folders`].
     Folder(Shelf, usize),
     List(Listed),
+    /// The playlists that make themselves.
+    Smart,
+    /// The same song in more than one file.
+    Twins,
+    Recap,
     Notices,
 }
 
@@ -102,6 +111,9 @@ pub enum Sheet {
     DeleteList(usize),
     /// The stars of what plays.
     Rating,
+    Lyrics,
+    /// The tags of a track or of an album.
+    Edit,
 }
 
 /// Which field the keypad of the PC page types into.
@@ -153,6 +165,8 @@ pub struct App {
     levels: Levels,
     levels_sent: u64,
     scan: Option<Receiver<ScanEvent>>,
+    /// Files changed while the folders were being read.
+    scan_again: bool,
     pub scanned: usize,
     library_unsaved: bool,
     pub tab: Tab,
@@ -172,6 +186,10 @@ pub struct App {
     /// Of each library, made when they are first shown.
     folders: [Arc<Folders>; 2],
     pub lists: Lists,
+    pub edit: Edit,
+    pub twins: Twins,
+    pub words: LyricsPage,
+    pub recap: RecapPage,
     pub search: String,
     pub link: PcLink,
     /// Where the seek bar is being dragged to.
@@ -189,25 +207,6 @@ fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
-}
-
-/// The shared folders where Android keeps music and downloads, on the phone and on a memory card.
-fn music_folders() -> Vec<PathBuf> {
-    let mut roots = vec![PathBuf::from("/storage/emulated/0")];
-    if let Ok(cards) = std::fs::read_dir("/storage") {
-        for card in cards.flatten() {
-            let name = card.file_name();
-            if name != "emulated" && name != "self" {
-                roots.push(card.path());
-            }
-        }
-    }
-    let inside = |root: &PathBuf| ["Music", "Download"].map(|f| root.join(f));
-    roots
-        .iter()
-        .flat_map(inside)
-        .filter(|f| f.is_dir())
-        .collect()
 }
 
 /// What the screens are made for at least, in points.
@@ -298,6 +297,10 @@ impl App {
         let lists = Lists::open(store.dir(), ctx);
         let mut app = App {
             lists,
+            edit: Edit::open(store.dir()),
+            twins: Twins::default(),
+            words: LyricsPage::default(),
+            recap: RecapPage::default(),
             folders: Default::default(),
             player,
             sleep,
@@ -309,6 +312,7 @@ impl App {
             levels: Levels::new((work, measures.loudness)),
             levels_sent: 0,
             scan: None,
+            scan_again: false,
             scanned: 0,
             library_unsaved: false,
             tab: Tab::Home,
@@ -360,14 +364,19 @@ impl App {
 
     /// Reads the music folders again, if the app may.
     pub fn start_scan(&mut self) {
-        if self.scan.is_some() || !bridge::has(Permission::Music) {
+        if self.scan.is_some() {
+            self.scan_again = true;
             return;
         }
+        if !bridge::has(Permission::Music) {
+            return;
+        }
+        self.scan_again = false;
         let (tx, rx) = mpsc::channel();
         let known = self.lib.files();
         self.scanned = 0;
         self.scan = Some(rx);
-        std::thread::spawn(move || library::scan(&music_folders(), known, now(), &tx));
+        std::thread::spawn(move || library::scan(&bridge::music_folders(), known, now(), &tx));
     }
 
     fn finish_scan(&mut self, tracks: Vec<Track>) {
@@ -376,6 +385,9 @@ impl App {
             let moved = library::relink(&self.lib.files(), &tracks);
             self.lib = Arc::new(Library::new(tracks));
             self.follow_moved(&moved);
+            // What the queue says of them may have been corrected.
+            let lib = self.lib.clone();
+            self.player.relink(|id| lib.track(id).cloned());
             self.covers.clear();
             self.library_unsaved = true;
             self.pages.retain(|p| !p.is_of(Shelf::Phone));
@@ -397,6 +409,13 @@ impl App {
                 self.notify(format!("Não foi possível salvar a biblioteca: {e}"));
             }
         }
+        if self.scan_again {
+            self.start_scan();
+        }
+    }
+
+    pub fn data_dir(&self) -> PathBuf {
+        self.store.dir().to_path_buf()
     }
 
     pub fn notify(&mut self, text: impl Into<String>) {
@@ -474,6 +493,13 @@ impl App {
             self.notify("O som saiu do DAC direto. Confira o volume do celular antes de tocar.");
         }
         self.settings.basic = basic;
+        if basic {
+            let only = |p: &Page| matches!(p, Page::Twins | Page::Recap);
+            self.pages.retain(|p| !only(p));
+            self.words = LyricsPage::default();
+            self.recap = RecapPage::default();
+            self.twins = Twins::default();
+        }
         self.changed();
         self.player.readout().turn_off(basic);
         self.player.set_equalizer(self.equalizer());
@@ -572,7 +598,7 @@ impl App {
 
     /// Closes the sheet in front.
     pub fn close(&mut self) {
-        if let Some(Sheet::Name | Sheet::ListName(_)) = self.sheets.pop() {
+        if let Some(Sheet::Name | Sheet::ListName(_) | Sheet::Edit) = self.sheets.pop() {
             bridge::keyboard(false);
         }
     }
@@ -861,6 +887,8 @@ impl App {
         self.follow_profile();
         self.tick_pc(ctx);
         self.tick_lists(ctx);
+        self.tick_edit(ctx);
+        self.tick_twins();
         if self.link.finding.is_some() || self.link.pairing.is_some() || self.link.loading.is_some()
         {
             ctx.request_repaint_after(Duration::from_millis(150));
