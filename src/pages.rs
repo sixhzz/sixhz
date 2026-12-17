@@ -569,6 +569,8 @@ impl App {
                     self.track_row(ui, &album.tracks, i, List::Album);
                 }
                 ui.add_space(24.0);
+                let subject = crate::about::Subject::album(album);
+                self.about_part(ui, "Sobre o álbum", subject);
                 self.follow_focus(ui);
             });
     }
@@ -686,8 +688,39 @@ impl App {
                     });
                     ui.add_space(24.0);
                 }
+                let subject = crate::about::Subject::artist(artist);
+                self.about_part(ui, "Sobre o artista", subject);
                 self.follow_focus(ui);
             });
+    }
+
+    /// What the internet says of the artist or the album, or the way to turn that on.
+    fn about_part(&mut self, ui: &mut Ui, name: &str, subject: crate::about::Subject) {
+        if self.settings.basic {
+            return;
+        }
+        ui.spacing_mut().item_spacing.y = 4.0;
+        heading(ui, name, None);
+        ui.add_space(4.0);
+        let room = ui.available_width().min(760.0);
+        ui.allocate_ui(vec2(room, 0.0), |ui| {
+            ui.set_width(room);
+            if !self.settings.online_about {
+                if text_button(ui, "Buscar na internet", "Buscar na internet").clicked() {
+                    self.actions.push(Action::SetOnlineAbout(true));
+                }
+                let text = RichText::new(crate::about::PRIVACY).color(theme().muted);
+                ui.add(Label::new(text).wrap());
+                return;
+            }
+            let dir = self.store.dir().to_path_buf();
+            self.about.follow(ui.ctx(), &dir, subject);
+            let button = |ui: &mut Ui, name: &str| text_button(ui, name, name).clicked();
+            if let Some(link) = self.about.show(ui, button) {
+                ui.ctx().open_url(egui::OpenUrl::new_tab(link));
+            }
+        });
+        ui.add_space(24.0);
     }
 
     fn most_heard(&mut self, lib: &Arc<Library>, artist: &str) -> Vec<Arc<Track>> {
@@ -1863,6 +1896,16 @@ impl App {
         ui.add(Label::new(RichText::new(text).color(theme().muted)).wrap());
         self.leveling_choice(ui);
         crate::lyrics::settings(self, ui);
+        if !self.settings.basic {
+            ui.add_space(12.0);
+            let mut on = self.settings.online_about;
+            let name = "Buscar biografias, créditos e resenhas na internet";
+            if ui.checkbox(&mut on, name).clicked() {
+                self.actions.push(Action::SetOnlineAbout(on));
+            }
+            let text = RichText::new(crate::about::PRIVACY).color(theme().muted);
+            ui.add(Label::new(text).wrap());
+        }
     }
 
     /// The rate exclusive mode plays at: each file's own, or always one.

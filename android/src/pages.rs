@@ -1,6 +1,7 @@
 //! The screens of the phone, for one hand in portrait: the tabs at the bottom, the bar of what
 //! plays above them, and the large player, the queue and the path of the sound over everything.
 
+use crate::about::Subject;
 use crate::app::{App, Field, Page, Section, Sheet, Shelf, Tab};
 use crate::bridge::{self, Permission};
 use crate::codec::Codec;
@@ -528,6 +529,7 @@ fn album(app: &mut App, ui: &mut Ui, shelf: Shelf, i: usize) {
                     app.play(album.tracks.clone(), k);
                 }
             }
+            about(app, ui, "Sobre o álbum", Subject::album(album));
             ui.add_space(24.0);
         });
 }
@@ -569,8 +571,37 @@ fn artist(app: &mut App, ui: &mut Ui, shelf: Shelf, i: usize) {
                     }
                 }
             }
+            about(app, ui, "Sobre o artista", Subject::artist(artist));
             ui.add_space(24.0);
         });
+}
+
+/// What the internet says of the artist or the album, or the way to turn that on.
+fn about(app: &mut App, ui: &mut Ui, name: &str, subject: Subject) {
+    if app.settings.basic {
+        return;
+    }
+    heading(ui, name);
+    if !app.settings.online_about {
+        return about_setting(app, ui);
+    }
+    let dir = app.data_dir();
+    app.about.follow(ui.ctx(), &dir, subject);
+    let button = |ui: &mut Ui, name: &str| pill(ui, name, false).clicked();
+    if let Some(link) = app.about.show(ui, button) {
+        bridge::open_url(&link);
+    }
+}
+
+fn about_setting(app: &mut App, ui: &mut Ui) {
+    let on = app.settings.online_about;
+    let name = "Biografias, créditos e resenhas";
+    let under = "Buscar na internet";
+    if choice(ui, Icon::Lyrics, name, under, on).clicked() {
+        app.settings.online_about = !on;
+        app.changed();
+    }
+    note(ui, crate::about::PRIVACY);
 }
 
 fn search(app: &mut App, ui: &mut Ui) {
@@ -918,6 +949,7 @@ fn settings(app: &mut App, ui: &mut Ui) {
             if !app.settings.basic {
                 heading(ui, "Letras");
                 crate::lyrics::setting(app, ui);
+                about_setting(app, ui);
                 crate::social::settings(app, ui);
             }
             crate::lists_page::settings(app, ui);

@@ -283,6 +283,63 @@ fn the_same_vibe() {
 /// The page changes the sound that is playing, and the choice is still there after a restart.
 #[test]
 #[ignore = "needs a sound device and SIXHZ_DEMO"]
+fn the_internet_tells_about_an_album_and_an_artist() {
+    use crate::about::{Article, Facts, Review, Subject, plant};
+    let mut h = open("about", false);
+    let lib = h.state().lib.clone();
+    let album = &lib.albums[0];
+    let article = Article {
+        text: "Um disco de mentira gravado em uma sala vazia. ".repeat(20),
+        link: "https://pt.wikipedia.org/wiki/Mentira".into(),
+        english: false,
+    };
+    let facts = Facts {
+        article: Some(article.clone()),
+        credits: vec![
+            ("Voz".into(), vec!["Ana Lia".into()]),
+            ("Produção".into(), vec!["Téo".into(), "Bia Souza".into()]),
+        ],
+        label: "Selo Azul".into(),
+        reviews: vec![Review {
+            text: "Vale cada minuto, do começo ao fim. ".repeat(20),
+            by: "Rui".into(),
+            stars: Some(4.0),
+            link: "https://critiquebrainz.org/review/1".into(),
+            license: "CC BY-SA 3.0".into(),
+        }],
+        link: "https://musicbrainz.org/release-group/1".into(),
+    };
+    let dir = h.state().data_dir();
+    plant(&dir, &Subject::album(album), &facts);
+    let person = Subject::Artist(album.artist.clone());
+    let bio = Facts {
+        article: Some(article),
+        ..Facts::default()
+    };
+    plant(&dir, &person, &bio);
+    h.set_size([1240.0, 1400.0].into());
+    settle(&mut h);
+    click(&mut h, "Álbuns");
+    let go = crate::app::View::Album(album.cover_key().clone());
+    h.state_mut().actions.push(crate::app::Action::Go(go));
+    settle(&mut h);
+    shot(&mut h, "102-about-off");
+    click(&mut h, "Buscar na internet");
+    assert!(h.state().settings.online_about);
+    wait(&mut h, "what was kept", |a| a.about.is_there());
+    shot(&mut h, "102-about-album");
+    click(&mut h, "Ler mais");
+    assert!(h.query_by_label("Ler mais").is_none());
+    let go = crate::app::View::Artist(album.artist.clone());
+    h.state_mut().actions.push(crate::app::Action::Go(go));
+    settle(&mut h);
+    wait(&mut h, "the biography", |a| a.about.is_there());
+    shot(&mut h, "102-about-artist");
+    assert!(h.query_by_label("Resenhas").is_none());
+}
+
+#[test]
+#[ignore = "needs a sound device and SIXHZ_DEMO"]
 fn the_equalizer_page() {
     let mut h = open("equalizer", false);
     let tracks = h.state().lib.albums[0].tracks.clone();

@@ -1,6 +1,8 @@
 //! The screens of the phone on the PC, for the tests: the files of the Android app, with a stand-in
 //! for what they ask of Android in `bridge.rs` and `usb.rs`.
 
+#[path = "../../../src/about.rs"]
+pub mod about;
 #[path = "../../../src/analysis.rs"]
 pub mod analysis;
 #[path = "../../src/app.rs"]

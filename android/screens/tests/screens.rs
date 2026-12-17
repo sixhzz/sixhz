@@ -1160,6 +1160,60 @@ fn the_words_follow_the_music_and_the_internet_is_only_asked_when_allowed() {
 }
 
 #[test]
+fn the_internet_tells_about_the_album_that_is_open() {
+    let _alone = world();
+    fn answer(_: &str, address: &str) -> Option<(u16, Vec<u8>)> {
+        let is = |part: &str| address.contains(part);
+        let body = if is("/ws/2/release-group/?query=") {
+            assert!(is("artist%3A%22Artista%200%22"), "{address}");
+            let title = "Álbum 0 de um nome bastante comprido";
+            format!(
+                r#"{{"release-groups":[{{"id":"a1","title":"{title}",
+                "artist-credit":[{{"name":"Artista 0"}}]}}]}}"#
+            )
+        } else if is("/ws/2/release-group/a1?") {
+            r#"{"relations":[{"type":"wikidata","url":{"resource":"https://w/Q1"}}]}"#.into()
+        } else if is("/ws/2/release?") {
+            r#"{"releases":[{"id":"b1"}]}"#.into()
+        } else if is("/ws/2/release/b1?") {
+            r#"{"relations":[{"type":"producer","artist":{"name":"Um nome bem comprido mesmo"}},
+                {"type":"producer","artist":{"name":"Outro nome que também é comprido"}}],
+                "label-info":[{"label":{"name":"Selo Azul"}}]}"#
+                .into()
+        } else if is("wikidata.org") {
+            r#"{"entities":{"Q1":{"sitelinks":{"ptwiki":{"title":"X"}}}}}"#.into()
+        } else if is("wikipedia.org") {
+            let text = "Um texto de mentira sobre o álbum. ".repeat(20);
+            let link = "https://pt.wikipedia.org/wiki/X";
+            format!(r#"{{"query":{{"pages":[{{"extract":"{text}","canonicalurl":"{link}"}}]}}}}"#)
+        } else {
+            let text = "Uma resenha de mentira, com palavras. ".repeat(20);
+            format!(
+                r#"{{"reviews":[{{"id":"c1","user":{{"display_name":"Rui"}},
+                "last_revision":{{"text":"{text}","rating":4}}}}]}}"#
+            )
+        };
+        Some((200, body.into_bytes()))
+    }
+    for (name, size) in [("small", [320.0, 568.0]), ("all", [380.0, 2200.0])] {
+        *bridge::WEB.lock().unwrap() = Some(answer);
+        let mut p = open(&format!("about-{name}"), size, 12, Settings::default());
+        let app = p.app();
+        app.tab = Tab::Home;
+        app.pages.push(Page::Album(Shelf::Phone, 0));
+        p.settle();
+        p.tap("Biografias, créditos e resenhas");
+        assert!(p.app().settings.online_about);
+        p.shown("Um texto de mentira");
+        p.look("1-album");
+        p.tap("Ler mais");
+        p.tap("Ler a resenha toda");
+        p.look("2-open");
+        *bridge::WEB.lock().unwrap() = None;
+    }
+}
+
+#[test]
 fn an_older_pc_is_controlled_and_asked_to_be_updated() {
     let pc = fake_pc(false);
     let mut p = open("old-pc", [360.0, 740.0], 20, paired(&pc));

@@ -7,6 +7,8 @@
 //! The modules are public so that what the phone does not use of the shared files is not taken for
 //! dead code.
 
+#[path = "../../src/about.rs"]
+pub mod about;
 #[path = "../../src/analysis.rs"]
 pub mod analysis;
 pub mod app;

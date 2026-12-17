@@ -152,6 +152,7 @@ pub enum Action {
     SetMeter(bool),
     /// Looks for lyrics on lrclib.net when the files have none.
     SetOnlineLyrics(bool),
+    SetOnlineAbout(bool),
     SetLeveling(Leveling),
 }
 
@@ -329,6 +330,7 @@ pub struct App {
     pub details: Option<crate::details::Details>,
     pub vibe: VibePage,
     pub lyrics: crate::lyrics::Panel,
+    pub about: crate::about::Lookup,
     pub pages: PageState,
     /// The queue entry after which nothing is added: there was nothing left, or it was emptied.
     stop_after: Option<u64>,
@@ -535,6 +537,7 @@ impl App {
             details: None,
             vibe: VibePage::default(),
             lyrics: crate::lyrics::Panel::new(store.dir()),
+            about: Default::default(),
             pages: PageState::default(),
             stop_after: None,
             sleep: Default::default(),
@@ -1845,6 +1848,10 @@ impl App {
                 }
                 Action::SetMeter(on) => {
                     self.settings.meter = on;
+                    self.changed();
+                }
+                Action::SetOnlineAbout(on) => {
+                    self.settings.online_about = on;
                     self.changed();
                 }
                 Action::SetOnlineLyrics(on) => {

@@ -58,6 +58,8 @@ pub struct Settings {
     pub sync_sound: bool,
     /// The words of songs may be asked of lrclib.net.
     pub online_lyrics: bool,
+    /// The internet may be asked about the artist or the album that is open.
+    pub online_about: bool,
     /// The id of one in `theme.rs`.
     pub theme: String,
     /// The PC the phone paired with.

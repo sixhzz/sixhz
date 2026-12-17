@@ -67,6 +67,8 @@ pub struct Settings {
     pub meter: bool,
     /// Asks lrclib.net for the lyrics the files do not have.
     pub online_lyrics: bool,
+    /// The internet may be asked about the artist or the album that is open.
+    pub online_about: bool,
     /// Control from a phone on the local network.
     pub remote: crate::remote::Saved,
     /// Show what is playing on the user's Discord profile.
@@ -178,6 +180,7 @@ impl Default for Settings {
             organize_alone: false,
             meter: false,
             online_lyrics: false,
+            online_about: false,
             remote: Default::default(),
             discord: Default::default(),
             theme: String::new(),
