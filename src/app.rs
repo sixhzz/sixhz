@@ -138,6 +138,8 @@ pub enum Action {
     SetBasic(bool),
     /// The rate of exclusive mode, `None` for each file's own.
     SetOutRate(Option<u32>),
+    /// The highest rate to double the one of each file up to.
+    SetUpsampling(Option<u32>),
     SetDsd(crate::dsd::Way, bool),
     /// Plays on a speaker on the network instead.
     Cast(crate::cast::Device),
@@ -494,7 +496,7 @@ impl App {
             player.set_output(settings.device.clone(), false);
         } else {
             player.set_output(settings.device.clone(), settings.exclusive);
-            player.set_out_rate(settings.out_rate);
+            player.set_out_rate(settings.aim());
             player.set_equalizer(settings.equalizer.clone());
             player.set_crossfade(settings.crossfade);
             player.set_shaping(settings.shaping.clone());
@@ -749,7 +751,7 @@ impl App {
         self.player
             .set_dsd(dsd_way(&self.settings), self.settings.dsd_level);
         let exclusive = self.settings.exclusive && !basic;
-        let rate = self.settings.out_rate.filter(|_| !basic);
+        let rate = self.settings.aim();
         // Opening the device again would cut the sound for nothing.
         if self.player.output().1 != exclusive {
             self.player
@@ -1816,8 +1818,13 @@ impl App {
                     self.changed();
                 }
                 Action::SetOutRate(rate) => {
-                    self.settings.out_rate = rate;
-                    self.player.set_out_rate(rate);
+                    (self.settings.out_rate, self.settings.upsampling) = (rate, None);
+                    self.player.set_out_rate(self.settings.aim());
+                    self.changed();
+                }
+                Action::SetUpsampling(most) => {
+                    (self.settings.out_rate, self.settings.upsampling) = (None, most);
+                    self.player.set_out_rate(self.settings.aim());
                     self.changed();
                 }
                 Action::Cast(device) => self.cast_to(device, ctx),

@@ -18,7 +18,7 @@ use crate::lists::{Listed, Lists};
 use crate::loudness::{Leveling, Levels};
 use crate::lyrics::LyricsPage;
 use crate::onward::AtEnd;
-use crate::output::DeviceInfo;
+use crate::output::{Aim, DeviceInfo};
 use crate::outs::{self, Chosen, Out, Rate};
 use crate::pc::Remote;
 use crate::player::Player;
@@ -161,7 +161,7 @@ pub struct Outputs {
     seen: Option<(u64, u64)>,
     /// What the player was last told.
     device: Option<String>,
-    rate: Option<u32>,
+    rate: Aim,
 }
 
 pub struct App {
@@ -869,8 +869,8 @@ impl App {
     fn apply_output(&mut self) {
         let direct = self.chosen_output().direct().is_some();
         let rate = match self.settings.basic {
-            true => None,
-            false => self.settings.rate.hertz(self.out.mixer, direct),
+            true => Aim::Own,
+            false => self.settings.rate.aim(self.out.mixer, direct),
         };
         if rate != self.out.rate {
             self.out.rate = rate;

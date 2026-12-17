@@ -69,12 +69,13 @@ pub fn acting(e: &Equalizer) -> Parametric {
 
 /// How much the player turns everything down so that the loudest point of the curve still fits, in
 /// decibels, as `eq.rs` does.
-pub fn protection(p: &Parametric) -> f32 {
+pub fn protection(e: &Equalizer) -> f32 {
+    let p = acting(e);
     let grid = (0..80).map(|i| 20.0 * 1000f64.powf(f64::from(i) / 79.0));
     let centers = p.filters.iter().map(|f| f64::from(f.hz));
     let most = (grid.chain(centers))
         .filter(|hz| (10.0..24_000.0).contains(hz))
-        .map(|hz| p.decibels_at(hz))
+        .map(|hz| p.decibels_at(hz) + e.feeling_at(hz))
         .fold(f64::NEG_INFINITY, f64::max);
     (f64::from(p.preamp) + most).max(0.0) as f32
 }
@@ -352,6 +353,16 @@ mod tests {
         }
     }
 
+    /// These filters, turned on.
+    fn whole(p: &Parametric) -> Equalizer {
+        Equalizer {
+            on: true,
+            mode: Mode::Parametric,
+            parametric: p.clone(),
+            ..Equalizer::default()
+        }
+    }
+
     fn with(filters: &[Filter]) -> Equalizer {
         Equalizer {
             mode: Mode::Parametric,
@@ -404,20 +415,20 @@ mod tests {
 
     #[test]
     fn the_protection_is_what_the_player_takes_off() {
-        assert_eq!(protection(&Parametric::default()), 0.0);
+        assert_eq!(protection(&whole(&Parametric::default())), 0.0);
         let mut p = with(&[peak(1000.0, 6.0)]).parametric;
-        assert!((protection(&p) - 6.0).abs() < 0.05);
+        assert!((protection(&whole(&p)) - 6.0).abs() < 0.05);
         p.preamp = -4.0;
-        assert!((protection(&p) - 2.0).abs() < 0.05);
+        assert!((protection(&whole(&p)) - 2.0).abs() < 0.05);
         p.preamp = -8.0;
-        assert_eq!(protection(&p), 0.0);
+        assert_eq!(protection(&whole(&p)), 0.0);
         p.filters[0].on = false;
         p.preamp = 3.0;
-        assert!((protection(&p) - 3.0).abs() < 0.05);
+        assert!((protection(&whole(&p)) - 3.0).abs() < 0.05);
         // The bands count as the player makes them.
         let mut e = Equalizer::default();
         e.bands[5] = 6.0;
-        assert!((protection(&acting(&e)) - 6.0).abs() < 0.2);
+        assert!((protection(&e) - 6.0).abs() < 0.2);
     }
 
     #[test]

@@ -10,7 +10,7 @@ use crate::library::Track;
 use crate::listens::{Listen, Meter};
 use crate::loudness::{self, Leveling, Table};
 use crate::onward::Onward;
-use crate::output::{self, SignalPath};
+use crate::output::{self, Aim, SignalPath};
 use crate::queue::{Entry, Queue, Repeat, SavedQueue};
 use crate::room::Impulse;
 use crate::shape::Shaping;
@@ -78,7 +78,7 @@ struct State {
     device: Option<String>,
     exclusive: bool,
     /// The rate exclusive mode plays at, `None` for each file's own.
-    out_rate: Option<u32>,
+    out_rate: Aim,
     /// How DSD goes to the DAC, whether it is made as loud as other music when it is converted,
     /// and the ways the output in use turned out not to take.
     dsd: Way,
@@ -344,12 +344,12 @@ impl Shared {
         (s.device.clone(), s.exclusive)
     }
 
-    pub fn out_rate(&self) -> Option<u32> {
+    pub fn out_rate(&self) -> Aim {
         self.state().out_rate
     }
 
-    pub fn set_out_rate(&self, rate: Option<u32>) {
-        self.state().out_rate = rate;
+    pub fn set_out_rate(&self, rate: impl Into<Aim>) {
+        self.state().out_rate = rate.into();
     }
 
     pub fn set_path(&self, path: Option<SignalPath>) {
@@ -1064,12 +1064,12 @@ impl Player {
     }
 
     #[cfg_attr(windows, allow(dead_code))]
-    pub fn out_rate(&self) -> Option<u32> {
+    pub fn out_rate(&self) -> Aim {
         self.shared.out_rate()
     }
 
-    /// For exclusive mode: `None` plays each file at its own rate when the device takes it.
-    pub fn set_out_rate(&self, rate: Option<u32>) {
+    /// For exclusive mode: [`Aim::Own`] plays each file at its own rate when the device takes it.
+    pub fn set_out_rate(&self, rate: Aim) {
         self.shared.set_out_rate(rate);
         self.reopen();
     }

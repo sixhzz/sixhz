@@ -894,15 +894,44 @@ fn changes_signal(gain: f64, equalizer: &Equalizer, leveled: bool, resampled: bo
 /// Rates exclusive mode offers, as the listener chose them.
 pub const RATES: [u32; 6] = [44_100, 48_000, 88_200, 96_000, 176_400, 192_000];
 
+/// The highest rates upsampling may go to, as the listener chooses them.
+pub const UPS: [u32; 4] = [96_000, 192_000, 384_000, 768_000];
+
+/// The rate the sound should go out at.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Aim {
+    /// The one of each file.
+    #[default]
+    Own,
+    /// Always the same.
+    Fixed(u32),
+    /// The one of each file doubled as often as it stays within this and the device takes it.
+    Up(u32),
+}
+
+impl From<Option<u32>> for Aim {
+    fn from(rate: Option<u32>) -> Aim {
+        rate.map_or(Aim::Own, Aim::Fixed)
+    }
+}
+
 /// Rates to ask exclusive mode for, best first: the chosen one, or the file's own. Then one of
 /// the same family, which resamples by a simple ratio, then the highest.
 /// A file in DSD plays at its own rate or not at all.
-fn rates(format: PcmFormat, chosen: Option<u32>) -> Vec<u32> {
+fn rates(format: PcmFormat, aim: Aim) -> Vec<u32> {
     if format.is_raw() {
         return vec![format.rate];
     }
     let source = format.rate;
-    let first = chosen.unwrap_or(source);
+    let mut all = Vec::new();
+    if let Aim::Up(most) = aim {
+        let doubled = |n| source.checked_mul(1u32 << n).filter(|&r| r <= most);
+        all.extend((1..8).rev().filter_map(doubled));
+    }
+    let first = match aim {
+        Aim::Fixed(rate) => rate,
+        Aim::Own | Aim::Up(_) => source,
+    };
     let family: &[u32] = if first.is_multiple_of(11_025) {
         &[88_200, 176_400, 44_100]
     } else if first.is_multiple_of(8_000) {
@@ -910,7 +939,7 @@ fn rates(format: PcmFormat, chosen: Option<u32>) -> Vec<u32> {
     } else {
         &[]
     };
-    let mut all = vec![first];
+    all.push(first);
     for &rate in family.iter().chain(RATES.iter().rev()).chain([&source]) {
         if !all.contains(&rate) {
             all.push(rate);
@@ -1627,8 +1656,8 @@ impl Engine {
         self.devices.ready(&wanted);
         self.shaping = self.shared.shaping();
         self.devices.want_sub(self.shaping.speakers.sub);
-        let chosen = self.shared.out_rate();
-        let rates = rates(format, chosen);
+        let aim = self.shared.out_rate();
+        let rates = rates(format, aim);
         let wide = self.wide(format);
         let opened = (self.devices).open(&wanted, format, exclusive, wide, &rates);
         let (mut stream, path) = match (opened, format.dsd) {
@@ -1652,7 +1681,7 @@ impl Engine {
             self.learned.retain(|l| l.0 != format.rate);
             self.learned.push((format.rate, stream.rate));
             // With a chosen rate even a file at that rate gets one, for the next file's sake.
-            if chosen.is_some() || stream.rate != format.rate {
+            if aim != Aim::Own || stream.rate != format.rate {
                 let (cut, channels) = (self.shaping.cut, format.channels as usize);
                 let resampler = Resampler::with(cut, format.rate, stream.rate, channels);
                 stream.resampler = Some(resampler.ok_or_else(|| anyhow!("taxa sem suporte"))?);
@@ -1673,11 +1702,8 @@ impl Engine {
         }
         let shared = &self.shared;
         let resampled = match shared.out_rate() {
-            Some(rate) => rate != format.rate,
-            None => self
-                .learned
-                .iter()
-                .any(|l| l.0 == format.rate && l.1 != l.0),
+            Aim::Fixed(rate) => rate != format.rate,
+            aim => self.likely(format, aim) != format.rate,
         };
         let changed = changes_signal(
             self.gain(),
@@ -1687,6 +1713,12 @@ impl Engine {
         );
         let moved = shared.shaping().speakers != Default::default();
         widens(format, changed || moved || shared.room().is_some())
+    }
+
+    /// The rate the device gave a file like this one, or will be asked for first.
+    fn likely(&self, format: PcmFormat, aim: Aim) -> u32 {
+        let known = self.learned.iter().find(|l| l.0 == format.rate);
+        known.map_or_else(|| rates(format, aim)[0], |l| l.1)
     }
 
     /// True when `stream` plays `format` as it is, without opening the device again: the same
@@ -1700,12 +1732,8 @@ impl Engine {
             return false;
         }
         let rate = match self.shared.out_rate() {
-            Some(_) => stream.rate,
-            None => self
-                .learned
-                .iter()
-                .find(|l| l.0 == format.rate)
-                .map_or(format.rate, |l| l.1),
+            Aim::Fixed(_) => stream.rate,
+            aim => self.likely(format, aim),
         };
         // A file at the device's rate goes through untouched, if its bits fit.
         let bits = self.path.as_ref().map_or(0, |p| p.out_bits);
@@ -2780,7 +2808,8 @@ mod tests {
             dsd: Some(Way::Dop),
             ..CD
         };
-        assert_eq!(rates(dop, Some(96_000)), [176_400]);
+        assert_eq!(rates(dop, Aim::Fixed(96_000)), [176_400]);
+        assert_eq!(rates(dop, Aim::Up(384_000)), [176_400]);
         assert!(candidates(dop, true).iter().all(|c| c.1 >= 24));
         let mut path = exclusive_path(Some(24), 24);
         (path.source, path.out_rate) = (dop, 176_400);
@@ -3010,7 +3039,7 @@ mod tests {
 
     #[test]
     fn rates_follow_the_family_of_the_file_then_the_highest() {
-        let rates = |rate, chosen| rates(PcmFormat { rate, ..CD }, chosen);
+        let rates = |rate, chosen: Option<u32>| rates(PcmFormat { rate, ..CD }, chosen.into());
         let cd = [44_100, 88_200, 176_400, 192_000, 96_000, 48_000];
         assert_eq!(rates(44_100, None), cd);
         let video = [48_000, 96_000, 192_000, 176_400, 88_200, 44_100];
@@ -3022,6 +3051,45 @@ mod tests {
             "an odd rate is not resampled"
         );
         assert_eq!(rates(44_056, Some(96_000)), [44_056]);
+    }
+
+    #[test]
+    fn upsampling_doubles_the_rate_of_the_file_as_far_as_the_device_goes() {
+        let rates = |rate, most| super::rates(PcmFormat { rate, ..CD }, Aim::Up(most));
+        assert_eq!(
+            rates(44_100, 384_000)[..4],
+            [352_800, 176_400, 88_200, 44_100]
+        );
+        assert_eq!(rates(48_000, 192_000)[..3], [192_000, 96_000, 48_000]);
+        assert_eq!(rates(192_000, 96_000)[0], 192_000, "it never goes down");
+        for (i, r) in UPS.into_iter().enumerate() {
+            assert_eq!(rates(48_000, r)[0], 96_000 << i);
+        }
+
+        let sound = Fake::with(&["a"], "a");
+        sound.set(|s| s.rates = vec![44_100, 48_000, 88_200, 96_000]);
+        let (mut e, tx, _commands) = engine(&sound);
+        e.shared.set_out_rate(Aim::Up(192_000));
+        tx.send(tone_chunk(0, 1, 44_100, 8_820)).unwrap();
+        let heard = play_until(&mut e, &sound, 2 * 16_000);
+        let path = e.path.clone().unwrap();
+        assert_eq!((path.source.rate, path.out_rate), (44_100, 88_200));
+        assert_eq!(sound.0.borrow().wide, [true], "only 16 bits of the result");
+        let ideal = tone(88_200, 16_000);
+        let worst = (2 * 882..ideal.len())
+            .map(|i| (f64::from(heard[i]) - f64::from(ideal[i])).abs())
+            .fold(0.0, f64::max);
+        assert!(worst < 0.01 * 2_147_483_648.0, "{worst}");
+        // The next one has another family, and the device opens again for it.
+        tx.send(tone_chunk(0, 2, 48_000, 9_600)).unwrap();
+        for _ in 0..10_000 {
+            if e.path.as_ref().is_some_and(|p| p.source.rate == 48_000) {
+                break;
+            }
+            e.turn();
+        }
+        let path = e.path.clone().unwrap();
+        assert_eq!((path.source.rate, path.out_rate), (48_000, 96_000));
     }
 
     /// A 1 kHz tone at half of full scale, in 16 bits.

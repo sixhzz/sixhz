@@ -6,6 +6,7 @@ pub use crate::files::{DYNAMICS_FILE, LOUDNESS_FILE, SOUNDS_FILE, load_at, repla
 use crate::library::Track;
 use crate::listens::Listen;
 use crate::onward::AtEnd;
+use crate::output::Aim;
 use crate::queue::SavedQueue;
 use crate::sound;
 use crate::source::TrackId;
@@ -36,6 +37,8 @@ pub struct Settings {
     pub exclusive: bool,
     /// The rate of exclusive mode in Hz, `None` for each file's own.
     pub out_rate: Option<u32>,
+    /// The highest rate to double the one of the file up to, instead of that.
+    pub upsampling: Option<u32>,
     /// How DSD goes to the DAC, and whether it is made as loud as other music in PCM.
     pub dsd: crate::dsd::Way,
     pub dsd_level: bool,
@@ -139,6 +142,16 @@ impl Settings {
     }
 }
 
+impl Settings {
+    /// The rate for exclusive mode.
+    pub fn aim(&self) -> Aim {
+        match self.upsampling.filter(|_| !self.basic) {
+            Some(most) => Aim::Up(most),
+            None => self.out_rate.filter(|_| !self.basic).into(),
+        }
+    }
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Settings {
@@ -148,6 +161,7 @@ impl Default for Settings {
             limits: BTreeMap::new(),
             exclusive: false,
             out_rate: None,
+            upsampling: None,
             dsd: Default::default(),
             dsd_level: true,
             volume: 1.0,

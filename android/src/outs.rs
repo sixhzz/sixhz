@@ -4,7 +4,7 @@
 //!
 //! Plain Rust, without Android, so that the Windows tests build it too.
 
-use crate::output::{DeviceInfo, RATES, khz};
+use crate::output::{Aim, DeviceInfo, RATES, khz};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
@@ -298,17 +298,22 @@ pub enum Rate {
     /// The one of the mixer of Android, which then has nothing to resample.
     Android,
     Fixed(u32),
+    /// The file's own, doubled up to this one. Only for a DAC without Android, whose mixer would
+    /// bring it back.
+    Up(u32),
 }
 
 impl Rate {
     /// For the player. `mixer` is the rate of the mixer of Android when it is known; a DAC without
     /// Android has none.
-    pub fn hertz(self, mixer: Option<u32>, direct: bool) -> Option<u32> {
+    pub fn aim(self, mixer: Option<u32>, direct: bool) -> Aim {
         match self {
-            Rate::Auto => None,
-            Rate::Android if direct => None,
-            Rate::Android => mixer,
-            Rate::Fixed(hz) => Some(hz),
+            Rate::Auto => Aim::Own,
+            Rate::Android if direct => Aim::Own,
+            Rate::Android => mixer.into(),
+            Rate::Fixed(hz) => Aim::Fixed(hz),
+            Rate::Up(most) if direct => Aim::Up(most),
+            Rate::Up(_) => Aim::Own,
         }
     }
 
@@ -318,6 +323,7 @@ impl Rate {
             (Rate::Android, Some(hz)) => format!("Igual ao Android ({} kHz)", khz(hz)),
             (Rate::Android, None) => "Igual ao Android".into(),
             (Rate::Fixed(hz), _) => format!("{} kHz", khz(hz)),
+            (Rate::Up(most), _) => format!("Upsampling até {} kHz", khz(most)),
         }
     }
 }
@@ -464,11 +470,13 @@ mod tests {
 
     #[test]
     fn the_rate_follows_the_mixer_only_through_android() {
-        assert_eq!(Rate::Auto.hertz(Some(48_000), false), None);
-        assert_eq!(Rate::Android.hertz(Some(48_000), false), Some(48_000));
-        assert_eq!(Rate::Android.hertz(None, false), None);
-        assert_eq!(Rate::Android.hertz(Some(48_000), true), None);
-        assert_eq!(Rate::Fixed(96_000).hertz(None, true), Some(96_000));
+        assert_eq!(Rate::Auto.aim(Some(48_000), false), Aim::Own);
+        assert_eq!(Rate::Android.aim(Some(48_000), false), Aim::Fixed(48_000));
+        assert_eq!(Rate::Android.aim(None, false), Aim::Own);
+        assert_eq!(Rate::Android.aim(Some(48_000), true), Aim::Own);
+        assert_eq!(Rate::Fixed(96_000).aim(None, true), Aim::Fixed(96_000));
+        assert_eq!(Rate::Up(384_000).aim(None, true), Aim::Up(384_000));
+        assert_eq!(Rate::Up(384_000).aim(Some(48_000), false), Aim::Own);
         assert_eq!(rates(None)[..2], [Rate::Auto, Rate::Android]);
         let own = [44_100, 384_000];
         assert_eq!(rates(Some(&own))[1..], own.map(Rate::Fixed));

@@ -94,6 +94,79 @@ pub struct Parametric {
     pub filters: Vec<Filter>,
 }
 
+/// One control that says how the music should feel instead of naming a frequency.
+pub struct Feeling {
+    pub name: &'static str,
+    /// What its two ends do.
+    pub less: &'static str,
+    pub more: &'static str,
+    kind: Kind,
+    hz: f32,
+    q: f32,
+    /// In decibels, at either end.
+    most: f32,
+}
+
+const fn feeling(
+    [name, less, more]: [&'static str; 3],
+    kind: Kind,
+    [hz, q, most]: [f32; 3],
+) -> Feeling {
+    Feeling {
+        name,
+        less,
+        more,
+        kind,
+        hz,
+        q,
+        most,
+    }
+}
+
+pub const FEELINGS: [Feeling; 5] = [
+    feeling(
+        ["Grave", "Menos grave", "Mais grave"],
+        Kind::LowShelf,
+        [95.0, 0.71, 8.0],
+    ),
+    feeling(
+        ["Corpo", "Mais enxuto", "Mais corpo"],
+        Kind::Peak,
+        [230.0, 0.7, 5.0],
+    ),
+    feeling(
+        ["Voz", "Mais para trás", "Mais na frente"],
+        Kind::Peak,
+        [2200.0, 0.7, 5.0],
+    ),
+    feeling(
+        ["Chiado", "Menos chiado", "Mais brilho"],
+        Kind::Peak,
+        [7000.0, 0.9, 7.0],
+    ),
+    feeling(
+        ["Ar", "Mais fechado", "Mais ar"],
+        Kind::HighShelf,
+        [11_500.0, 0.71, 6.0],
+    ),
+];
+
+impl Feeling {
+    /// The filter that does it, `part` of the way to one of the ends.
+    fn filter(&self, part: f32) -> Filter {
+        Filter {
+            on: true,
+            kind: self.kind,
+            hz: self.hz,
+            gain: clean(part, -1.0..=1.0, 0.0) * self.most,
+            q: self.q,
+        }
+    }
+}
+
+/// The filters of the mode, and then those of the feelings.
+const ALL: usize = COUNT + FEELINGS.len();
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Equalizer {
@@ -104,6 +177,8 @@ pub struct Equalizer {
     pub balance: f32,
     pub mode: Mode,
     pub parametric: Parametric,
+    /// How far each of the [`FEELINGS`] is, from -1 to 1, on top of either mode.
+    pub feel: [f32; FEELINGS.len()],
     /// For headphones, on its own: the bands, the filters and the balance leave it alone.
     pub crossfeed: Crossfeed,
 }
@@ -117,6 +192,7 @@ pub struct Preset {
     pub mode: Mode,
     pub bands: [f32; COUNT],
     pub parametric: Parametric,
+    pub feel: [f32; FEELINGS.len()],
 }
 
 impl Preset {
@@ -126,11 +202,12 @@ impl Preset {
             mode: e.mode,
             bands: e.bands,
             parametric: e.parametric.clone(),
+            feel: e.feel,
         }
     }
 
     pub fn apply(&self, e: &mut Equalizer) {
-        (e.on, e.mode) = (true, self.mode);
+        (e.on, e.mode, e.feel) = (true, self.mode, self.feel);
         match self.mode {
             Mode::Graphic => e.bands = self.bands,
             Mode::Parametric => e.parametric = self.parametric.clone(),
@@ -140,6 +217,7 @@ impl Preset {
     /// True while the equalizer is what this preset makes of it.
     pub fn is(&self, e: &Equalizer) -> bool {
         e.mode == self.mode
+            && e.feel == self.feel
             && match self.mode {
                 Mode::Graphic => e.bands == self.bands,
                 Mode::Parametric => e.parametric == self.parametric,
@@ -147,10 +225,10 @@ impl Preset {
     }
 }
 
-/// What is really applied: always ten filters, some of them doing nothing.
+/// What is really applied: always as many filters, some of them doing nothing.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Shape {
-    filters: [Filter; COUNT],
+    filters: [Filter; ALL],
     preamp: f32,
     balance: f32,
 }
@@ -159,6 +237,10 @@ impl Shape {
     fn is_flat(&self) -> bool {
         let silent = self.filters.iter().all(|f| f.gain == 0.0);
         silent && self.preamp == 0.0 && self.balance == 0.0
+    }
+
+    fn feels(&self) -> bool {
+        self.filters[COUNT..].iter().any(|f| f.gain != 0.0)
     }
 }
 
@@ -179,7 +261,10 @@ impl Equalizer {
             ..Filter::default()
         };
         let mut shape = Shape {
-            filters: BANDS.map(band),
+            filters: std::array::from_fn(|i| match i.checked_sub(COUNT) {
+                Some(feel) => FEELINGS[feel].filter(0.0),
+                None => band(BANDS[i]),
+            }),
             preamp: 0.0,
             balance: clean(self.balance, -1.0..=1.0, 0.0),
         };
@@ -199,7 +284,19 @@ impl Equalizer {
                 shape.preamp = clean(self.parametric.preamp, PREAMP, 0.0);
             }
         }
+        for (i, f) in shape.filters[COUNT..].iter_mut().enumerate() {
+            *f = FEELINGS[i].filter(self.feel[i]);
+        }
         shape
+    }
+
+    /// The change the feelings make at one frequency, in decibels.
+    pub fn feeling_at(&self, hz: f64) -> f64 {
+        let each = FEELINGS.iter().zip(self.feel);
+        let power: f64 = each
+            .map(|(f, part)| f.filter(part).power(hz, 48_000.0))
+            .product();
+        10.0 * power.log10()
     }
 
     /// True when neither the bands, the filters nor the balance change the sound.
@@ -440,12 +537,12 @@ pub struct Processor {
     channels: usize,
     target: Shape,
     now: Shape,
-    filters: [Svf; COUNT],
+    filters: [Svf; ALL],
     /// The preamp, and the rest turned down by what the filters turn up, so the loudest parts
     /// still fit.
     headroom: f64,
     /// The memory of each filter, for each channel.
-    memory: Vec<[[f64; 2]; COUNT]>,
+    memory: Vec<[[f64; 2]; ALL]>,
     /// Comes after the bands, still in full precision. Only stereo has it.
     crossfeed: Crossfeeder,
     /// Comes before everything else.
@@ -477,7 +574,7 @@ impl Processor {
             channels: 2,
             target: flat,
             now: flat,
-            filters: [Svf::default(); COUNT],
+            filters: [Svf::default(); ALL],
             headroom: 1.0,
             memory: Vec::new(),
             crossfeed: Crossfeeder::new(),
@@ -537,7 +634,7 @@ impl Processor {
         if new != (self.rate, self.channels) || self.memory.is_empty() {
             (self.rate, self.channels) = new;
             self.now = self.target;
-            self.memory = vec![[[0.0; 2]; COUNT]; self.channels];
+            self.memory = vec![[[0.0; 2]; ALL]; self.channels];
             self.rebuild();
             self.crossfeed.reset();
         }
@@ -608,6 +705,9 @@ impl Processor {
         for part in sound.chunks(STEP * self.channels) {
             let mut sides = self.sides();
             let mut mixes = self.filters.map(|f| f.mix);
+            // Most listeners leave the feelings alone, and then they cost nothing.
+            let feels = self.now.feels() || self.target.feels();
+            let used = if feels { ALL } else { COUNT };
             if self.now != self.target {
                 self.step();
             }
@@ -615,7 +715,7 @@ impl Processor {
             let frames = (part.len() / self.channels) as f64;
             let new = self.sides();
             let slide = [0, 1].map(|c| (new[c] - sides[c]) / frames);
-            let mut grow = [[0.0; 3]; COUNT];
+            let mut grow = [[0.0; 3]; ALL];
             for ((grow, f), mix) in grow.iter_mut().zip(&self.filters).zip(&mixes) {
                 *grow = [0, 1, 2].map(|j| (f.mix[j] - mix[j]) / frames);
             }
@@ -632,7 +732,7 @@ impl Processor {
                 for (c, &s) in frame.iter().enumerate() {
                     let mut x = s * sides[c.min(1)];
                     let memory = &mut self.memory[c];
-                    for ((f, mix), m) in self.filters.iter().zip(mixes).zip(memory) {
+                    for ((f, mix), m) in self.filters[..used].iter().zip(mixes).zip(memory) {
                         x = f.run(x, mix, m);
                     }
                     self.frame.push(x);
@@ -647,6 +747,11 @@ impl Processor {
             for m in self.memory.iter_mut().flatten().flatten() {
                 if m.abs() < 1e-9 {
                     *m = 0.0;
+                }
+            }
+            if !feels {
+                for memory in &mut self.memory {
+                    memory[COUNT..].fill([0.0; 2]);
                 }
             }
             self.crossfeed.settle();
@@ -1022,7 +1127,8 @@ mod tests {
         assert!(!e.is_active());
         let loud = graphic([900.0; COUNT], 7.0);
         let shape = loud.effective();
-        assert!(shape.filters.iter().all(|f| f.gain == LIMIT));
+        assert!(shape.filters[..COUNT].iter().all(|f| f.gain == LIMIT));
+        assert!(!shape.feels());
         assert_eq!(shape.balance, 1.0);
         let wild = filter(Kind::HighShelf, f32::NAN, 40.0, -3.0);
         let shape = parametric(f32::NEG_INFINITY, &[wild; 12]).effective();
@@ -1051,6 +1157,35 @@ mod tests {
         assert!(!e.is_flat());
         e.on = false;
         assert!(e.is_flat());
+    }
+
+    #[test]
+    fn the_feelings_add_to_the_mode_and_never_clip() {
+        for (i, feeling) in FEELINGS.iter().enumerate() {
+            let mut e = graphic([0.0; COUNT], 0.0);
+            assert!(!e.is_active());
+            e.feel[i] = 1.0;
+            assert!(e.is_active());
+            // What is heard is what the curve says, next to a place it leaves alone.
+            let [here, away] = [feeling.hz, if i < 2 { 5000.0 } else { 60.0 }];
+            let heard = |hz: f32| level(&run(&e, &tone(hz, 0.1)), 0) - level(&tone(hz, 0.1), 0);
+            let said = |hz: f32| e.feeling_at(f64::from(hz));
+            let (real, curve) = (heard(here) - heard(away), said(here) - said(away));
+            assert!((real - curve).abs() < 0.3, "{i}: {real} {curve}");
+            assert!(curve > 2.0, "{i}: {curve}");
+            let loud = run(&e, &tone(here, 0.999));
+            assert!(loud.iter().all(|s| s.abs() < i32::MAX), "{i} clips");
+        }
+        let mut e = parametric(0.0, &[]);
+        e.feel = [f32::NAN, 9.0, 0.0, 0.0, 0.0];
+        assert_eq!(e.effective().filters[COUNT].gain, 0.0);
+        assert_eq!(e.effective().filters[COUNT + 1].gain, 5.0);
+        let preset = Preset::of("Meu", &e);
+        let mut other = Equalizer::default();
+        preset.apply(&mut other);
+        assert_eq!(other.feel[1], 9.0);
+        e.on = false;
+        assert!(!e.is_active(), "the switch counts for them too");
     }
 
     #[test]

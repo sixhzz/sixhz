@@ -13,7 +13,7 @@ use sixhz_screens::link;
 use sixhz_screens::listens::Listen;
 use sixhz_screens::lists::Listed;
 use sixhz_screens::loudness::Leveling;
-use sixhz_screens::output::DeviceInfo;
+use sixhz_screens::output::{Aim, DeviceInfo};
 use sixhz_screens::outs::{Chosen, Rate};
 use sixhz_screens::queue::SavedQueue;
 use sixhz_screens::smart::Rule;
@@ -165,7 +165,8 @@ impl Phone {
     fn tap(&mut self, label: &str) {
         // The last one is in front, when a page below a sheet has one too.
         let node = self.h.get_all_by_label(label).last().unwrap();
-        let end = self.size[1] - 24.0;
+        // Above the tabs, which are there when nothing is in front of them.
+        let end = self.size[1] - 100.0;
         if node.rect().bottom() > end || node.rect().top() < 30.0 {
             node.scroll_to_me();
             self.settle();
@@ -338,7 +339,29 @@ fn the_last_steps_of_the_sound_are_chosen_and_the_basic_mode_leaves_them_out() {
     p.tap("Fase mínima");
     p.tap("Noise shaping");
     p.look_whole("output-steps", "Noise shaping");
+    usb::plug(
+        vec![DeviceInfo {
+            id: "usb:2972:0047".into(),
+            name: "FiiO K3".into(),
+        }],
+        false,
+    );
+    p.settle();
+    p.tap("Até 384 kHz");
+    assert_eq!(p.app().settings.rate, Rate::Up(384_000));
+    assert_eq!(
+        p.app().player.out_rate(),
+        Aim::Own,
+        "the mixer would undo it"
+    );
     p.show(&[Sheet::Sound]);
+    p.tap("Sensação");
+    let bass = p.h.get_by_label("grave: de menos grave a mais grave");
+    let end = bass.rect().right_center() - vec2(14.0, 0.0);
+    p.drag(end - vec2(60.0, 0.0), end);
+    let e = p.app().settings.equalizer.clone();
+    assert!(e.on && e.feel[0] > 0.9, "{:?}", e.feel);
+    p.look_whole("sound-feel", "Um para cada saída");
     p.tap("Reforçar baixinho");
     p.tap("80%");
     p.tap("Um para cada saída");
@@ -1172,14 +1195,14 @@ fn the_basic_mode_hides_the_rest_and_keeps_every_setting() {
         p.settle();
         let all = (Some(dac.id.clone()), true);
         assert_eq!(p.app().player.output(), all);
-        assert_eq!(p.app().player.out_rate(), Some(96_000));
+        assert_eq!(p.app().player.out_rate(), Aim::Fixed(96_000));
         p.app().tab = Tab::Settings;
         p.settle();
         p.tap("Básico");
         p.look("1-settings");
         assert!(p.app().settings.basic);
         assert_eq!(p.app().player.output(), (None, false));
-        assert_eq!(p.app().player.out_rate(), None);
+        assert_eq!(p.app().player.out_rate(), Aim::Own);
         assert!(!p.app().equalizer().changes_sound());
         let sound = "Equalizador, crossfeed";
         assert!(p.h.query_by_label_contains(sound).is_none());
@@ -1194,7 +1217,7 @@ fn the_basic_mode_hides_the_rest_and_keeps_every_setting() {
         p.show(&[]);
         p.tap("Avançado");
         assert_eq!(p.app().player.output(), all);
-        assert_eq!(p.app().player.out_rate(), Some(96_000));
+        assert_eq!(p.app().player.out_rate(), Aim::Fixed(96_000));
         let now = &p.app().settings;
         assert!(now.equalizer == settings.equalizer && now.leveling == settings.leveling);
         assert!(now.output == settings.output && now.rate == settings.rate);

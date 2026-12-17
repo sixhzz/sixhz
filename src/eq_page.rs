@@ -3,8 +3,9 @@
 use crate::app::App;
 use crate::crossfeed::Crossfeed;
 use crate::eq::{
-    BANDS, COUNT, Equalizer, Filter, HERTZ, Kind, LIMIT, Mode, PREAMP, PRESETS, Parametric, Preset,
-    Q, decibels, decimal, hertz, kind_name, parse_decimal, profile_name, read_autoeq, side,
+    BANDS, COUNT, Equalizer, FEELINGS, Filter, HERTZ, Kind, LIMIT, Mode, PREAMP, PRESETS,
+    Parametric, Preset, Q, decibels, decimal, hertz, kind_name, parse_decimal, profile_name,
+    read_autoeq, side,
 };
 use crate::widgets::*;
 use eframe::egui::{
@@ -19,6 +20,8 @@ use std::time::Duration;
 /// The AutoEQ profile being chosen, and what went wrong with the last one.
 #[derive(Default)]
 pub struct Import {
+    /// Shows the controls that name what is heard instead of those of the mode.
+    feel: bool,
     /// None when the dialog was closed without a choice.
     chosen: Option<Receiver<Option<Result<Parametric, String>>>>,
     error: Option<String>,
@@ -99,13 +102,20 @@ impl App {
             .show(ui, |ui| {
                 ui.set_max_width(ui.available_width().min(760.0));
                 ui.checkbox(&mut e.on, "Ligar o equalizador");
-                modes(ui, &mut e);
+                ui.add_space(8.0);
+                modes(ui, &mut e, &mut self.profile.feel);
                 ui.add_space(6.0);
                 if !self.settings.presets.is_empty() {
                     gone = saved(ui, &self.settings.presets, &mut e);
                     ui.add_space(6.0);
                 }
                 let text = match e.mode {
+                    _ if self.profile.feel => {
+                        feelings(ui, &mut e);
+                        "Diga o que falta no som em vez de mexer em frequências. Soma com o \
+                         gráfico ou o paramétrico, o que estiver em uso. Clique duas vezes em um \
+                         controle para zerar."
+                    }
                     Mode::Graphic => {
                         presets(ui, &mut e);
                         ui.add_space(6.0);
@@ -153,18 +163,60 @@ impl App {
     }
 }
 
-fn modes(ui: &mut Ui, e: &mut Equalizer) {
+/// The controls that name what is heard instead of a frequency.
+fn feelings(ui: &mut Ui, e: &mut Equalizer) {
+    for (i, feeling) in FEELINGS.iter().enumerate() {
+        ui.horizontal(|ui| {
+            let side = |ui: &mut Ui, width, text: &str, ink, align| {
+                let (rect, _) = ui.allocate_exact_size(vec2(width, 28.0), Sense::hover());
+                let at = align_at(rect, align);
+                ui.painter().text(at, align, text, body(14.0), ink);
+            };
+            side(ui, 70.0, feeling.name, theme().text, Align2::LEFT_CENTER);
+            side(ui, 120.0, feeling.less, theme().muted, Align2::RIGHT_CENTER);
+            let width = (ui.available_width() - 150.0).clamp(160.0, 380.0);
+            let label = format!("{}: de {} a {}", feeling.name, feeling.less, feeling.more);
+            let label = label.to_lowercase();
+            if let Some(new) = slide(ui, width, e.feel[i], &label) {
+                // Moving one means wanting to hear it.
+                (e.feel[i], e.on) = (new, true);
+            }
+            side(ui, 120.0, feeling.more, theme().muted, Align2::LEFT_CENTER);
+        });
+    }
+    let moved = e.feel.iter().any(|&part| part != 0.0);
+    ui.add_enabled_ui(moved, |ui| {
+        if secondary_button(ui, icon::REFRESH, "Zerar a sensação").clicked() {
+            e.feel = Default::default();
+        }
+    });
+}
+
+fn align_at(rect: Rect, align: Align2) -> egui::Pos2 {
+    if align == Align2::RIGHT_CENTER {
+        rect.right_center()
+    } else {
+        rect.left_center()
+    }
+}
+
+fn modes(ui: &mut Ui, e: &mut Equalizer, feel: &mut bool) {
     ui.add_space(6.0);
     ui.horizontal(|ui| {
+        let ink = if *feel { theme().text } else { theme().muted };
+        let text = RichText::new("Sensação").font(bold(16.0)).color(ink);
+        if ui.selectable_label(*feel, text).clicked() {
+            *feel = true;
+        }
         for (mode, name) in [
             (Mode::Graphic, "Gráfico"),
             (Mode::Parametric, "Paramétrico"),
         ] {
-            let chosen = e.mode == mode;
+            let chosen = e.mode == mode && !*feel;
             let ink = if chosen { theme().text } else { theme().muted };
             let text = RichText::new(name).font(bold(16.0)).color(ink);
             if ui.selectable_label(chosen, text).clicked() {
-                e.mode = mode;
+                (e.mode, *feel) = (mode, false);
             }
         }
     });
@@ -266,7 +318,8 @@ fn curve(ui: &mut Ui, e: &Equalizer) {
         );
     }
     let color = if e.on { theme().accent } else { theme().muted };
-    let at = |hz: f32| pos2(x(hz), y(e.parametric.decibels_at(hz as f64) as f32));
+    let sum = |hz: f64| e.parametric.decibels_at(hz) + e.feeling_at(hz);
+    let at = |hz: f32| pos2(x(hz), y(sum(f64::from(hz)) as f32));
     let line = (0..=160).map(|i| at(20.0 * 1000f32.powf(i as f32 / 160.0)));
     p.add(egui::Shape::line(
         line.collect(),
@@ -445,43 +498,54 @@ fn balance(ui: &mut Ui, e: &mut Equalizer) {
     ui.horizontal(|ui| {
         ui.label(RichText::new("Esquerda").color(theme().muted));
         let width = (ui.available_width() - 190.0).clamp(160.0, 380.0);
-        let (rect, response) = ui.allocate_exact_size(vec2(width, 28.0), Sense::click_and_drag());
-        let track = Rect::from_center_size(rect.center(), vec2(width - 18.0, 4.0));
-        if response.double_clicked() {
-            e.balance = 0.0;
-        } else if (response.dragged() || response.clicked())
-            && let Some(p) = response.interact_pointer_pos()
-        {
-            let part = (p.x - track.center().x) / (track.width() / 2.0);
-            let new = (part.clamp(-1.0, 1.0) * 20.0).round() / 20.0;
-            e.balance = if new.abs() <= 0.05 { 0.0 } else { new };
+        if let Some(new) = slide(ui, width, e.balance, "Balanço") {
+            e.balance = new;
         }
-        let steps = arrow_steps(ui, &response, Arrows::Horizontal);
-        if steps != 0.0 {
-            e.balance = ((e.balance * 20.0 + steps).round() / 20.0).clamp(-1.0, 1.0);
-        }
-        let x = track.center().x + e.balance * track.width() / 2.0;
-        let p = ui.painter();
-        p.rect_filled(track, 2.0, theme().line);
-        let center = track.center().x;
-        let filled = Rect::from_min_max(
-            pos2(x.min(center), track.top()),
-            pos2(x.max(center), track.bottom()),
-        );
-        p.rect_filled(filled, 2.0, theme().accent);
-        let mark = Rect::from_center_size(track.center(), Vec2::new(2.0, 12.0));
-        p.rect_filled(mark, 1.0, theme().muted);
-        let active = response.hovered() || response.dragged() || response.has_focus();
-        let radius = if active { 9.0 } else { 7.5 };
-        p.circle_filled(pos2(x, track.center().y), radius, theme().text);
-        focus_ring(ui, &response, rect, 6.0);
-        let shown = e.balance as f64;
-        response.widget_info(|| WidgetInfo::slider(true, shown, "Balanço"));
-        response.on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
         ui.label(RichText::new("Direita").color(theme().muted));
         ui.add_space(8.0);
         ui.label(side(e.balance));
     });
+}
+
+/// A slider from -1 to 1 with its zero in the middle. Gives the new place when it moves.
+fn slide(ui: &mut Ui, width: f32, now: f32, label: &str) -> Option<f32> {
+    let (rect, response) = ui.allocate_exact_size(vec2(width, 28.0), Sense::click_and_drag());
+    let track = Rect::from_center_size(rect.center(), vec2(width - 18.0, 4.0));
+    let mut new = now;
+    if response.double_clicked() {
+        new = 0.0;
+    } else if (response.dragged() || response.clicked())
+        && let Some(p) = response.interact_pointer_pos()
+    {
+        let part = (p.x - track.center().x) / (track.width() / 2.0);
+        new = (part.clamp(-1.0, 1.0) * 20.0).round() / 20.0;
+        // Zero is easy to hit.
+        if new.abs() <= 0.05 {
+            new = 0.0;
+        }
+    }
+    let steps = arrow_steps(ui, &response, Arrows::Horizontal);
+    if steps != 0.0 {
+        new = ((new * 20.0 + steps).round() / 20.0).clamp(-1.0, 1.0);
+    }
+    let x = track.center().x + new.clamp(-1.0, 1.0) * track.width() / 2.0;
+    let p = ui.painter();
+    p.rect_filled(track, 2.0, theme().line);
+    let center = track.center().x;
+    let filled = Rect::from_min_max(
+        pos2(x.min(center), track.top()),
+        pos2(x.max(center), track.bottom()),
+    );
+    p.rect_filled(filled, 2.0, theme().accent);
+    let mark = Rect::from_center_size(track.center(), Vec2::new(2.0, 12.0));
+    p.rect_filled(mark, 1.0, theme().muted);
+    let active = response.hovered() || response.dragged() || response.has_focus();
+    let radius = if active { 9.0 } else { 7.5 };
+    p.circle_filled(pos2(x, track.center().y), radius, theme().text);
+    focus_ring(ui, &response, rect, 6.0);
+    response.widget_info(|| WidgetInfo::slider(true, f64::from(new), label));
+    response.on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
+    (new != now).then_some(new)
 }
 
 fn crossfeed(ui: &mut Ui, e: &mut Equalizer) {

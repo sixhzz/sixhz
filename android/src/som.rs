@@ -6,7 +6,7 @@ use crate::app::{App, Sheet};
 use crate::bridge;
 use crate::crossfeed::Crossfeed;
 use crate::eq::{
-    self, BANDS, COUNT, Equalizer, Kind, LIMIT, Mode, decibels, hertz, kind_name, side,
+    self, BANDS, COUNT, Equalizer, FEELINGS, Kind, LIMIT, Mode, decibels, hertz, kind_name, side,
 };
 use crate::icons::{self, Icon};
 use crate::limits;
@@ -24,6 +24,8 @@ use eframe::egui::{self, Align2, Rect, RichText, Sense, Stroke, Ui, Vec2, pos2, 
 /// What the "Som" sheet keeps while the app is open.
 #[derive(Default)]
 pub struct Som {
+    /// Shows the controls that name what is heard instead of those of the mode.
+    feel: bool,
     /// The filter that the controls under the curve change.
     chosen: usize,
     /// From the finger to the point it drags, so that the point does not jump.
@@ -88,17 +90,21 @@ pub fn sound(app: &mut App, ui: &mut Ui) {
         .id_salt("sound")
         .auto_shrink(false)
         .show(ui, |ui| {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
+                if chip(ui, "Sensação", app.som.feel).clicked() {
+                    app.som.feel = true;
+                }
                 for (mode, name) in [
                     (Mode::Graphic, "Gráfico"),
                     (Mode::Parametric, "Paramétrico"),
                 ] {
-                    if chip(ui, name, e.mode == mode).clicked() {
-                        e.mode = mode;
+                    if chip(ui, name, e.mode == mode && !app.som.feel).clicked() {
+                        (e.mode, app.som.feel) = (mode, false);
                     }
                 }
             });
             match e.mode {
+                _ if app.som.feel => feelings(ui, &mut e),
                 Mode::Graphic => bands(app, ui, &mut e),
                 Mode::Parametric => filters(app, ui, &mut e),
             }
@@ -155,6 +161,37 @@ pub fn sound(app: &mut App, ui: &mut Ui) {
     if e != app.settings.equalizer {
         app.set_equalizer(e);
     }
+}
+
+/// The controls that name what is heard instead of a frequency.
+fn feelings(ui: &mut Ui, e: &mut Equalizer) {
+    ui.add_space(8.0);
+    note(
+        ui,
+        "Diga o que falta no som em vez de mexer em frequências. Soma com o gráfico ou o \
+         paramétrico, o que estiver em uso.",
+    );
+    for (i, feeling) in FEELINGS.iter().enumerate() {
+        let width = ui.available_width();
+        let label = format!("{}: de {} a {}", feeling.name, feeling.less, feeling.more);
+        if let Some(part) = slide(ui, width, e.feel[i], &label.to_lowercase()) {
+            let new = (part * 20.0).round() / 20.0;
+            // Moving one means wanting to hear it.
+            (e.feel[i], e.on) = (if new.abs() <= 0.05 { 0.0 } else { new }, true);
+        }
+        let (rect, _) = ui.allocate_exact_size(vec2(width, 22.0), Sense::hover());
+        let p = ui.painter();
+        let end = |at, align, text: &str| p.text(at, align, text, body(14.0), theme().muted);
+        end(rect.left_center(), Align2::LEFT_CENTER, feeling.less);
+        end(rect.right_center(), Align2::RIGHT_CENTER, feeling.more);
+    }
+    if e.feel.iter().any(|&part| part != 0.0) {
+        ui.add_space(8.0);
+        if chip(ui, "Zerar a sensação", false).clicked() {
+            e.feel = Default::default();
+        }
+    }
+    protection(ui, e);
 }
 
 /// More bass and treble at a low volume.
@@ -281,14 +318,19 @@ fn curve(app: &mut App, ui: &mut Ui, e: &mut Equalizer) {
     ));
     grid(ui, plot);
     let acting = tuning::acting(e);
-    let at = |hz: f32| plot.at(hz, acting.decibels_at(f64::from(hz)) as f32);
+    let sum = |hz: f64| acting.decibels_at(hz) + e.feeling_at(hz);
+    let at = |hz: f32| plot.at(hz, sum(f64::from(hz)) as f32);
     let points: Vec<_> = (0..=120)
         .map(|i| at(20.0 * 1000f32.powf(i as f32 / 120.0)))
         .collect();
     let ink = if e.on { theme().accent } else { theme().muted };
     ui.painter()
         .add(egui::Shape::line(points, Stroke::new(2.5, ink)));
-    let filters = acting.filters;
+    let filters = if app.som.feel {
+        Vec::new()
+    } else {
+        acting.filters
+    };
     let parametric = e.mode == Mode::Parametric;
     let last = filters.len().saturating_sub(1);
     app.som.chosen = app.som.chosen.min(last);
@@ -543,7 +585,7 @@ fn filters(app: &mut App, ui: &mut Ui, e: &mut Equalizer) {
 }
 
 fn protection(ui: &mut Ui, e: &Equalizer) {
-    let db = tuning::protection(&tuning::acting(e));
+    let db = tuning::protection(e);
     let text = if e.on && db >= 0.05 {
         format!(
             "Proteção contra distorção: o volume geral baixa {} dB para o que foi aumentado caber.",
@@ -950,7 +992,7 @@ fn rates(app: &mut App, ui: &mut Ui) {
     let mixer = app.out.mixer;
     let mut choices = outs::rates(direct.as_deref());
     // Chosen for another output, it is still what counts.
-    if !choices.contains(&now) {
+    if !choices.contains(&now) && !matches!(now, Rate::Up(_)) {
         choices.push(now);
     }
     ui.horizontal_wrapped(|ui| {
@@ -970,6 +1012,11 @@ fn rates(app: &mut App, ui: &mut Ui) {
         }
         (Rate::Fixed(_), ..) => "As músicas em outra taxa são reamostradas pelo sixhz.",
         (Rate::Auto, ..) => "Cada música sai do sixhz na taxa do arquivo.",
+        (Rate::Up(_), true, _) => "Cada música sai na própria taxa dobrada, como escolhido abaixo.",
+        (Rate::Up(_), false, _) => {
+            "O upsampling escolhido abaixo só vale direto no DAC. Pelo Android, cada música sai na \
+             própria taxa."
+        }
     };
     note(ui, text);
     if direct.is_some_and(|rates| rates.is_empty()) {
@@ -983,4 +1030,23 @@ fn rates(app: &mut App, ui: &mut Ui) {
         ui.add_space(6.0);
         note(ui, &text);
     }
+    heading(ui, "Upsampling");
+    ui.horizontal_wrapped(|ui| {
+        let none = !matches!(now, Rate::Up(_));
+        if chip(ui, "Sem upsampling", none).clicked() && !none {
+            app.set_rate(Rate::Auto);
+        }
+        for most in crate::output::UPS {
+            let name = format!("Até {} kHz", crate::output::khz(most));
+            if chip(ui, &name, now == Rate::Up(most)).clicked() {
+                app.set_rate(Rate::Up(most));
+            }
+        }
+    });
+    note(
+        ui,
+        "Direto no DAC, dobra a taxa de cada música até onde você deixar e o DAC aceitar: 44,1 \
+         vira 88,2, 176,4 ou 352,8. O som deixa de ser bit-perfect e não ganha detalhe que não \
+         estava no arquivo, e gasta um pouco mais de bateria.",
+    );
 }

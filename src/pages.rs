@@ -1876,13 +1876,33 @@ impl App {
             .chain(always);
         ui.horizontal_wrapped(|ui| {
             for (rate, name) in choices {
-                let chosen = self.settings.out_rate == rate;
+                let raised = self.settings.upsampling.is_some();
+                let chosen = self.settings.out_rate == rate && !raised;
                 if chip(ui, chosen, &name).clicked() && !chosen {
                     self.actions.push(Action::SetOutRate(rate));
                 }
             }
         });
         let text = "No modo exclusivo, Original mantém a taxa de cada arquivo e é bit-perfect sempre que o dispositivo aceita.";
+        ui.add(egui::Label::new(RichText::new(text).color(theme().muted)).wrap());
+        ui.add_space(12.0);
+        ui.label(RichText::new("Upsampling").font(bold(14.0)));
+        let now = self.settings.upsampling;
+        ui.horizontal_wrapped(|ui| {
+            if chip(ui, now.is_none(), "Sem upsampling").clicked() && now.is_some() {
+                self.actions.push(Action::SetUpsampling(None));
+            }
+            for most in crate::output::UPS {
+                let name = format!("Até {} kHz", crate::output::khz(most));
+                if chip(ui, now == Some(most), &name).clicked() && now != Some(most) {
+                    self.actions.push(Action::SetUpsampling(Some(most)));
+                }
+            }
+        });
+        let text = "Dobra a taxa de cada música até onde você deixar e o DAC aceitar, com o filtro \
+                    de reamostragem escolhido abaixo: 44,1 vira 88,2, 176,4 ou 352,8, e 48 vira \
+                    96, 192 ou 384. Vale no modo exclusivo. O som deixa de ser bit-perfect e não \
+                    ganha detalhe que não estava no arquivo: muda só quem faz a conversão.";
         ui.add(egui::Label::new(RichText::new(text).color(theme().muted)).wrap());
     }
 
