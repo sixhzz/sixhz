@@ -25,6 +25,10 @@ pub fn escape(text: &str) -> String {
     out
 }
 
+/// Put among the headers of a request with what only one server may see, and not sent: an answer
+/// that points elsewhere is then not followed.
+pub const STAY: (&str, &str) = ("Sixhz-Stay", "1");
+
 static CLIENT: LazyLock<ureq::Agent> = LazyLock::new(|| {
     use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
     let tls = TlsConfig::builder()
@@ -49,7 +53,8 @@ pub fn request(
     seconds: i32,
 ) -> Option<(u16, Vec<u8>)> {
     let mut request = ureq::http::Request::builder().method(method).uri(address);
-    for (name, value) in headers {
+    let stays = headers.contains(&STAY);
+    for (name, value) in headers.iter().filter(|h| **h != STAY) {
         request = request.header(*name, *value);
     }
     let request = request.body(body.unwrap_or_default()).ok()?;
@@ -57,6 +62,8 @@ pub fn request(
         .configure_request(request)
         .timeout_global(Some(Duration::from_secs(seconds.max(1) as u64)))
         .allow_non_standard_methods(true)
+        .max_redirects(if stays { 0 } else { 10 })
+        .max_redirects_will_error(!stays)
         .build();
     let mut response = CLIENT.run(request).ok()?;
     let body = response
@@ -66,6 +73,24 @@ pub fn request(
         .read_to_vec()
         .ok()?;
     Some((response.status().as_u16(), body))
+}
+
+/// How long the file at `address` is. None when that is not said. Blocks.
+pub fn size(address: &str, seconds: u64) -> Option<u64> {
+    let response = CLIENT
+        .get(address)
+        .header("Range", "bytes=0-0")
+        .config()
+        .timeout_global(Some(Duration::from_secs(seconds)))
+        .build()
+        .call()
+        .ok()?;
+    let header = |name: &str| response.headers().get(name)?.to_str().ok();
+    match response.status().as_u16() {
+        206 => header("Content-Range")?.rsplit_once('/')?.1.parse().ok(),
+        200 => header("Content-Length")?.parse().ok(),
+        _ => None,
+    }
 }
 
 /// Posts a form. See [`request`].

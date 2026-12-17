@@ -22,6 +22,17 @@ pub fn escape(text: &str) -> String {
     out
 }
 
+/// Put among the headers of a request with what only one server may see, and not sent: an answer
+/// that points elsewhere is then not followed. See `Http.java`.
+pub const STAY: (&str, &str) = ("Sixhz-Stay", "1");
+
+/// How long the file at `address` is. None when that is not said. Blocks.
+pub fn size(address: &str, seconds: u64) -> Option<u64> {
+    let range = [("User-Agent", AGENT), ("Range", "bytes=0-0")];
+    let (_, said) = bridge::http("SIZE", address, &range, None, seconds as i32)?;
+    String::from_utf8(said).ok()?.parse().ok()
+}
+
 pub fn query(address: &str, values: &[(&str, &str)]) -> String {
     let pairs: Vec<String> = (values.iter())
         .map(|(name, value)| format!("{name}={}", escape(value)))

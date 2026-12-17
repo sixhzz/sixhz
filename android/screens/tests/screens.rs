@@ -657,6 +657,115 @@ fn the_music_goes_to_a_device_of_the_network() {
     }
 }
 
+#[test]
+fn the_accounts_of_qobuz_and_tidal_open_and_play() {
+    let _alone = world();
+    fn answer(_: &str, address: &str) -> Option<(u16, Vec<u8>)> {
+        let is = |part: &str| address.contains(part);
+        let album = |i: usize| {
+            format!(
+                r#"{{"id":"a{i}","title":"Um álbum de nome bastante comprido {i}",
+                "artist":{{"name":"Artista {i}"}},"maximum_bit_depth":24,
+                "maximum_sampling_rate":96,"url":"https://www.qobuz.com/album/a{i}"}}"#
+            )
+        };
+        let song = |i: usize| {
+            format!(
+                r#"{{"id":{i},"title":"Faixa {i} com um título também comprido","duration":200,
+                "performer":{{"name":"Artista"}},"maximum_bit_depth":24,
+                "maximum_sampling_rate":96,"track_number":{i},"album":{}}}"#,
+                album(i)
+            )
+        };
+        let all = |one: &dyn Fn(usize) -> String, n: usize| {
+            let items: Vec<String> = (1..=n).map(one).collect();
+            format!(r#"{{"total":{n},"items":[{}]}}"#, items.join(","))
+        };
+        let body = if is("/user/login?") {
+            r#"{"user_auth_token":"t","user":{"display_name":"Ana",
+                "credential":{"label":"Studio"}}}"#
+                .into()
+        } else if is("type=albums") {
+            format!(r#"{{"albums":{}}}"#, all(&album, 12))
+        } else if is("type=tracks") || is("/album/get?") {
+            format!(r#"{{"tracks":{}}}"#, all(&song, 12))
+        } else if is("type=artists") {
+            r#"{"artists":{"total":0,"items":[]}}"#.into()
+        } else if is("/catalog/search?") {
+            assert!(is("query=comprido"), "{address}");
+            format!(
+                r#"{{"albums":{},"tracks":{}}}"#,
+                all(&album, 1),
+                all(&song, 2)
+            )
+        } else {
+            return None;
+        };
+        Some((200, body.into_bytes()))
+    }
+    for (name, size) in [("small", [320.0, 568.0]), ("usual", [360.0, 800.0])] {
+        *bridge::WEB.lock().unwrap() = Some(answer);
+        let settings = Settings {
+            basic: false,
+            ..Default::default()
+        };
+        let mut p = open(&format!("streaming-{name}"), size, 12, settings);
+        p.app().tab = Tab::Settings;
+        p.settle();
+        p.tap("Qobuz e Tidal");
+        p.look("1-form");
+        let form = &mut p.app().desks[0].form;
+        (form.app, form.key) = ("1".into(), "k".into());
+        (form.email, form.password) = ("a@example.com".into(), "p".into());
+        p.tap("Entrar");
+        p.until("the sign-in", |a| a.desks[0].favorites.is_some());
+        p.look("2-albums");
+        // On the shortest screen too, the end of the list is reached.
+        p.tap("12 faixas");
+        p.h.get_by_label("12 faixas").scroll_to_me();
+        for _ in 0..20 {
+            p.h.event(Event::PointerMoved(pos2(size[0] / 2.0, size[1] / 2.0)));
+            p.h.event(Event::MouseWheel {
+                unit: eframe::egui::MouseWheelUnit::Point,
+                delta: vec2(0.0, -90.0),
+                phase: eframe::egui::TouchPhase::Move,
+                source: eframe::egui::MouseWheelSource::Unknown,
+                modifiers: Default::default(),
+            });
+            p.h.step();
+        }
+        p.look("3-songs-end");
+
+        p.h.get_by_label("12 faixas").scroll_to_me();
+        p.settle();
+        p.look("3-songs");
+        p.app().desks[0].query = "comprido".into();
+        p.h.get_by_label("Procurar").scroll_to_me();
+        p.settle();
+        p.tap("Procurar");
+        p.until("the search", |a| a.desks[0].found.is_some());
+        p.h.get_by_label("1 álbum").scroll_to_me();
+        p.settle();
+        p.tap("1 álbum");
+        let found = p.app().desks[0].found.as_ref().unwrap().albums[0].clone();
+        p.app().desks[0].open_album(&found);
+        p.until("the album", |a| a.desks[0].album.is_some());
+        p.look("4-album");
+        // The way back closes the album first.
+        p.h.key_press(eframe::egui::Key::BrowserBack);
+        p.settle();
+        assert_eq!(p.app().pages.last(), Some(&Page::Streaming));
+        p.tap("Tidal");
+        p.look("5-tidal");
+        p.tap("Qobuz");
+        p.h.get_by_label("Sair").scroll_to_me();
+        p.settle();
+        p.tap("Sair");
+        assert!(p.app().desks[0].who().is_none());
+        *bridge::WEB.lock().unwrap() = None;
+    }
+}
+
 /// A PC that plays, or an old one without the queue, as far as the phone asks.
 struct FakePc {
     address: String,

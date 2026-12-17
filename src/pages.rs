@@ -4,7 +4,6 @@ use crate::app::{Action, App, View};
 use crate::library::{Album, Credit, Grade, Library, Track, fold};
 use crate::listens::{Listen, Period, Recap};
 use crate::onward::AtEnd;
-use crate::qobuz::{self, Tab};
 use crate::source::TrackId;
 use crate::theme::THEMES;
 use crate::widgets::*;
@@ -16,6 +15,9 @@ use eframe::egui::{
 use std::cmp::Reverse;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+
+#[path = "streaming_page.rs"]
+mod streaming_page;
 
 const TILE: f32 = 156.0;
 /// The width of an artist's round picture in a row of them.
@@ -255,7 +257,7 @@ impl App {
             View::Equalizer => self.equalizer_page(ui),
             View::Lyrics => crate::lyrics::page(self, ui),
             View::Recap => self.recap_page(ui),
-            View::Qobuz => self.qobuz_page(ui),
+            View::Streaming => self.streaming_page(ui),
             View::Playlist(i) => self.playlist_page(ui, &lib, i),
             _ if lib.tracks.is_empty() => self.welcome(ui),
             View::Smart(rule) => self.smart_page(ui, &lib, rule),
@@ -1357,302 +1359,6 @@ impl App {
         }
     }
 
-    fn qobuz_page(&mut self, ui: &mut Ui) {
-        if self.qobuz.session.is_some() {
-            return self.qobuz_favorites(ui);
-        }
-        title(ui, "Conta Qobuz", "");
-        ScrollArea::vertical()
-            .id_salt("qobuz")
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                ui.set_max_width(520.0);
-                self.qobuz_form(ui);
-                if let Some(error) = &self.qobuz.error {
-                    ui.add_space(10.0);
-                    error_text(ui, error);
-                }
-                ui.add_space(28.0);
-                qobuz_notice(ui);
-                ui.add_space(24.0);
-            });
-    }
-
-    fn qobuz_favorites(&mut self, ui: &mut Ui) {
-        // The first visit loads them; after an error, only the button tries again.
-        if self.qobuz.favorites.is_none() && self.qobuz.error.is_none() {
-            self.qobuz.refresh();
-        }
-        let about = self.qobuz.session.as_ref().map_or(String::new(), |s| {
-            let plan = s.plan.as_ref().map(|p| format!(", plano {p}"));
-            format!("{}{}", s.name, plan.unwrap_or_default())
-        });
-        title(ui, "Favoritas no Qobuz", &about);
-        ui.horizontal(|ui| {
-            let loading = self.qobuz.loading();
-            ui.add_enabled_ui(!loading, |ui| {
-                if secondary_button(ui, icon::REFRESH, "Atualizar").clicked() {
-                    self.qobuz.refresh();
-                }
-            });
-            if secondary_button(ui, "", "Sair da conta").clicked() {
-                self.qobuz.sign_out();
-            }
-            if loading {
-                ui.add(egui::Spinner::new().size(16.0).color(theme().accent));
-                ui.label(RichText::new("Buscando suas favoritas").color(theme().muted));
-            }
-        });
-        if let Some(error) = &self.qobuz.error {
-            ui.add_space(4.0);
-            error_text(ui, error);
-        }
-        ui.add_space(4.0);
-        note(
-            ui,
-            "O sixhz ainda não toca o catálogo do Qobuz. Um clique abre o álbum no site deles.",
-        );
-        qobuz_notice(ui);
-        ui.add_space(8.0);
-
-        // Taken out while it is drawn, because covers need the rest of the app.
-        let Some(favorites) = self.qobuz.favorites.take() else {
-            return;
-        };
-        ui.horizontal(|ui| {
-            for (tab, label) in [
-                (
-                    Tab::Albums,
-                    count(favorites.albums.len(), "álbum", "álbuns"),
-                ),
-                (
-                    Tab::Tracks,
-                    count(favorites.tracks.len(), "faixa", "faixas"),
-                ),
-                (
-                    Tab::Artists,
-                    count(favorites.artists.len(), "artista", "artistas"),
-                ),
-            ] {
-                if chip(ui, self.qobuz.tab == tab, &label).clicked() {
-                    self.qobuz.tab = tab;
-                }
-            }
-        });
-        ui.add_space(8.0);
-        match self.qobuz.tab {
-            Tab::Albums if favorites.albums.is_empty() => {
-                note(ui, "Você não tem álbuns favoritos no Qobuz.");
-            }
-            Tab::Tracks if favorites.tracks.is_empty() => {
-                note(ui, "Você não tem faixas favoritas no Qobuz.");
-            }
-            Tab::Artists if favorites.artists.is_empty() => {
-                note(ui, "Você não tem artistas favoritos no Qobuz.");
-            }
-            Tab::Albums => self.qobuz_albums(ui, &favorites.albums),
-            Tab::Tracks => self.qobuz_tracks(ui, &favorites.tracks),
-            Tab::Artists => {
-                ScrollArea::vertical()
-                    .id_salt("qobuz-artists")
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        rows(ui, 30.0, favorites.artists.len(), |ui, i| {
-                            let (_, rect) = ui.allocate_space(vec2(ui.available_width(), 30.0));
-                            let name = &favorites.artists[i];
-                            let at = rect.left_center() - vec2(0.0, 10.0);
-                            line(
-                                ui.painter(),
-                                at,
-                                rect.width(),
-                                name,
-                                body(15.0),
-                                theme().text,
-                            );
-                        });
-                    });
-            }
-        }
-        self.qobuz.favorites = Some(favorites);
-    }
-
-    fn qobuz_albums(&mut self, ui: &mut Ui, albums: &[qobuz::FavoriteAlbum]) {
-        ScrollArea::vertical()
-            .id_salt("qobuz-albums")
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                let width = ui.available_width() - 12.0;
-                let columns = columns(width, TILE);
-                let size = tile_size(width, columns);
-                rows(
-                    ui,
-                    size + 50.0 + GAP,
-                    albums.len().div_ceil(columns),
-                    |ui, row| {
-                        let from = row * columns;
-                        let to = (from + columns).min(albums.len());
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = GAP;
-                            for album in &albums[from..to] {
-                                self.qobuz_tile(ui, album, size);
-                            }
-                        });
-                        ui.add_space(GAP);
-                    },
-                );
-                self.follow_focus(ui);
-            });
-    }
-
-    fn qobuz_tile(&mut self, ui: &mut Ui, album: &qobuz::FavoriteAlbum, size: f32) {
-        let (rect, response) = ui.allocate_exact_size(vec2(size, size + 50.0), Sense::click());
-        let cover = Rect::from_min_size(rect.min, Vec2::splat(size));
-        self.cover(ui, cover, 6.0, &album.cover, &album.title);
-        if let Some(text) = &album.badge {
-            badge(ui, cover, text);
-        }
-        focus_ring(ui, &response, cover.expand(2.0), 8.0);
-        let at = pos2(rect.left(), cover.bottom() + 7.0);
-        line(
-            ui.painter(),
-            at,
-            size,
-            &album.title,
-            bold(14.0),
-            theme().text,
-        );
-        line(
-            ui.painter(),
-            at + vec2(0.0, 20.0),
-            size,
-            &album.artist,
-            body(13.0),
-            theme().muted,
-        );
-        open_on_qobuz(ui, response, &album.title, album.url.as_deref());
-    }
-
-    fn qobuz_tracks(&mut self, ui: &mut Ui, tracks: &[qobuz::FavoriteTrack]) {
-        ui.spacing_mut().item_spacing.y = 0.0;
-        ScrollArea::vertical()
-            .id_salt("qobuz-tracks")
-            .auto_shrink([false, false])
-            .show_rows(ui, ROW, tracks.len(), |ui, rows| {
-                for track in &tracks[rows] {
-                    let size = vec2(ui.available_width(), ROW);
-                    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
-                    if response.hovered() || response.has_focus() {
-                        ui.painter().rect_filled(rect, 6.0, theme().surface);
-                    }
-                    focus_ring(ui, &response, rect.shrink(2.0), 6.0);
-                    let cover = Rect::from_min_size(rect.min + vec2(6.0, 6.0), Vec2::splat(40.0));
-                    self.cover(ui, cover, 4.0, &track.cover, &track.album);
-                    let y = rect.center().y;
-                    let x = cover.right() + 12.0;
-                    let album = rect.left() + rect.width() * 0.5;
-                    let quality = rect.right() - 190.0;
-                    let p = ui.painter();
-                    let width = album - x - 16.0;
-                    line(
-                        p,
-                        pos2(x, y - 20.0),
-                        width,
-                        &track.title,
-                        body(14.5),
-                        theme().text,
-                    );
-                    line(
-                        p,
-                        pos2(x, y + 1.0),
-                        width,
-                        &track.artist,
-                        body(12.5),
-                        theme().muted,
-                    );
-                    let width = quality - album - 16.0;
-                    line(
-                        p,
-                        pos2(album, y - 9.0),
-                        width,
-                        &track.album,
-                        body(13.0),
-                        theme().muted,
-                    );
-                    let ink = if track.hi_res {
-                        theme().gold
-                    } else {
-                        theme().muted
-                    };
-                    line(
-                        p,
-                        pos2(quality, y - 8.0),
-                        124.0,
-                        &track.quality,
-                        body(12.0),
-                        ink,
-                    );
-                    p.text(
-                        pos2(rect.right() - 12.0, y),
-                        Align2::RIGHT_CENTER,
-                        clock(track.seconds),
-                        body(13.0),
-                        theme().muted,
-                    );
-                    open_on_qobuz(ui, response, &track.title, track.url.as_deref());
-                }
-            });
-    }
-
-    fn qobuz_form(&mut self, ui: &mut Ui) {
-        let text = format!(
-            "Para entrar, você precisa de um app_id emitido pelo Qobuz em seu nome. \
-             O sixhz não vem com um. Peça por e-mail a {}; a aprovação depende do Qobuz.",
-            qobuz::CONTACT
-        );
-        // The address is there to be copied.
-        let text = RichText::new(text).color(theme().muted);
-        ui.add(Label::new(text).wrap().selectable(true));
-        ui.add_space(14.0);
-        let busy = self.qobuz.busy();
-        let mut enter = false;
-        ui.add_enabled_ui(!busy, |ui| {
-            let account = &mut self.qobuz;
-            for (label, value, secret) in [
-                ("app_id", &mut account.app_id, false),
-                ("E-mail da conta Qobuz", &mut account.email, false),
-                ("Senha", &mut account.password, true),
-            ] {
-                let name = ui.label(RichText::new(label).font(bold(13.0)));
-                let edit = egui::TextEdit::singleline(value)
-                    .password(secret)
-                    .margin(egui::Margin::symmetric(10, 7))
-                    .desired_width(360.0);
-                let field = ui.add(edit).labelled_by(name.id);
-                enter |= field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                ui.add_space(4.0);
-            }
-        });
-        ui.add_space(8.0);
-        let mut clicked = false;
-        ui.horizontal(|ui| {
-            let ready = self.qobuz.ready();
-            ui.add_enabled_ui(ready, |ui| {
-                clicked = primary_button(ui, "", "Entrar").clicked();
-            });
-            if busy {
-                ui.add(egui::Spinner::new().size(16.0).color(theme().accent));
-                ui.label(RichText::new("Falando com o Qobuz").color(theme().muted));
-            }
-        });
-        if clicked || enter {
-            self.qobuz.sign_in();
-        }
-        ui.add_space(10.0);
-        let text = "A senha vai só para o Qobuz e não é guardada. A sessão fica no \
-                    Gerenciador de Credenciais do Windows.";
-        ui.add(egui::Label::new(RichText::new(text).color(theme().muted)).wrap());
-    }
-
     fn settings_page(&mut self, ui: &mut Ui) {
         title(ui, "Ajustes", "");
         ScrollArea::vertical()
@@ -2508,21 +2214,6 @@ fn arrow_keys(ui: &Ui, id: Id, i: usize, count: usize) {
     };
     if let Some(n) = next {
         ui.memory_mut(|m| m.request_focus(row_id(ui, n)));
-    }
-}
-
-fn qobuz_notice(ui: &mut Ui) {
-    ui.horizontal_wrapped(|ui| {
-        ui.label(RichText::new(qobuz::NOTICE).color(theme().muted));
-        ui.hyperlink_to("Termos de uso da API do Qobuz", qobuz::TERMS);
-    });
-}
-
-fn open_on_qobuz(ui: &Ui, response: egui::Response, title: &str, url: Option<&str>) {
-    let Some(url) = url else { return };
-    let response = as_button(ui, response, &format!("Abrir {title} no Qobuz"));
-    if response.on_hover_text("Abrir no site do Qobuz").clicked() {
-        ui.ctx().open_url(egui::OpenUrl::new_tab(url));
     }
 }
 

@@ -187,13 +187,18 @@ fn a_listening_session() {
     shot(&mut h, "8-artists");
     click(&mut h, "Faixas");
     shot(&mut h, "9-tracks");
-    click(&mut h, "Conta Qobuz");
-    assert!(!h.state().qobuz.ready(), "an empty form must not be sent");
+    click(&mut h, "Streaming");
+    let empty = !h.state().desks[0].ready();
+    assert!(empty, "an empty form must not be sent");
     shot(&mut h, "12-qobuz");
-    h.state_mut().qobuz = crate::qobuz::tests::sample();
+    let (desk, signed) = crate::qobuz::tests::sample();
+    h.state_mut().desks[0] = desk;
     shot(&mut h, "14-qobuz-albums");
-    h.state_mut().qobuz.tab = crate::qobuz::Tab::Tracks;
+    h.state_mut().desks[0].tab = crate::streaming::Tab::Songs;
     shot(&mut h, "15-qobuz-tracks");
+    click(&mut h, "Tidal");
+    shot(&mut h, "16-tidal");
+    drop(signed);
     click(&mut h, "Ajustes");
     shot(&mut h, "10-settings");
     h.state().player.pause();
@@ -1506,8 +1511,12 @@ fn dropped_music_plays() {
 }
 /// Reports what each output device does with exclusive mode. Takes over each one for a moment.
 #[test]
-#[ignore = "needs a sound device and SIXHZ_DEMO"]
+#[ignore = "takes over the sound of the PC: only with SIXHZ_TAKE_OVER"]
 fn exclusive_mode_on_every_device() {
+    // Running every ignored test is not a yes to cutting what someone is listening to.
+    if std::env::var_os("SIXHZ_TAKE_OVER").is_none() {
+        return;
+    }
     let mut h = open("exclusive", true);
     let devices = h.state().devices.clone();
     for device in devices {
@@ -2361,12 +2370,7 @@ fn the_basic_mode_shows_the_essential_and_keeps_every_setting() {
     shot(&mut h, "80-basic-settings");
     assert!(h.state().settings.basic);
     assert_eq!(h.state().sounds.missing(), 0, "still measuring");
-    for gone in [
-        "Mesma vibe",
-        "Retrospectiva",
-        "Conta Qobuz",
-        "Modo exclusivo",
-    ] {
+    for gone in ["Mesma vibe", "Retrospectiva", "Streaming", "Modo exclusivo"] {
         assert!(h.query_by_label(gone).is_none(), "{gone}");
     }
     click(&mut h, "Álbuns");

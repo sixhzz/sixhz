@@ -11,7 +11,7 @@ use crate::open::{self, News, Opener};
 use crate::output::{self, DeviceInfo};
 use crate::pages::PageState;
 use crate::player::Player;
-use crate::qobuz::{Account, QobuzCovers};
+
 use crate::queue::{Entry, Repeat, SavedQueue};
 use crate::recap::RecapPage;
 use crate::servers::Servers;
@@ -19,6 +19,7 @@ use crate::signal::{signal_chain, source_text};
 use crate::sound::{self, Sounds};
 use crate::source::{LocalFiles, Sources, TrackId};
 use crate::store::{Playlist, Settings, Store};
+use crate::streaming::{Desk, Online, Service};
 use crate::sync;
 use crate::vibe::VibePage;
 use crate::widgets::*;
@@ -74,7 +75,7 @@ pub enum View {
     Equalizer,
     /// The words of the track playing.
     Lyrics,
-    Qobuz,
+    Streaming,
     Settings,
 }
 
@@ -83,7 +84,12 @@ impl View {
     fn is_advanced(&self) -> bool {
         matches!(
             self,
-            View::Twins | View::Recap | View::Vibe | View::Equalizer | View::Lyrics | View::Qobuz
+            View::Twins
+                | View::Recap
+                | View::Vibe
+                | View::Equalizer
+                | View::Lyrics
+                | View::Streaming
         )
     }
 
@@ -308,7 +314,9 @@ pub struct App {
     pub room: Option<Arc<crate::room::Impulse>>,
     pub room_file: crate::room_page::Import,
     pub covers: Covers,
-    pub qobuz: Account,
+    /// The pages of Qobuz and Tidal, and the one that is open.
+    pub desks: [Desk; 2],
+    pub service: Service,
     /// Everything heard so far, here and on the phone, in the order it became known.
     pub listens: Vec<Listen>,
     /// Finds the songs that the phone names. See `sync_pc.rs`.
@@ -486,7 +494,7 @@ impl App {
         let servers = Servers::open(store.dir(), move || wake.request_repaint());
         let sources = Sources::new(vec![
             Box::new(LocalFiles),
-            Box::new(QobuzCovers),
+            Box::new(Online),
             Box::new(servers.clone()),
         ]);
         let mut player = Player::new(sources.clone());
@@ -545,10 +553,8 @@ impl App {
             store,
             covers: Covers::new(&cc.egui_ctx, sources.clone()),
             sources,
-            qobuz: match settings.basic {
-                true => Account::closed(),
-                false => Account::load(),
-            },
+            desks: Service::ALL.map(Desk::new),
+            service: Service::default(),
             view: View::Home,
             back: Vec::new(),
             search: String::new(),
@@ -775,14 +781,13 @@ impl App {
             self.vibe = VibePage::default();
             self.recap = RecapPage::default();
             self.lyrics = crate::lyrics::Panel::new(self.store.dir());
-            self.qobuz = Account::closed();
+            self.desks = Service::ALL.map(Desk::new);
             self.speakers = Default::default();
             // A browser that plays belongs to the remote control, which stays.
             if self.player.casting().is_some_and(|d| !d.is_browser()) {
                 self.player.stop_cast();
             }
         } else {
-            self.qobuz = Account::load();
             if !self.held {
                 self.follow_measures();
             }
@@ -1304,8 +1309,10 @@ impl App {
         if (self.undo.as_ref()).is_some_and(|u| u.1.elapsed() > UNDO_TIME) {
             self.end_undo();
         }
-        if self.qobuz.busy() || self.qobuz.loading() {
-            self.qobuz.update();
+        if self.desks.iter().any(Desk::busy) {
+            self.desks.iter_mut().for_each(|d| {
+                d.update();
+            });
             ctx.request_repaint_after(Duration::from_millis(100));
         }
         if let Some(error) = self.player.take_error() {
@@ -2043,7 +2050,7 @@ impl App {
             });
         ui.add_space(8.0);
         if !self.settings.basic {
-            self.nav_item(ui, View::Qobuz, icon::CLOUD, "Conta Qobuz");
+            self.nav_item(ui, View::Streaming, icon::CLOUD, "Streaming");
         }
         self.nav_item(ui, View::Settings, icon::SETTINGS, "Ajustes");
     }

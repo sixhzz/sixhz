@@ -6,6 +6,7 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
+import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.List;
 
@@ -21,21 +22,27 @@ final class Http {
 
     /**
      * Sends `body`, unless it is null, and gives the status in four bytes, then the answer. Null
-     * when there was none. `headers` are names and values, one after the other.
+     * when there was none. `headers` are names and values, one after the other. The method SIZE
+     * asks for the first byte of a file and gives how long all of it is, in digits.
      */
     static byte[] send(String method, String address, String[] headers, byte[] body, int seconds) {
         HttpURLConnection http = null;
         try {
             URL url = new URL(address);
-            if (!KNOWN.contains(method)) {
+            boolean size = method.equals("SIZE");
+            if (!size && !KNOWN.contains(method)) {
                 return Plain.send(method, url, headers, body, seconds, LARGEST);
             }
             http = (HttpURLConnection) url.openConnection();
-            http.setRequestMethod(method);
+            http.setRequestMethod(size ? "GET" : method);
             http.setConnectTimeout(10_000);
             http.setReadTimeout(seconds * 1000);
             for (int i = 0; i + 1 < headers.length; i += 2) {
-                http.setRequestProperty(headers[i], headers[i + 1]);
+                if (headers[i].equals("Sixhz-Stay")) {
+                    http.setInstanceFollowRedirects(false);
+                } else {
+                    http.setRequestProperty(headers[i], headers[i + 1]);
+                }
             }
             if (body != null) {
                 http.setDoOutput(true);
@@ -48,6 +55,16 @@ final class Http {
             ByteArrayOutputStream answer = new ByteArrayOutputStream();
             for (int shift = 24; shift >= 0; shift -= 8) {
                 answer.write(status >> shift);
+            }
+            if (size) {
+                String range = http.getHeaderField("Content-Range");
+                String length = status == 206 && range != null
+                    ? range.substring(range.lastIndexOf('/') + 1)
+                    : status == 200 ? Long.toString(http.getContentLengthLong()) : "";
+                answer.write(length.getBytes(StandardCharsets.US_ASCII));
+                // The whole file may be coming.
+                http.disconnect();
+                return answer.toByteArray();
             }
             try (InputStream in = status < 400 ? http.getInputStream() : http.getErrorStream()) {
                 if (in != null) {

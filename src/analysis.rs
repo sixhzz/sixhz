@@ -395,9 +395,9 @@ pub(crate) fn give_way() {
     }
 }
 
-/// Measuring reads all of a file: a whole server is not brought over the network for that.
+/// Measuring reads all of a file: it is not brought over the network for that.
 fn measures(track: &Track) -> bool {
-    !track.id.is_server()
+    !track.id.is_server() && !track.id.is_streamed()
 }
 
 /// What one measure keeps of a file.

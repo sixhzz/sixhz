@@ -83,6 +83,7 @@ mod source;
 mod speakers;
 mod spectrum;
 mod store;
+mod streaming;
 mod sync;
 mod sync_pc;
 #[cfg(test)]
@@ -90,6 +91,7 @@ mod sync_pc;
 mod tags;
 mod taskbar;
 mod theme;
+mod tidal;
 #[cfg(test)]
 #[path = "../android/src/tuning.rs"]
 mod tuning;

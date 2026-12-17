@@ -58,6 +58,11 @@ impl TrackId {
         self.cut().1
     }
 
+    /// Of a streaming service: see `streaming.rs`.
+    pub fn is_streamed(&self) -> bool {
+        self.0.starts_with(crate::qobuz::TRACK) || self.0.starts_with(crate::tidal::TRACK)
+    }
+
     /// On a music server of the listener: see `servers.rs`.
     pub fn is_server(&self) -> bool {
         self.0.starts_with(SERVER)

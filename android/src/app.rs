@@ -28,6 +28,7 @@ use crate::sleep::Sleep;
 use crate::som::Som;
 use crate::source::{LocalFiles, Sources, TrackId};
 use crate::store::{Settings, Store};
+use crate::streaming::{Desk, Online, Service};
 use crate::touch::Start;
 use crate::tuning::Number;
 use crate::twins_page::Twins;
@@ -79,6 +80,8 @@ pub enum Page {
     Twins,
     Recap,
     Notices,
+    /// The accounts of Qobuz and Tidal. Only in the advanced mode.
+    Streaming,
 }
 
 impl Page {
@@ -179,6 +182,9 @@ pub struct App {
     /// The version of the servers that is in the library.
     served: u64,
     pub server_form: crate::servers_page::Form,
+    /// The pages of Qobuz and Tidal, and the one that is open.
+    pub desks: [Desk; 2],
+    pub service: Service,
     pub pc_lib: Arc<Library>,
     /// Says what plays after the queue.
     guide: crate::onward::Guide,
@@ -305,6 +311,7 @@ impl App {
                 Box::new(LocalFiles),
                 Box::new(pc_files.clone()),
                 Box::new(servers.clone()),
+                Box::new(Online),
             ]);
             *pc_files.0.write().unwrap_or_else(|e| e.into_inner()) = settings.pc.clone();
             let own = bridge::own_folder().unwrap_or_else(|| store.dir().join("music"));
@@ -372,6 +379,8 @@ impl App {
             servers,
             served,
             server_form: Default::default(),
+            desks: Service::ALL.map(Desk::new),
+            service: Service::default(),
             guide: Default::default(),
             impulse: None,
             pc_files,
@@ -656,7 +665,7 @@ impl App {
                 self.player.stop_cast();
             }
             self.speakers = Default::default();
-            let only = |p: &Page| matches!(p, Page::Twins | Page::Recap);
+            let only = |p: &Page| matches!(p, Page::Twins | Page::Recap | Page::Streaming);
             self.pages.retain(|p| !only(p));
             self.words = LyricsPage::default();
             self.recap = RecapPage::default();
@@ -1275,6 +1284,11 @@ impl App {
         }
         if !self.sheets.is_empty() {
             return self.close();
+        }
+        if self.pages.last() == Some(&Page::Streaming)
+            && self.desks[self.service as usize].album.take().is_some()
+        {
+            return;
         }
         if self.pages.pop().is_some() {
             return;

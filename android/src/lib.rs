@@ -87,6 +87,8 @@ pub mod party;
 pub mod pc;
 #[path = "../../src/player.rs"]
 pub mod player;
+#[path = "../../src/qobuz.rs"]
+pub mod qobuz;
 #[path = "../../src/qr.rs"]
 pub mod qr;
 #[path = "../../src/queue.rs"]
@@ -125,11 +127,16 @@ pub mod speakers;
 #[path = "../../src/spectrum.rs"]
 pub mod spectrum;
 pub mod store;
+#[path = "../../src/streaming.rs"]
+pub mod streaming;
+pub mod streaming_page;
 #[path = "../../src/sync.rs"]
 pub mod sync;
 pub mod tags;
 #[path = "../../src/theme.rs"]
 pub mod theme;
+#[path = "../../src/tidal.rs"]
+pub mod tidal;
 pub mod touch;
 pub mod tuning;
 #[path = "../../src/twins.rs"]

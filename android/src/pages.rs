@@ -118,6 +118,7 @@ pub fn page(app: &mut App, ui: &mut Ui) {
         Page::Twins => crate::twins_page::page(app, ui),
         Page::Recap => crate::recap::page(app, ui),
         Page::Notices => notices(ui),
+        Page::Streaming => crate::streaming_page::page(app, ui),
     }
 }
 
@@ -939,6 +940,9 @@ fn settings(app: &mut App, ui: &mut Ui) {
                 }
             }
             crate::servers_page::settings(app, ui);
+            if !app.settings.basic {
+                crate::streaming_page::settings(app, ui);
+            }
             crate::downloads_page::settings(app, ui);
             let about = "A mesma música em formatos ou pastas diferentes";
             if !app.settings.basic
