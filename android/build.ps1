@@ -65,10 +65,12 @@ foreach ($from in $remaps.Keys) {
     $flags += "--remap-path-prefix=$([IO.Path]::GetFullPath($from))=$($remaps[$from])"
 }
 $env:CARGO_ENCODED_RUSTFLAGS = $flags -join [char]0x1f
+# Without the checks that LAME makes of itself, which would end the app.
+$env:CFLAGS_aarch64_linux_android = '-DNDEBUG'
 try {
     Invoke-Native 'rust' { cargo build --release --offline --locked --target aarch64-linux-android --manifest-path $manifest }
 } finally {
-    Remove-Item Env:CARGO_ENCODED_RUSTFLAGS
+    Remove-Item Env:CARGO_ENCODED_RUSTFLAGS, Env:CFLAGS_aarch64_linux_android
 }
 $library = Join-Path $target 'aarch64-linux-android\release\libsixhz.so'
 
