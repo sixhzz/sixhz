@@ -94,8 +94,7 @@ pub fn page(app: &mut App, ui: &mut Ui) {
         };
         let mut recap = Recap::new(listens, period, &Local, lib);
         // The phone's own file is the one kept when both have the song.
-        recap.find(&app.pc_lib);
-        recap.find(&app.lib);
+        recap.find(&[&app.lib, &app.pc_lib]);
         app.recap.shown = Some(Arc::new((period, recap)));
     }
     let empty = listens.is_empty();

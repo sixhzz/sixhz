@@ -283,10 +283,11 @@ impl Recap {
         }
     }
 
-    /// Finds the tracks in the library, by name when the file has moved.
-    pub fn find(&mut self, lib: &Library) {
+    /// Finds the tracks in the first of the libraries that has them, by name when the file has
+    /// moved. The phone has two: its own and that of the PC.
+    pub fn find(&mut self, libs: &[&Library]) {
         let mut names: HashMap<(String, String), &Arc<Track>> = HashMap::new();
-        for t in &lib.tracks {
+        for t in libs.iter().flat_map(|lib| &lib.tracks) {
             names
                 .entry((fold(&t.title), fold(&t.album_artist)))
                 .or_insert(t);
@@ -295,11 +296,10 @@ impl Recap {
             .chain(&mut self.artists)
             .chain(&mut self.albums)
         {
-            let found = (lib.track(&top.last.id))
+            let id = &top.last.id;
+            top.track = (libs.iter().find_map(|lib| lib.track(id)))
                 .or_else(|| names.get(&top.last.song()).copied())
                 .cloned();
-            // The phone looks in two libraries, one after the other.
-            top.track = found.or(top.track.take());
         }
     }
 }
@@ -495,9 +495,9 @@ pub mod tests {
             album_artist: "Ana".into(),
             ..Default::default()
         };
-        r.find(&Library::new(vec![moved.clone()]));
+        r.find(&[&Library::default(), &Library::new(vec![moved.clone()])]);
         assert_eq!(r.songs[0].track.as_ref().unwrap().id, moved.id);
-        r.find(&Library::default());
+        r.find(&[&Library::default()]);
         assert!(r.songs[0].track.is_none());
     }
 }

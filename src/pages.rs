@@ -2087,7 +2087,7 @@ pub fn most_heard(lib: &Library, listens: &[Listen], artist: &str) -> Vec<Arc<Tr
         return Vec::new();
     }
     let mut recap = Recap::new(&heard, Period::All, &chrono::Utc, lib);
-    recap.find(lib);
+    recap.find(&[lib]);
     let mut tracks: Vec<Arc<Track>> = Vec::new();
     for t in recap.songs.iter().filter_map(|s| s.track.clone()) {
         if lib.is_on(index, &t) && !tracks.iter().any(|k| k.id == t.id) {

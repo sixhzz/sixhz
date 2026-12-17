@@ -114,7 +114,7 @@ impl App {
             }
             _ => {
                 let mut recap = Recap::new(&self.listens, period, &Local, &self.lib);
-                recap.find(&self.lib);
+                recap.find(&[&self.lib]);
                 Shown {
                     period,
                     today,
