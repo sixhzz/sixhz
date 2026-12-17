@@ -1,14 +1,22 @@
 package app.sixhz;
 
+import android.content.BroadcastReceiver;
 import android.content.Context;
+import android.content.Intent;
+import android.content.IntentFilter;
 import android.media.AudioDeviceCallback;
 import android.media.AudioDeviceInfo;
 import android.media.AudioManager;
+import android.os.Build;
 import android.os.Handler;
 
 /** Where Android can send the sound: lists it for Rust, and says when something comes or goes. */
 final class Outputs {
     private static AudioDeviceCallback watching;
+    /** Told by Android each time a volume moves, also by the keys. */
+    private static BroadcastReceiver moved;
+    /** The most the music volume of Android may be now, from 1 to 100. */
+    private static volatile int most = 100;
 
     private Outputs() {}
 
@@ -47,6 +55,47 @@ final class Outputs {
             all.append('\t').append(plain).append('\n');
         }
         return all.toString();
+    }
+
+    /**
+     * The listener limited the volume of the output that plays. From now on the music volume of
+     * Android is brought down to this whenever it goes above it, and never up.
+     */
+    static void limit(Context context, Handler main, int percent) {
+        most = percent;
+        if (percent < 100 && moved == null) {
+            moved = new BroadcastReceiver() {
+                @Override
+                public void onReceive(Context c, Intent intent) {
+                    hold(c);
+                }
+            };
+            IntentFilter filter = new IntentFilter("android.media.VOLUME_CHANGED_ACTION");
+            if (Build.VERSION.SDK_INT >= 33) {
+                context.registerReceiver(
+                    moved, filter, null, main, Context.RECEIVER_NOT_EXPORTED);
+            } else {
+                context.registerReceiver(moved, filter, null, main);
+            }
+        }
+        hold(context);
+    }
+
+    private static void hold(Context context) {
+        int percent = most;
+        if (percent >= 100) {
+            return;
+        }
+        AudioManager audio = context.getSystemService(AudioManager.class);
+        int top = audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC);
+        int allowed = Math.max(1, top * percent / 100);
+        if (audio.getStreamVolume(AudioManager.STREAM_MUSIC) > allowed) {
+            try {
+                audio.setStreamVolume(AudioManager.STREAM_MUSIC, allowed, 0);
+            } catch (SecurityException refused) {
+                // "Do not disturb" may hold the volume where it is.
+            }
+        }
     }
 
     /** The rate the mixer of Android works at, or 0 when it does not say. */

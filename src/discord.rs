@@ -533,7 +533,8 @@ fn cover(me: &mut Discord, query: Option<Query>, dir: &Path, ctx: &Context) -> O
 /// Tells the thread what changed. The answers: whether the settings must be saved, and a toast.
 pub fn tick(app: &mut App, ctx: &Context) -> (bool, Option<String>) {
     let saved = &app.settings.discord;
-    let id = (saved.on && valid_id(&saved.app_id)).then(|| saved.app_id.clone());
+    let on = saved.on && !app.settings.basic;
+    let id = (on && valid_id(&saved.app_id)).then(|| saved.app_id.clone());
     let me = &mut app.discord;
     let save = std::mem::take(&mut me.dirty);
     if id != me.id {

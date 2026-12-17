@@ -259,16 +259,28 @@ fn app_volume() -> f32 {
     SHARED.get().map_or(0.0, |s| s.gain().cbrt() as f32)
 }
 
-/// The position of the volume for the chosen DAC, 0 to 1.
-pub fn volume() -> f32 {
-    let app = app_volume();
-    chosen().map_or(app, |id| book(|b| b.book.volume(&id, app)))
+/// The most the listener lets the volume of this DAC be.
+fn limit(id: &str) -> f32 {
+    crate::limits::of(&crate::outs::Chosen::dac(id))
 }
 
+/// The volume remembered for `id`, under its limit.
+fn volume_of(id: &str) -> f32 {
+    let app = app_volume();
+    book(|b| b.book.volume(id, app)).min(limit(id))
+}
+
+/// The position of the volume for the chosen DAC, 0 to 1.
+pub fn volume() -> f32 {
+    chosen().map_or_else(app_volume, |id| volume_of(&id))
+}
+
+/// Never above the limit of the DAC.
 pub fn set_volume(volume: f32) {
     let (Some(id), Some(shared)) = (chosen(), SHARED.get()) else {
         return;
     };
+    let volume = volume.min(limit(&id));
     book(|b| {
         b.book.set_volume(&id, volume);
         b.dirty = true;
@@ -335,7 +347,7 @@ pub fn went_back(id: &str) {
     if find(id).is_none() {
         return;
     }
-    let app = book(|b| b.book.volume(id, 0.0));
+    let app = book(|b| b.book.volume(id, 0.0)).min(limit(id));
     tell(
         jni_str!("lower"),
         jni_sig!("(I)V"),
@@ -371,8 +383,7 @@ impl Host for Android {
     }
 
     fn volume(&self, id: &str) -> f32 {
-        let app = app_volume();
-        book(|b| b.book.volume(id, app))
+        volume_of(id)
     }
 
     fn begin(&self, id: &str, raised: bool) -> f32 {
@@ -381,6 +392,7 @@ impl Host for Android {
             b.dirty = true;
             b.book.begin(id, app, raised)
         })
+        .min(limit(id))
     }
 
     fn learn(&self, id: &str, rates: Vec<u32>) {

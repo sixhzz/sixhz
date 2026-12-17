@@ -1,5 +1,22 @@
 # Novidades
 
+## 0.9.0
+
+Nos dois:
+
+- Modo do app, nos Ajustes: no básico, só tocar, biblioteca, fila, playlists e volume, sem carregar o resto; no avançado, tudo. Trocar de modo não apaga nenhum ajuste.
+- Celular e PC iguais: playlists, favoritas, notas, contagem de plays e tempo ouvido passam de um para o outro sozinhos, pelo Wi-Fi. O equalizador e os perfis de som também, para quem ligar.
+- Volume máximo para cada saída, para proteger o ouvido.
+- Notas de 1 a 5 estrelas.
+- As playlists continuam inteiras quando os arquivos mudam de pasta ou de nome.
+
+Android:
+
+- A música continua quando o app é fechado nos apps recentes, com o controle na notificação.
+- Playlists: criar, mudar e tocar.
+- Biblioteca por pastas.
+- O codec do Bluetooth (LDAC, aptX, AAC ou SBC) no Caminho do som, nos celulares que o dizem.
+
 ## 0.8.0
 
 Android:

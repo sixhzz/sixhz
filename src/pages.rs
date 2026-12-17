@@ -515,7 +515,9 @@ impl App {
                                 };
                                 ui.label(RichText::new(quality).color(ink));
                             }
-                            if let Some(dr) = self.dynamics.album(album) {
+                            if let Some(dr) =
+                                self.dynamics.album(album).filter(|_| !self.settings.basic)
+                            {
                                 crate::dr::chip(ui, dr);
                             }
                         });
@@ -1097,7 +1099,8 @@ impl App {
             return self.player.toggle();
         }
         // Without the similar ones, the other results are what follows.
-        let alone = list == List::Search && self.settings.autoplay;
+        let similar = self.settings.autoplay && !self.settings.basic;
+        let alone = list == List::Search && similar;
         self.actions.push(if alone {
             Action::Play(vec![track.clone()], 0)
         } else {
@@ -1204,7 +1207,23 @@ impl App {
         });
         if let [track] = tracks {
             ui.separator();
-            if ui.button("Músicas na mesma vibe").clicked() {
+            let now = self.stars(track);
+            let named = |stars: u8| count(stars.into(), "estrela", "estrelas");
+            let title = match now {
+                0 => "Dar uma nota".to_string(),
+                _ => format!("Nota: {}", named(now)),
+            };
+            ui.menu_button(title, |ui| {
+                for stars in (1..=crate::sync::STARS).rev() {
+                    if ui.selectable_label(now == stars, named(stars)).clicked() {
+                        chosen = Some(Action::Rate(track.id.clone(), stars));
+                    }
+                }
+                if now > 0 && ui.button("Tirar a nota").clicked() {
+                    chosen = Some(Action::Rate(track.id.clone(), 0));
+                }
+            });
+            if !self.settings.basic && ui.button("Músicas na mesma vibe").clicked() {
                 chosen = Some(Action::Vibe(track.id.clone()));
             }
             if ui.button("Ir para o álbum").clicked() {
@@ -1216,7 +1235,8 @@ impl App {
                 let name = first.map_or(&track.album_artist, |c| &self.lib.artists[c.artist].name);
                 chosen = Some(Action::Go(View::Artist(name.clone())));
             }
-            if track.id.path().is_some() && ui.button("Detalhes do arquivo").clicked() {
+            let known = track.id.path().is_some() && !self.settings.basic;
+            if known && ui.button("Detalhes do arquivo").clicked() {
                 chosen = Some(Action::Details(track.clone()));
             }
         }
@@ -1572,6 +1592,9 @@ impl App {
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 ui.set_max_width(ui.available_width().min(640.0));
+                let basic = self.settings.basic;
+                self.mode_choice(ui);
+                ui.add_space(24.0);
                 ui.label(RichText::new("Tema").font(bold(16.0)));
                 ui.horizontal_wrapped(|ui| {
                     for t in &THEMES {
@@ -1585,18 +1608,8 @@ impl App {
                 ui.label(RichText::new("Tamanho da interface").font(bold(16.0)));
                 self.zoom_choices(ui);
 
-                ui.add_space(24.0);
-                ui.label(RichText::new("Reprodução").font(bold(16.0)));
-                let mut on = self.settings.autoplay;
-                if ui.checkbox(&mut on, "Continuar com músicas parecidas").clicked() {
-                    self.actions.push(Action::SetAutoplay(on));
-                }
-                let text = "Quando a fila está acabando, o sixhz põe músicas na mesma vibe da última que você escolheu.";
-                ui.add(egui::Label::new(RichText::new(text).color(theme().muted)).wrap());
-
-                ui.add_space(8.0);
-                if secondary_button(ui, icon::EQUALIZER, "Abrir o equalizador").clicked() {
-                    self.actions.push(Action::Go(View::Equalizer));
+                if !basic {
+                    self.playback_choices(ui);
                 }
 
                 ui.add_space(24.0);
@@ -1626,8 +1639,10 @@ impl App {
                     }
                 });
                 self.unreadable_files(ui);
-                self.verify_files(ui);
-                crate::organize::settings(self, ui);
+                if !basic {
+                    self.verify_files(ui);
+                    crate::organize::settings(self, ui);
+                }
 
                 ui.add_space(24.0);
                 ui.horizontal(|ui| {
@@ -1653,28 +1668,11 @@ impl App {
                     let text = "O dispositivo escolhido não está conectado. O som sai pelo padrão do Windows.";
                     ui.label(RichText::new(text).color(theme().accent));
                 }
-                self.speakers_choice(ui);
-
-                ui.add_space(12.0);
-                let mut on = exclusive;
-                if ui.checkbox(&mut on, "Modo exclusivo").clicked() {
-                    self.actions.push(Action::SetOutput(chosen, on));
+                self.limit_choice(ui);
+                if !basic {
+                    self.speakers_choice(ui);
+                    self.advanced_output(ui);
                 }
-                let text = "O áudio vai direto ao dispositivo, na resolução original de cada faixa. \
-                            Enquanto uma música toca, os outros programas ficam sem som nele. \
-                            Com o volume do sixhz em 100%, a reprodução é bit-perfect.";
-                ui.add(egui::Label::new(RichText::new(text).color(theme().muted)).wrap());
-                self.rate_choice(ui);
-                ui.add_space(12.0);
-                let mut on = self.settings.meter;
-                if ui.checkbox(&mut on, "Mostrar medidor de nível").clicked() {
-                    self.actions.push(Action::SetMeter(on));
-                }
-                let text = "Mostra ao lado do volume o nível do som que sai, em vermelho quando ele \
-                            passa do máximo.";
-                ui.add(egui::Label::new(RichText::new(text).color(theme().muted)).wrap());
-                self.leveling_choice(ui);
-                crate::lyrics::settings(self, ui);
 
                 ui.add_space(24.0);
                 ui.label(RichText::new("Atalhos").font(bold(16.0)));
@@ -1685,7 +1683,9 @@ impl App {
                         ui.end_row();
                     }
                 });
-                crate::discord::settings(self, ui);
+                if !basic {
+                    crate::discord::settings(self, ui);
+                }
                 crate::remote::settings(self, ui);
 
                 self.about(ui);
@@ -1693,6 +1693,99 @@ impl App {
                 self.follow_focus(ui);
             });
         self.licenses(ui.ctx());
+    }
+
+    /// Basic or advanced: what the app shows and runs.
+    fn mode_choice(&mut self, ui: &mut Ui) {
+        ui.label(RichText::new("Modo do app").font(bold(16.0)));
+        ui.horizontal_wrapped(|ui| {
+            for (basic, name) in [(true, "Básico"), (false, "Avançado")] {
+                let chosen = self.settings.basic == basic;
+                if chip(ui, chosen, name).clicked() && !chosen {
+                    self.actions.push(Action::SetBasic(basic));
+                }
+            }
+        });
+        let text = if self.settings.basic {
+            "Só o essencial: tocar, biblioteca, fila, playlists e volume. O resto não aparece nem \
+             roda, e gasta menos memória e processador. Seus ajustes do modo avançado continuam \
+             guardados."
+        } else {
+            "Tudo liberado: equalizador, modo exclusivo, análises, letras, retrospectiva e as \
+             outras funções."
+        };
+        ui.add(Label::new(RichText::new(text).color(theme().muted)).wrap());
+    }
+
+    fn playback_choices(&mut self, ui: &mut Ui) {
+        ui.add_space(24.0);
+        ui.label(RichText::new("Reprodução").font(bold(16.0)));
+        let mut on = self.settings.autoplay;
+        if ui
+            .checkbox(&mut on, "Continuar com músicas parecidas")
+            .clicked()
+        {
+            self.actions.push(Action::SetAutoplay(on));
+        }
+        let text = "Quando a fila está acabando, o sixhz põe músicas na mesma vibe da última que \
+                    você escolheu.";
+        ui.add(Label::new(RichText::new(text).color(theme().muted)).wrap());
+        ui.add_space(8.0);
+        if secondary_button(ui, icon::EQUALIZER, "Abrir o equalizador").clicked() {
+            self.actions.push(Action::Go(View::Equalizer));
+        }
+    }
+
+    /// The most the volume may be on the output that plays, to protect the ears.
+    fn limit_choice(&mut self, ui: &mut Ui) {
+        let Some(id) = self.output_id().cloned() else {
+            return;
+        };
+        let name = self.devices.iter().find(|d| d.id == id);
+        let name = name.map_or("esta saída", |d| d.name.as_str());
+        ui.add_space(12.0);
+        ui.label(RichText::new(format!("Volume máximo: {name}")).font(bold(14.0)));
+        let now = self.settings.limits.get(&id).copied().unwrap_or(100);
+        ui.horizontal_wrapped(|ui| {
+            for percent in [100, 90, 80, 70, 60, 50, 40, 30] {
+                let text = match percent {
+                    100 => "Sem limite".to_string(),
+                    less => format!("{less}%"),
+                };
+                if chip(ui, now == percent, &text).clicked() && now != percent {
+                    self.actions.push(Action::SetLimit(id.clone(), percent));
+                }
+            }
+        });
+        let text = "Protege o ouvido: o volume do sixhz não passa disso nesta saída, nem pelo \
+                    celular. Cada saída guarda o seu limite. Não vale para as caixas na rede, nem \
+                    para o volume do Windows.";
+        ui.add(Label::new(RichText::new(text).color(theme().muted)).wrap());
+    }
+
+    /// What shapes the sound on its way out, for the advanced mode.
+    fn advanced_output(&mut self, ui: &mut Ui) {
+        ui.add_space(12.0);
+        let mut on = self.settings.exclusive;
+        if ui.checkbox(&mut on, "Modo exclusivo").clicked() {
+            let chosen = self.settings.device.clone();
+            self.actions.push(Action::SetOutput(chosen, on));
+        }
+        let text = "O áudio vai direto ao dispositivo, na resolução original de cada faixa. \
+                    Enquanto uma música toca, os outros programas ficam sem som nele. \
+                    Com o volume do sixhz em 100%, a reprodução é bit-perfect.";
+        ui.add(Label::new(RichText::new(text).color(theme().muted)).wrap());
+        self.rate_choice(ui);
+        ui.add_space(12.0);
+        let mut on = self.settings.meter;
+        if ui.checkbox(&mut on, "Mostrar medidor de nível").clicked() {
+            self.actions.push(Action::SetMeter(on));
+        }
+        let text = "Mostra ao lado do volume o nível do som que sai, em vermelho quando ele \
+                    passa do máximo.";
+        ui.add(Label::new(RichText::new(text).color(theme().muted)).wrap());
+        self.leveling_choice(ui);
+        crate::lyrics::settings(self, ui);
     }
 
     /// The rate exclusive mode plays at: each file's own, or always one.

@@ -7,9 +7,12 @@
 //! `app.sixhz.Bridge`. The keeper thread tells the session what plays and saves the queue and the
 //! listens, also while no screen of the app is drawn.
 
+use crate::client::PcFiles;
+use crate::codec::{self, Codec};
 use crate::outs::{self, Out};
 use crate::player::Player;
 use crate::queue::SavedQueue;
+use crate::sleep::Sleep;
 use crate::source::Sources;
 use eframe::egui::Context;
 use jni::objects::{Global, JClass, JIntArray, JObject, JString};
@@ -19,8 +22,8 @@ use jni::sys::{jboolean, jint, jlong};
 use jni::{Env, EnvUnowned, JValue, JavaVM, jni_sig, jni_str};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering::SeqCst};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 struct Java {
@@ -30,11 +33,23 @@ struct Java {
 
 static JAVA: OnceLock<Java> = OnceLock::new();
 static PLAYER: OnceLock<Arc<Player>> = OnceLock::new();
-static SCREEN: OnceLock<Context> = OnceLock::new();
+/// The screens of now; none while the app is out of the recent apps.
+static SCREEN: Mutex<Option<Context>> = Mutex::new(None);
+static FILES: OnceLock<(Sources, PcFiles)> = OnceLock::new();
+/// The sleep timer, which must not be forgotten with the screens.
+static SLEEP: Mutex<Sleep> = Mutex::new(Sleep::new());
+/// The keeper stopped the music for the sleep timer, and no screen knows yet.
+static STOPPED: AtomicBool = AtomicBool::new(false);
 /// Goes up with each answer to a permission, so that the app looks for the music again.
 static ANSWERS: AtomicU64 = AtomicU64::new(0);
 /// Goes up when an output of Android comes or goes.
 static OUTPUTS: AtomicU64 = AtomicU64::new(0);
+/// The outputs as they were after that many changes.
+static KNOWN: Mutex<Option<(u64, Vec<Out>)>> = Mutex::new(None);
+/// The most the volume of Android may be now, in percent, as Java was last told.
+static MOST: AtomicI32 = AtomicI32::new(100);
+/// What Android last said of the codec, and when.
+static CODEC: Mutex<Option<(Instant, Codec)>> = Mutex::new(None);
 static VISIBLE: AtomicBool = AtomicBool::new(true);
 /// Told at once when the app comes on screen or leaves it: no frame is drawn to notice.
 static ON_SHOWN: Mutex<Option<Shown>> = Mutex::new(None);
@@ -67,6 +82,8 @@ pub enum Permission {
     Music = 0,
     /// POST_NOTIFICATIONS, from Android 13.
     Notifications = 1,
+    /// BLUETOOTH_CONNECT, from Android 12.
+    Bluetooth = 2,
 }
 
 /// Called by `MainActivity` before anything else.
@@ -108,14 +125,17 @@ pub extern "system" fn Java_app_sixhz_Bridge_command<'caller>(
         SEEK => player.seek(at.max(0) as f64 / 1000.0),
         _ => {}
     }));
-    if let Some(ctx) = SCREEN.get() {
-        ctx.request_repaint();
-    }
+    repaint();
+}
+
+fn lock<T>(of: &Mutex<T>) -> MutexGuard<'_, T> {
+    of.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Draws the screen again, from any thread.
 pub fn repaint() {
-    if let Some(ctx) = SCREEN.get() {
+    let screen = lock(&SCREEN).clone();
+    if let Some(ctx) = screen {
         ctx.request_repaint();
     }
 }
@@ -127,9 +147,7 @@ pub extern "system" fn Java_app_sixhz_Bridge_answered<'caller>(
     _: JClass<'caller>,
 ) {
     ANSWERS.fetch_add(1, SeqCst);
-    if let Some(ctx) = SCREEN.get() {
-        ctx.request_repaint();
-    }
+    repaint();
 }
 
 /// An output of Android came or went.
@@ -269,7 +287,53 @@ pub fn routed() -> i32 {
 
 /// The output that the music goes to changed.
 pub fn rerouted() {
+    hold_volume();
     repaint();
+}
+
+/// Holds the volume of Android under the limit of the output that plays, and only while it plays.
+/// A DAC played to without Android has a volume of its own, limited in `usb.rs`.
+pub fn hold_volume() {
+    let playing = PLAYER.get().is_some_and(|p| p.is_playing());
+    let most = if playing {
+        let changes = output_changes();
+        let mut known = lock(&KNOWN);
+        if known.as_ref().is_none_or(|k| k.0 != changes) {
+            *known = Some((changes, outputs()));
+        }
+        let outs = known.as_ref().map_or(&[][..], |k| &k.1);
+        outs::real(outs, routed()).map_or(1.0, |out| crate::limits::of(&out.chosen()))
+    } else {
+        1.0
+    };
+    let percent = (most * 100.0).round() as i32;
+    if MOST.swap(percent, SeqCst) != percent {
+        let args = [JValue::Int(percent)];
+        tell(jni_str!("limit"), jni_sig!("(I)V"), &args);
+    }
+}
+
+/// The codec of the Bluetooth headphones, asked of Android once a second at most.
+pub fn codec() -> Codec {
+    let mut last = lock(&CODEC);
+    if let Some((at, codec)) = &*last
+        && at.elapsed() < Duration::from_secs(1)
+    {
+        return codec.clone();
+    }
+    let text = java(|env, class| {
+        let signature = jni_sig!("()Ljava/lang/String;");
+        let text = env.call_static_method(class, jni_str!("codec"), signature, &[]);
+        JString::cast_local(env, text?.l()?)?.try_to_string(env)
+    });
+    let codec = codec::read(&text);
+    *last = Some((Instant::now(), codec.clone()));
+    codec
+}
+
+/// Android asks the listener whether the app may be linked to the headphones.
+pub fn link_codec() {
+    tell(jni_str!("linkCodec"), jni_sig!("()V"), &[]);
 }
 
 /// Opens the document picker of Android. What is chosen comes through [`take_profile`].
@@ -315,15 +379,6 @@ pub fn home() {
     tell(jni_str!("home"), jni_sig!("()V"), &[]);
 }
 
-/// Ends the process, for an activity that Android made a second time: the screens can only start
-/// once in a process. The music pauses, and the queue was saved by the keeper.
-pub fn start_over() {
-    if let Some(player) = PLAYER.get() {
-        player.pause();
-    }
-    tell(jni_str!("startOver"), jni_sig!("()V"), &[]);
-}
-
 /// The sleep timer stops the music at `at`, or never.
 pub fn stop_at(at: Option<Instant>) {
     *STOP_AT.lock().unwrap_or_else(|e| e.into_inner()) = at;
@@ -352,9 +407,53 @@ impl Told {
     }
 }
 
+/// What goes on without the screens, for those that come later in the same process.
+pub struct Kept {
+    pub player: Arc<Player>,
+    pub sources: Sources,
+    pub pc_files: PcFiles,
+    pub sleep: Sleep,
+}
+
+/// None on the first screens of the process.
+pub fn kept(ctx: &Context) -> Option<Kept> {
+    let (sources, pc_files) = FILES.get()?.clone();
+    let player = PLAYER.get()?.clone();
+    *lock(&SCREEN) = Some(ctx.clone());
+    Some(Kept {
+        player,
+        sources,
+        pc_files,
+        sleep: *lock(&SLEEP),
+    })
+}
+
+/// The screens close, and leave the sleep timer to the next ones.
+pub fn leave(sleep: Sleep) {
+    *lock(&SLEEP) = sleep;
+}
+
+/// The activity was destroyed: nothing is drawn until the next one.
+pub fn screens_gone() {
+    *lock(&SCREEN) = None;
+    *lock(&ON_SHOWN) = None;
+}
+
+/// True once after the keeper stopped the music for the sleep timer.
+pub fn take_stopped() -> bool {
+    STOPPED.swap(false, SeqCst)
+}
+
 /// Starts the keeper thread, once. `saved` is the queue as it is on disk.
-pub fn keep(player: Arc<Player>, sources: Sources, dir: PathBuf, saved: SavedQueue, ctx: &Context) {
-    let _ = SCREEN.set(ctx.clone());
+pub fn keep(
+    player: Arc<Player>,
+    (sources, pc_files): (Sources, PcFiles),
+    dir: PathBuf,
+    saved: SavedQueue,
+    ctx: &Context,
+) {
+    *lock(&SCREEN) = Some(ctx.clone());
+    let _ = FILES.set((sources.clone(), pc_files));
     if PLAYER.set(player.clone()).is_err() {
         return;
     }
@@ -398,6 +497,7 @@ impl Keeper {
             self.sleep_timer();
             self.tell_session();
             crate::usb::keep();
+            hold_volume();
             let playing = self.player.is_playing();
             if playing != self.was_playing || self.saved_at.elapsed() > Duration::from_secs(15) {
                 self.was_playing = playing;
@@ -411,6 +511,7 @@ impl Keeper {
         if stop.is_some_and(|t| Instant::now() >= t) {
             *stop = None;
             self.player.pause();
+            STOPPED.store(true, SeqCst);
         }
     }
 

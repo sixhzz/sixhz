@@ -7,7 +7,6 @@ import android.graphics.Insets;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
-import android.os.Process;
 import android.view.View;
 import android.view.Window;
 import android.view.WindowInsets;
@@ -22,6 +21,7 @@ public final class Bridge {
     /** The permissions, as bridge.rs numbers them. */
     static final int MUSIC = 0;
     static final int NOTIFICATIONS = 1;
+    static final int BLUETOOTH = 2;
 
     /** The commands for the player, as bridge.rs numbers them. */
     static final int PLAY = 1;
@@ -64,6 +64,9 @@ public final class Bridge {
         }
         if (what == NOTIFICATIONS && Build.VERSION.SDK_INT >= 33) {
             return "android.permission.POST_NOTIFICATIONS";
+        }
+        if (what == BLUETOOTH && Build.VERSION.SDK_INT >= 31) {
+            return "android.permission.BLUETOOTH_CONNECT";
         }
         return null;
     }
@@ -129,6 +132,24 @@ public final class Bridge {
         return context == null ? 0 : Outputs.mixerRate(context);
     }
 
+    /** See Outputs.limit(). */
+    static void limit(int most) {
+        Context context = app;
+        if (context != null) {
+            Outputs.limit(context, MAIN, most);
+        }
+    }
+
+    /** See Codec.read(). */
+    static String codec() {
+        Context context = app;
+        return context == null ? "" : Codec.read(context);
+    }
+
+    static void linkCodec() {
+        Codec.link();
+    }
+
     static void chooseProfile() {
         MainActivity a = activity;
         if (a != null) {
@@ -145,6 +166,7 @@ public final class Bridge {
 
     static void watchOutputs(Context context) {
         Outputs.watch(context, MAIN);
+        Codec.start(context);
     }
 
     /** Dark icons on the bars for a light theme, light ones for a dark theme. */
@@ -193,17 +215,6 @@ public final class Bridge {
         if (a != null) {
             MAIN.post(() -> a.moveTaskToBack(true));
         }
-    }
-
-    /** For an activity Android made a second time: the screens can only start once a process. */
-    static void startOver() {
-        Activity a = activity;
-        MAIN.post(() -> {
-            if (a != null) {
-                a.finishAndRemoveTask();
-            }
-            Process.killProcess(Process.myPid());
-        });
     }
 
     /** What plays, for the notification and the lock screen. `cover` is null when unchanged. */

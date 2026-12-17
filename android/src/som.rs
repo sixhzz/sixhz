@@ -9,8 +9,9 @@ use crate::eq::{
     self, BANDS, COUNT, Equalizer, Kind, LIMIT, Mode, decibels, hertz, kind_name, side,
 };
 use crate::icons::{self, Icon};
+use crate::limits;
 use crate::loudness::Leveling;
-use crate::outs::{self, Rate};
+use crate::outs::{self, Chosen, Rate};
 use crate::pages::{keys, rows_from};
 use crate::touch::{self, TOUCH, chip, choice, heading, icon_button, note, pill, row};
 use crate::tuning::{self, Fader, Number, Plot, Typed};
@@ -33,6 +34,8 @@ pub struct Som {
     fader: Fader,
     /// What was wrong with the last profile.
     error: Option<String>,
+    /// The output whose limit is open, and its name.
+    limited: (Chosen, String),
 }
 
 impl App {
@@ -602,6 +605,14 @@ pub fn dac_volume(app: &mut App, ui: &mut Ui) {
             } else if response.clicked() {
                 new = Fader::tap(now, part(p.x));
             }
+            let most = limits::of(&app.chosen_output());
+            if new > most {
+                new = most;
+                app.notify(format!(
+                    "O volume máximo desta saída é {:.0}%.",
+                    most * 100.0
+                ));
+            }
         }
         if response.drag_stopped() {
             app.som.fader.release();
@@ -638,16 +649,73 @@ pub fn output(app: &mut App, ui: &mut Ui) {
                  do celular para trazer a música de volta.",
             );
         } else {
-            rates(app, ui);
+            limits_of_outputs(app, ui);
+            if !app.settings.basic {
+                rates(app, ui);
+            }
         }
         ui.add_space(24.0);
     });
 }
 
+/// The outputs that are there, each with the most its volume may be.
+fn limits_of_outputs(app: &mut App, ui: &mut Ui) {
+    heading(ui, "Volume máximo");
+    let dacs = app.out.dacs.iter().filter(|_| !app.settings.basic);
+    let all: Vec<(Chosen, String)> = (app.out.outs.iter())
+        .map(|o| (o.chosen(), o.label()))
+        .chain(dacs.map(|d| (Chosen::dac(&d.id), format!("{} (direto)", d.name))))
+        .collect();
+    for (output, name) in all {
+        let percent = app.settings.limits.get(&output.key());
+        let about = limits::label(percent.copied().unwrap_or(100));
+        let label = format!("Limite: {name}");
+        if choice(ui, Icon::Volume, &label, &about, false).clicked() {
+            app.som.limited = (output, name);
+            app.open(Sheet::Limit);
+        }
+    }
+    note(
+        ui,
+        "Protege o ouvido: enquanto o sixhz toca, o volume não passa do limite da saída, nem \
+         pelos botões do celular.",
+    );
+}
+
+/// The most the volume may be on one output.
+pub fn limit(app: &mut App, ui: &mut Ui) {
+    let (output, name) = app.som.limited.clone();
+    touch::title(ui, "Volume máximo");
+    note(ui, &name);
+    ui.add_space(8.0);
+    let now = app.settings.limits.get(&output.key()).copied();
+    let now = now.unwrap_or(100);
+    ui.horizontal_wrapped(|ui| {
+        for percent in limits::CHOICES {
+            if chip(ui, &limits::label(percent), percent == now).clicked() {
+                app.set_limit(&output, percent);
+            }
+        }
+    });
+    ui.add_space(8.0);
+    let text = if output.direct().is_some() {
+        "É o volume do sixhz neste DAC. O começo baixo com um DAC novo e a parada em 60% ao \
+         arrastar continuam valendo."
+    } else {
+        "É uma parte do volume de mídia do Android, que anda em degraus: o sixhz para no degrau \
+         logo abaixo. Vale só enquanto ele toca, e os outros apps não são limitados."
+    };
+    note(ui, text);
+}
+
 fn places(app: &mut App, ui: &mut Ui) {
-    let chosen = app.settings.output.clone();
+    let chosen = app.chosen_output();
     let real = outs::real(&app.out.outs, bridge::routed()).cloned();
-    for l in outs::lines(&app.out.outs, &app.out.dacs, &chosen) {
+    let dacs = match app.settings.basic {
+        true => &[][..],
+        false => &app.out.dacs,
+    };
+    for l in outs::lines(&app.out.outs, dacs, &chosen) {
         let here = !app.remote.on && outs::same(&l.chosen, &chosen);
         let icon = match l.chosen.kind.as_str() {
             "" => Icon::Phone,

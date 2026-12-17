@@ -416,7 +416,16 @@ pub struct Account {
 }
 
 impl Account {
+    /// As it was left, with the session from the vault of Windows.
     pub fn load() -> Account {
+        Account {
+            session: VAULT.load(),
+            ..Account::closed()
+        }
+    }
+
+    /// Nothing is read: the basic mode does not show it.
+    pub fn closed() -> Account {
         Account {
             tab: Tab::default(),
             favorites: None,
@@ -424,7 +433,7 @@ impl Account {
             app_id: String::new(),
             email: String::new(),
             password: String::new(),
-            session: VAULT.load(),
+            session: None,
             error: None,
             waiting: None,
             base: BASE.into(),

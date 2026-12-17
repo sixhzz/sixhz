@@ -24,7 +24,7 @@ pub enum Timer {
     Album,
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 pub struct Sleep {
     timer: Option<Timer>,
     /// [`Player::ended`] when the timer was set: the queue stopping shows as a change.
@@ -32,6 +32,14 @@ pub struct Sleep {
 }
 
 impl Sleep {
+    #[cfg(target_os = "android")]
+    pub const fn new() -> Sleep {
+        Sleep {
+            timer: None,
+            ended: 0,
+        }
+    }
+
     pub fn set(&mut self, timer: Timer, ended: u64) {
         (self.timer, self.ended) = (Some(timer), ended);
     }

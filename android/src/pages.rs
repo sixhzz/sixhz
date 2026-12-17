@@ -3,14 +3,15 @@
 
 use crate::app::{App, Field, Page, Section, Sheet, Shelf, Tab};
 use crate::bridge::{self, Permission};
+use crate::codec::Codec;
 use crate::crossfeed::Crossfeed;
+use crate::folders::Folders;
 use crate::icons::{self, Icon};
 use crate::library::{Library, Track};
 use crate::queue::Repeat;
 use crate::source::TrackId;
 use crate::touch::{
-    self, Start, TOUCH, card, chip, choice, heading, icon_button, note, pill, play_all,
-    round_button, row,
+    self, Start, TOUCH, card, choice, heading, icon_button, note, pill, play_all, round_button, row,
 };
 use crate::widgets::*;
 use eframe::egui::{self, Align2, Rect, RichText, Sense, Ui, UiBuilder, pos2, vec2};
@@ -109,6 +110,8 @@ pub fn page(app: &mut App, ui: &mut Ui) {
     match page {
         Page::Album(shelf, i) => album(app, ui, shelf, i),
         Page::Artist(shelf, i) => artist(app, ui, shelf, i),
+        Page::Folder(shelf, i) => folder(app, ui, shelf, i),
+        Page::List(list) => crate::lists_page::page(app, ui, list),
         Page::Notices => notices(ui),
     }
 }
@@ -138,6 +141,7 @@ fn home(app: &mut App, ui: &mut Ui) {
     ui.add_space(8.0);
     if !bridge::has(Permission::Music) {
         music_card(ui);
+        playlists_alone(app, ui);
         return;
     }
     if app.lib.tracks.is_empty() {
@@ -153,27 +157,46 @@ fn home(app: &mut App, ui: &mut Ui) {
             if pill(ui, "Procurar de novo", false).clicked() {
                 app.start_scan();
             }
+            playlists_alone(app, ui);
         }
         return;
     }
     shelf(app, ui, Shelf::Phone);
 }
 
-/// The albums, the artists or the tracks of a library.
+/// The playlists when the phone has no music of its own: theirs may come from the PC.
+fn playlists_alone(app: &mut App, ui: &mut Ui) {
+    if app.settings.pc.is_some() || !app.lists.playlists().is_empty() {
+        heading(ui, "Playlists");
+        crate::lists_page::section(app, ui);
+    }
+}
+
+const SECTIONS: [(Section, &str); 5] = [
+    (Section::Albums, "Álbuns"),
+    (Section::Artists, "Artistas"),
+    (Section::Tracks, "Faixas"),
+    (Section::Folders, "Pastas"),
+    (Section::Playlists, "Playlists"),
+];
+
+/// The albums, the artists, the tracks or the folders of a library, and the playlists, which have
+/// the music of both.
 fn shelf(app: &mut App, ui: &mut Ui, shelf: Shelf) {
     let at = shelf as usize;
-    ui.horizontal(|ui| {
-        for (section, name) in [
-            (Section::Albums, "Álbuns"),
-            (Section::Artists, "Artistas"),
-            (Section::Tracks, "Faixas"),
-        ] {
-            if chip(ui, name, app.sections[at] == section).clicked() {
-                app.sections[at] = section;
-            }
-        }
-    });
+    let sections = match shelf {
+        Shelf::Phone => &SECTIONS[..],
+        Shelf::Pc => &SECTIONS[..4],
+    };
+    let names: Vec<&str> = sections.iter().map(|s| s.1).collect();
+    let shown = sections.iter().position(|s| s.0 == app.sections[at]);
+    if let Some(i) = touch::parts(ui, &names, shown.unwrap_or(0)) {
+        app.sections[at] = sections[i].0;
+    }
     ui.add_space(2.0);
+    if app.sections[at] == Section::Playlists {
+        return crate::lists_page::section(app, ui);
+    }
     let lib = app.library(shelf).clone();
     if let Some(how) = play_all(ui, "Tocar tudo") {
         app.play_all(lib.tracks.clone(), how);
@@ -182,6 +205,11 @@ fn shelf(app: &mut App, ui: &mut Ui, shelf: Shelf) {
     match app.sections[at] {
         Section::Albums => album_grid(app, ui, shelf, &lib),
         Section::Artists => artist_list(app, ui, shelf, &lib),
+        Section::Playlists => {}
+        Section::Folders => {
+            let folders = app.folders(shelf);
+            folder_rows(app, ui, shelf, &folders, folders.top);
+        }
         Section::Tracks => {
             let salt = ("tracks", at);
             egui::ScrollArea::vertical()
@@ -192,7 +220,7 @@ fn shelf(app: &mut App, ui: &mut Ui, shelf: Shelf) {
                         let t = &lib.tracks[i];
                         let under = format!("{} · {}", t.artist, t.album);
                         let response = track_row(ui, t, &under, None);
-                        track_menu(app, &response, || vec![t.clone()]);
+                        track_menu(app, &response, None, || vec![t.clone()]);
                         if response.clicked() {
                             app.play(lib.tracks.clone(), i);
                         }
@@ -200,6 +228,61 @@ fn shelf(app: &mut App, ui: &mut Ui, shelf: Shelf) {
                 });
         }
     }
+}
+
+/// What is in a folder: the folders inside, then the files.
+fn folder_rows(app: &mut App, ui: &mut Ui, shelf: Shelf, folders: &Folders, at: usize) {
+    let Some(folder) = folders.get(at) else {
+        return;
+    };
+    let inside = folder.folders.len();
+    egui::ScrollArea::vertical()
+        .id_salt(("folder", shelf as usize, at))
+        .auto_shrink(false)
+        .show_rows(ui, ROW, inside + folder.tracks.len(), |ui, rows| {
+            for i in rows {
+                if let Some(&next) = folder.folders.get(i) {
+                    let Some(f) = folders.get(next) else {
+                        continue;
+                    };
+                    let about = count(f.count, "música", "músicas");
+                    let response = choice(ui, Icon::Folder, &f.name, &about, false);
+                    track_menu(app, &response, None, || folders.tracks(next));
+                    if response.clicked() {
+                        app.pages.push(Page::Folder(shelf, next));
+                    }
+                    continue;
+                }
+                let k = i - inside;
+                let t = &folder.tracks[k];
+                let response = track_row(ui, t, &t.artist, None);
+                track_menu(app, &response, None, || vec![t.clone()]);
+                if response.clicked() {
+                    app.play(folder.tracks.clone(), k);
+                }
+            }
+        });
+}
+
+fn folder(app: &mut App, ui: &mut Ui, shelf: Shelf, at: usize) {
+    let folders = app.folders(shelf);
+    let Some(folder) = folders.get(at) else {
+        app.pages.pop();
+        return;
+    };
+    touch::title(ui, &folder.name);
+    let tracks = count(folder.count, "música", "músicas");
+    let facts = match &*folder.place {
+        "" => tracks,
+        place => format!("{place} · {tracks}"),
+    };
+    note(ui, &facts);
+    ui.add_space(6.0);
+    if let Some(how) = play_all(ui, "Tocar tudo") {
+        app.play_all(folders.tracks(at), how);
+    }
+    ui.add_space(4.0);
+    folder_rows(app, ui, shelf, &folders, at);
 }
 
 fn album_grid(app: &mut App, ui: &mut Ui, shelf: Shelf, lib: &Arc<Library>) {
@@ -249,7 +332,7 @@ fn album_tile(app: &mut App, ui: &mut Ui, shelf: Shelf, lib: &Library, i: usize,
         body(13.5),
         theme().muted,
     );
-    track_menu(app, &response, || album.tracks.clone());
+    track_menu(app, &response, None, || album.tracks.clone());
     if response.clicked() {
         app.pages.push(Page::Album(shelf, i));
     }
@@ -268,7 +351,7 @@ fn artist_list(app: &mut App, ui: &mut Ui, shelf: Shelf, lib: &Arc<Library>) {
                 let text = Rect::from_min_max(pos2(picture.right() + 14.0, rect.top()), rect.max);
                 let albums = count(artist.albums.len(), "álbum", "álbuns");
                 touch::two_lines(ui, text, &artist.name, &albums, theme().text);
-                track_menu(app, &response, || artist.tracks(lib));
+                track_menu(app, &response, None, || artist.tracks(lib));
                 if response.clicked() {
                     app.pages.push(Page::Artist(shelf, i));
                 }
@@ -278,7 +361,12 @@ fn artist_list(app: &mut App, ui: &mut Ui, shelf: Shelf, lib: &Arc<Library>) {
 
 /// A track in a list, with its length at the right and, with `number`, its place on the album.
 /// Holding it opens what else can be done with it.
-fn track_row(ui: &mut Ui, track: &Arc<Track>, under: &str, number: Option<u32>) -> egui::Response {
+pub fn track_row(
+    ui: &mut Ui,
+    track: &Arc<Track>,
+    under: &str,
+    number: Option<u32>,
+) -> egui::Response {
     let (rect, response) = row(ui, ROW);
     let mut text = rect.shrink2(vec2(6.0, 0.0));
     if let Some(n) = number {
@@ -301,10 +389,27 @@ fn track_row(ui: &mut Ui, track: &Arc<Track>, under: &str, number: Option<u32>) 
     response
 }
 
-/// What can be done with a track, an album or an artist that is held.
-fn track_menu(app: &mut App, response: &egui::Response, tracks: impl Fn() -> Vec<Arc<Track>>) {
+/// What can be done with a track, an album, an artist or a folder that is held. In a playlist also
+/// what `out` says, which is then true.
+pub fn track_menu(
+    app: &mut App,
+    response: &egui::Response,
+    out: Option<(&str, &mut bool)>,
+    tracks: impl Fn() -> Vec<Arc<Track>>,
+) {
     response.context_menu(|ui| {
         ui.spacing_mut().button_padding = vec2(18.0, 14.0);
+        let only = match &tracks()[..] {
+            [only] => Some(only.clone()),
+            _ => None,
+        };
+        if let Some(track) = &only {
+            crate::lists_page::stars(app, ui, track);
+            ui.horizontal(|ui| {
+                ui.add_space(14.0);
+                note(ui, &crate::lists_page::heard(app.plays(track)));
+            });
+        }
         if ui.button("Tocar agora").clicked() {
             app.play_all(tracks(), Start::InOrder);
         }
@@ -313,6 +418,22 @@ fn track_menu(app: &mut App, response: &egui::Response, tracks: impl Fn() -> Vec
         }
         if ui.button("Adicionar à fila").clicked() {
             app.add(tracks(), false);
+        }
+        if ui.button("Adicionar a uma playlist").clicked() {
+            app.add_to_list(&tracks());
+        }
+        if let Some(track) = &only {
+            let heart = match app.is_favorite(track) {
+                true => "Tirar das favoritas",
+                false => "Favoritar",
+            };
+            // The page of the favourites says it itself.
+            if out.as_ref().is_none_or(|o| o.0 != heart) && ui.button(heart).clicked() {
+                app.toggle_favorite(track);
+            }
+        }
+        if let Some((text, gone)) = out {
+            *gone = ui.button(text).clicked();
         }
     });
 }
@@ -354,7 +475,7 @@ fn album(app: &mut App, ui: &mut Ui, shelf: Shelf, i: usize) {
             ui.add_space(8.0);
             for (k, t) in album.tracks.iter().enumerate() {
                 let response = track_row(ui, t, &t.artist, Some(t.number));
-                track_menu(app, &response, || vec![t.clone()]);
+                track_menu(app, &response, None, || vec![t.clone()]);
                 if response.clicked() {
                     app.play(album.tracks.clone(), k);
                 }
@@ -394,7 +515,7 @@ fn artist(app: &mut App, ui: &mut Ui, shelf: Shelf, i: usize) {
                 heading(ui, "Participações");
                 for (k, t) in artist.guest.iter().enumerate() {
                     let response = track_row(ui, t, &t.album, None);
-                    track_menu(app, &response, || vec![t.clone()]);
+                    track_menu(app, &response, None, || vec![t.clone()]);
                     if response.clicked() {
                         app.play(artist.guest.clone(), k);
                     }
@@ -486,7 +607,7 @@ fn found(app: &mut App, ui: &mut Ui, shelf: Shelf, lib: &Library, query: &str, n
     let more = tracks.len().saturating_sub(SHOWN);
     for (k, t) in tracks.iter().take(SHOWN).enumerate() {
         let response = track_row(ui, t, &t.artist, None);
-        track_menu(app, &response, || vec![t.clone()]);
+        track_menu(app, &response, None, || vec![t.clone()]);
         if response.clicked() {
             app.play(tracks.clone(), k);
         }
@@ -717,6 +838,7 @@ fn settings(app: &mut App, ui: &mut Ui) {
         .auto_shrink(false)
         .show(ui, |ui| {
             permissions(ui);
+            mode(app, ui);
             heading(ui, "Músicas do celular");
             let tracks = count(app.lib.tracks.len(), "música", "músicas");
             note(ui, &format!("{tracks} nas pastas Música e Download."));
@@ -726,6 +848,7 @@ fn settings(app: &mut App, ui: &mut Ui) {
             } else if pill(ui, "Procurar músicas de novo", false).clicked() {
                 app.start_scan();
             }
+            crate::lists_page::settings(app, ui);
             heading(ui, "Tema");
             ui.horizontal_wrapped(|ui| {
                 for shown in &crate::theme::THEMES {
@@ -741,11 +864,15 @@ fn settings(app: &mut App, ui: &mut Ui) {
             } else {
                 "Equalizador, crossfeed e volume igual"
             };
-            if choice(ui, Icon::Equalizer, "Som", state, false).clicked() {
+            let basic = app.settings.basic;
+            if !basic && choice(ui, Icon::Equalizer, "Som", state, false).clicked() {
                 app.open(Sheet::Sound);
             }
             let rate = app.settings.rate.label(app.out.mixer);
-            let state = format!("{} · taxa: {rate}", app.output_name());
+            let state = match basic {
+                true => format!("{} · volume máximo", app.output_name()),
+                false => format!("{} · volume máximo · taxa: {rate}", app.output_name()),
+            };
             if choice(ui, Icon::Speaker, "Saída", &state, false).clicked() {
                 app.open(Sheet::Output);
             }
@@ -764,6 +891,28 @@ fn settings(app: &mut App, ui: &mut Ui) {
             }
             ui.add_space(24.0);
         });
+}
+
+/// Basic or advanced: what the app shows and runs.
+fn mode(app: &mut App, ui: &mut Ui) {
+    heading(ui, "Modo do app");
+    ui.horizontal(|ui| {
+        for (basic, name) in [(true, "Básico"), (false, "Avançado")] {
+            if touch::chip(ui, name, app.settings.basic == basic).clicked() {
+                app.set_basic(ui.ctx(), basic);
+            }
+        }
+    });
+    note(
+        ui,
+        if app.settings.basic {
+            "Só o essencial: tocar, biblioteca, fila, playlists e volume. O resto não aparece nem \
+             roda, e gasta menos memória e bateria. Seus ajustes do modo avançado continuam \
+             guardados."
+        } else {
+            "Tudo liberado: equalizador, DAC direto, caminho do som, taxas e as outras funções."
+        },
+    );
 }
 
 /// What the app may not do yet, each with the reason it asks.
@@ -850,8 +999,17 @@ pub fn sheet(app: &mut App, ctx: &egui::Context, sheet: Sheet, insets: [f32; 4])
                     }
                     Sheet::Name => fixed(ui, &mut |ui| crate::som::name(app, ui)),
                     Sheet::Output => crate::som::output(app, ui),
+                    Sheet::Limit => fixed(ui, &mut |ui| crate::som::limit(app, ui)),
                     Sheet::Pc => fixed(ui, &mut |ui| crate::pc::player(app, ui)),
                     Sheet::PcQueue => crate::pc::queue(app, ui),
+                    Sheet::AddTo => crate::lists_page::add_to(app, ui),
+                    Sheet::ListName(of) => {
+                        fixed(ui, &mut |ui| crate::lists_page::name(app, ui, of));
+                    }
+                    Sheet::DeleteList(i) => {
+                        fixed(ui, &mut |ui| crate::lists_page::delete(app, ui, i));
+                    }
+                    Sheet::Rating => fixed(ui, &mut |ui| crate::lists_page::rating(app, ui)),
                 }
             });
         });
@@ -869,14 +1027,21 @@ fn big_player(app: &mut App, ui: &mut Ui) {
     let rest = if dac { 422.0 } else { 370.0 };
     cover_and_words(app, ui, &track.id, words, rest);
     let (rect, response) = row(ui, TOUCH);
+    crate::lists_page::marks(app, ui, rect, &track);
     let quality = short_quality(&track);
-    let shown = format!("{quality} · Caminho do som");
+    let basic = app.settings.basic;
+    let mut shown = format!("{quality} · Caminho do som");
+    if basic || text_width(ui, &shown, 14.0) + 2.0 * TOUCH + 30.0 > rect.width() {
+        shown = quality;
+    }
     let left = rect.center().x - text_width(ui, &shown, 14.0) / 2.0;
     let wave = pos2(left - 6.0, rect.center().y);
-    icons::paint(ui.painter(), wave, 18.0, Icon::Path, theme().muted);
-    let at = pos2(left + 10.0, rect.center().y);
+    if !basic {
+        icons::paint(ui.painter(), wave, 18.0, Icon::Path, theme().muted);
+    }
+    let at = pos2(if basic { left } else { left + 10.0 }, rect.center().y);
     (ui.painter()).text(at, Align2::LEFT_CENTER, shown, body(14.0), theme().muted);
-    if response.clicked() {
+    if response.clicked() && !basic {
         app.open(Sheet::Path);
     }
     let at = app.player.position();
@@ -904,10 +1069,10 @@ fn big_player(app: &mut App, ui: &mut Ui) {
     }
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 0.0;
-        output_button(app, ui, TOUCH * 3.0);
+        output_button(app, ui, TOUCH * if basic { 2.0 } else { 3.0 });
         let lit = |on| if on { theme().accent } else { theme().text };
         let tuned = lit(app.settings.equalizer.changes_sound());
-        if icon_button(ui, Icon::Equalizer, 22.0, tuned, "Som").clicked() {
+        if !basic && icon_button(ui, Icon::Equalizer, 22.0, tuned, "Som").clicked() {
             app.open(Sheet::Sound);
         }
         let moon = lit(app.sleep.timer().is_some());
@@ -1188,6 +1353,7 @@ fn path(app: &mut App, ui: &mut Ui) {
                 // Android's mixer gets the sound whole, and turns it down by itself.
                 let direct = app.player.path().is_some_and(|p| p.exclusive);
                 let volume = if direct { crate::usb::volume() } else { 1.0 };
+                let codec = wireless(app, ui);
                 let chain = crate::output::Chain {
                     source: crate::signal::source_text(t),
                     lossy: t.bits.is_none(),
@@ -1196,12 +1362,17 @@ fn path(app: &mut App, ui: &mut Ui) {
                     crossfeed: if mono { Crossfeed::Off } else { eq.crossfeed },
                     gain: f64::from(volume).powi(3),
                     cast: None,
+                    wireless: match &codec {
+                        Some(Codec::Is(codec)) => Some(codec.clone()),
+                        _ => None,
+                    },
                 };
                 let mut path = app.player.path();
                 if let Some(path) = path.as_mut().filter(|p| !p.exclusive) {
                     path.device = app.output_name();
                 }
                 crate::signal::signal_chain(ui, path.as_ref(), &chain);
+                ask_codec(ui, codec);
                 let readout = app.player.readout();
                 crate::meter::panel(ui, readout.read(), readout.clips(entry.uid));
             }
@@ -1239,6 +1410,49 @@ fn path(app: &mut App, ui: &mut Ui) {
             }
             ui.add_space(24.0);
         });
+}
+
+/// The codec, while the music goes to Bluetooth headphones. Looked at again each second: the
+/// headphones may change it by themselves, as when the signal is weak.
+fn wireless(app: &App, ui: &Ui) -> Option<Codec> {
+    let out = crate::outs::real(&app.out.outs, bridge::routed())?;
+    if out.kind != crate::outs::Kind::Bluetooth {
+        return None;
+    }
+    if out.low_energy {
+        return Some(Codec::Is("LC3 (LE Audio)".into()));
+    }
+    ui.ctx()
+        .request_repaint_after(std::time::Duration::from_secs(1));
+    Some(bridge::codec())
+}
+
+/// What stands between the listener and the name of the codec.
+fn ask_codec(ui: &mut Ui, codec: Option<Codec>) {
+    let (why, ask): (&str, Option<fn()>) = match codec {
+        Some(Codec::Ask) => (
+            "Para dizer o codec do Bluetooth (LDAC, aptX, AAC ou SBC), o sixhz precisa da \
+             permissão de aparelhos próximos.",
+            Some(|| bridge::ask(Permission::Bluetooth)),
+        ),
+        Some(Codec::Link) => (
+            "Este Android só diz o codec a um app associado ao fone. Ele vai perguntar uma vez, \
+             e isso não muda o som.",
+            Some(bridge::link_codec),
+        ),
+        Some(Codec::Untold) => (
+            "Este celular não diz qual codec o Bluetooth está usando.",
+            None,
+        ),
+        _ => return,
+    };
+    note(ui, why);
+    if let Some(ask) = ask
+        && pill(ui, "Ver o codec do Bluetooth", false).clicked()
+    {
+        ask();
+    }
+    ui.add_space(10.0);
 }
 
 fn sleep(app: &mut App, ui: &mut Ui) {

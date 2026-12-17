@@ -4,12 +4,14 @@
 //! While no screen is drawn, as with the screen off, the keeper thread of [`crate::bridge`] goes on
 //! saving the queue and telling the lock screen what plays.
 
-use crate::bridge::{self, Permission};
+use crate::bridge::{self, Kept, Permission};
 use crate::client::{self, Pc, PcFiles};
 use crate::covers::Covers;
 use crate::eq::Equalizer;
+use crate::folders::Folders;
 use crate::library::{self, Library, ScanEvent, Track};
 use crate::link::{self, Here, Listing};
+use crate::lists::{Listed, Lists};
 use crate::loudness::{Leveling, Levels};
 use crate::output::DeviceInfo;
 use crate::outs::{self, Chosen, Out, Rate};
@@ -51,6 +53,8 @@ pub enum Section {
     Albums,
     Artists,
     Tracks,
+    Playlists,
+    Folders,
 }
 
 /// A page opened over the first page of a tab.
@@ -58,7 +62,17 @@ pub enum Section {
 pub enum Page {
     Album(Shelf, usize),
     Artist(Shelf, usize),
+    /// One of [`Folders`].
+    Folder(Shelf, usize),
+    List(Listed),
     Notices,
+}
+
+impl Page {
+    /// Shows something of a library, by its place there.
+    fn is_of(self, shelf: Shelf) -> bool {
+        matches!(self, Page::Album(s, _) | Page::Artist(s, _) | Page::Folder(s, _) if s == shelf)
+    }
 }
 
 /// What covers the screen from below.
@@ -76,9 +90,18 @@ pub enum Sheet {
     Name,
     /// Where the sound goes, and at what rate.
     Output,
+    /// The most the volume may be on the output in [`Som::limited`].
+    Limit,
     /// The player of the PC, and its queue.
     Pc,
     PcQueue,
+    /// The playlist for the songs that were chosen.
+    AddTo,
+    /// The name of a new playlist, or another name for one.
+    ListName(Option<usize>),
+    DeleteList(usize),
+    /// The stars of what plays.
+    Rating,
 }
 
 /// Which field the keypad of the PC page types into.
@@ -146,6 +169,9 @@ pub struct App {
     pub som: Som,
     pub remote: Remote,
     pub sections: [Section; 2],
+    /// Of each library, made when they are first shown.
+    folders: [Arc<Folders>; 2],
+    pub lists: Lists,
     pub search: String,
     pub link: PcLink,
     /// Where the seek bar is being dragged to.
@@ -223,25 +249,58 @@ impl App {
         crate::theme::choose(&settings.theme);
         install_fonts(ctx);
         look(ctx);
-        crate::usb::start(store.dir());
-        let pc_files = PcFiles::default();
+        // The music may have gone on without screens: then these take up the player it plays on.
+        let kept = bridge::kept(ctx);
+        let fresh = kept.is_none();
+        let Kept {
+            player,
+            sources,
+            pc_files,
+            sleep,
+        } = kept.unwrap_or_else(|| {
+            usb::start(store.dir());
+            let pc_files = PcFiles::default();
+            let sources = Sources::new(vec![Box::new(LocalFiles), Box::new(pc_files.clone())]);
+            Kept {
+                player: Arc::new(Player::new(sources.clone())),
+                sources,
+                pc_files,
+                sleep: Sleep::default(),
+            }
+        });
         *pc_files.0.write().unwrap_or_else(|e| e.into_inner()) = settings.pc.clone();
-        let sources = Sources::new(vec![Box::new(LocalFiles), Box::new(pc_files.clone())]);
-        let player = Arc::new(Player::new(sources.clone()));
-        player.set_equalizer(settings.equalizer.clone());
+        crate::limits::set(&settings.limits);
+        if fresh {
+            if !settings.basic {
+                player.set_equalizer(settings.equalizer.clone());
+            }
+            player.readout().turn_off(settings.basic);
+        }
         let data = store.dir().to_path_buf();
         let (work, measures) = crate::analysis::start(ctx, sources.clone(), data.clone());
         let lib = Arc::new(Library::new(store.tracks()));
         let pc_lib = Arc::new(Library::new(store.pc_tracks()));
         let saved = store.queue();
-        player.restore(&saved, |id| {
-            lib.track(id).or_else(|| pc_lib.track(id)).cloned()
-        });
+        if fresh {
+            player.restore(&saved, |id| {
+                lib.track(id).or_else(|| pc_lib.track(id)).cloned()
+            });
+        }
         let held = player.entries().is_empty() && !saved.tracks.is_empty();
-        bridge::keep(player.clone(), sources.clone(), data, saved, ctx);
+        let files = (sources.clone(), pc_files.clone());
+        bridge::keep(player.clone(), files, data, saved, ctx);
+        let out = Outputs {
+            // Telling the player again would make it start over.
+            device: player.output().0,
+            rate: player.out_rate(),
+            ..Default::default()
+        };
+        let lists = Lists::open(store.dir(), ctx);
         let mut app = App {
+            lists,
+            folders: Default::default(),
             player,
-            sleep: Sleep::default(),
+            sleep,
             store,
             lib,
             pc_lib,
@@ -258,7 +317,7 @@ impl App {
             fresh: false,
             room: 0.0,
             front: None,
-            out: Outputs::default(),
+            out,
             som: Som::default(),
             remote: Remote::default(),
             sections: [Section::Albums; 2],
@@ -286,6 +345,15 @@ impl App {
         }
     }
 
+    pub fn folders(&mut self, shelf: Shelf) -> Arc<Folders> {
+        let lib = self.library(shelf).clone();
+        let folders = &mut self.folders[shelf as usize];
+        if !folders.is_of(&lib) {
+            *folders = Arc::new(Folders::new(lib));
+        }
+        folders.clone()
+    }
+
     pub fn scanning(&self) -> bool {
         self.scan.is_some()
     }
@@ -305,13 +373,12 @@ impl App {
     fn finish_scan(&mut self, tracks: Vec<Track>) {
         self.scan = None;
         if !self.lib.is_made_of(&tracks) {
+            let moved = library::relink(&self.lib.files(), &tracks);
             self.lib = Arc::new(Library::new(tracks));
+            self.follow_moved(&moved);
             self.covers.clear();
             self.library_unsaved = true;
-            self.pages
-                .retain(|p| !matches!(p, Page::Album(Shelf::Phone, _)));
-            self.pages
-                .retain(|p| !matches!(p, Page::Artist(Shelf::Phone, _)));
+            self.pages.retain(|p| !p.is_of(Shelf::Phone));
             self.follow_levels();
         }
         if self.held && !self.lib.tracks.is_empty() {
@@ -349,9 +416,12 @@ impl App {
     }
 
     pub fn set_equalizer(&mut self, equalizer: Equalizer) {
-        self.settings.equalizer = equalizer.clone();
-        self.player.set_equalizer(equalizer);
+        self.settings.equalizer = equalizer;
+        self.player.set_equalizer(self.equalizer());
         self.changed();
+        if self.settings.sync_sound {
+            self.lists.soon();
+        }
     }
 
     pub fn set_leveling(&mut self, leveling: Leveling) {
@@ -368,9 +438,85 @@ impl App {
         self.changed();
     }
 
+    /// The equalizer that acts: none in the basic mode.
+    pub fn equalizer(&self) -> Equalizer {
+        match self.settings.basic {
+            true => Equalizer::default(),
+            false => self.settings.equalizer.clone(),
+        }
+    }
+
+    /// How the loudness is evened out now: not at all in the basic mode.
+    fn leveling(&self) -> Leveling {
+        match self.settings.basic {
+            true => Leveling::Off,
+            false => self.settings.leveling,
+        }
+    }
+
+    /// Where the sound should go. The basic mode always plays through Android.
+    pub fn chosen_output(&self) -> Chosen {
+        let chosen = &self.settings.output;
+        match self.settings.basic && chosen.direct().is_some() {
+            true => Chosen::default(),
+            false => chosen.clone(),
+        }
+    }
+
+    /// Every setting stays as it is: the basic mode only does not use those of the advanced one.
+    pub fn set_basic(&mut self, ctx: &Context, basic: bool) {
+        if basic == self.settings.basic {
+            return;
+        }
+        // Android has a volume of its own, which may be much louder than that of the DAC.
+        if basic && usb::steers() && self.player.is_playing() {
+            self.player.pause();
+            self.notify("O som saiu do DAC direto. Confira o volume do celular antes de tocar.");
+        }
+        self.settings.basic = basic;
+        self.changed();
+        self.player.readout().turn_off(basic);
+        self.player.set_equalizer(self.equalizer());
+        if basic {
+            // What was measured is let go of, and the thread that measures ends.
+            if let Some(saved) = self.levels.save() {
+                let _ = self.store.save_loudness(&saved);
+            }
+            let sources = Sources::new(vec![Box::new(LocalFiles)]);
+            let dir = self.store.dir().to_path_buf();
+            let (work, measures) = crate::analysis::start(ctx, sources, dir);
+            self.levels = Levels::new((work, measures.loudness));
+        }
+        self.follow_levels();
+        self.levels_sent = u64::MAX;
+        self.apply_output();
+        if !basic {
+            usb::ask_for_chosen();
+        }
+    }
+
+    /// The most the volume of `output` may be, in percent, 100 for no limit. What plays now goes
+    /// on as loud as it is, or softer, also when a limit is taken away.
+    pub fn set_limit(&mut self, output: &Chosen, percent: u8) {
+        let heard = usb::volume();
+        if percent >= 100 {
+            self.settings.limits.remove(&output.key());
+        } else {
+            self.settings.limits.insert(output.key(), percent);
+        }
+        crate::limits::set(&self.settings.limits);
+        if usb::steers() {
+            usb::set_volume(heard);
+            // The number is on the screen already.
+            let _ = usb::take_note();
+        }
+        bridge::hold_volume();
+        self.changed();
+    }
+
     /// Measures loudness only for someone who wants it evened out.
     fn follow_levels(&mut self) {
-        if self.settings.leveling != Leveling::Off {
+        if self.leveling() != Leveling::Off {
             self.levels.follow(&self.lib);
         }
     }
@@ -380,11 +526,12 @@ impl App {
             return;
         }
         self.levels_sent = self.levels.version();
-        let table = match self.settings.leveling {
+        let leveling = self.leveling();
+        let table = match leveling {
             Leveling::Off => Default::default(),
             _ => Arc::new(self.levels.table(&self.lib)),
         };
-        self.player.set_leveling(self.settings.leveling, table);
+        self.player.set_leveling(leveling, table);
     }
 
     /// Plays `tracks` from `start` on, here or on the PC, wherever the music goes now.
@@ -425,7 +572,7 @@ impl App {
 
     /// Closes the sheet in front.
     pub fn close(&mut self) {
-        if self.sheets.pop() == Some(Sheet::Name) {
+        if let Some(Sheet::Name | Sheet::ListName(_)) = self.sheets.pop() {
             bridge::keyboard(false);
         }
     }
@@ -439,7 +586,7 @@ impl App {
         }
         self.out.seen = Some(now);
         let was_here = self.output_id().is_some();
-        let name = self.settings.output.label(&self.out.dacs);
+        let name = self.chosen_output().label(&self.out.dacs);
         self.out.outs = bridge::outputs();
         self.out.dacs = usb::list();
         self.out.mixer = bridge::mixer_rate();
@@ -451,15 +598,18 @@ impl App {
 
     /// What was chosen, as the player knows it: None while it is not there.
     fn output_id(&self) -> Option<Option<String>> {
-        let chosen = &self.settings.output;
+        let chosen = self.chosen_output();
         chosen.engine_id(&self.out.outs, &self.out.dacs)
     }
 
     /// Tells the player where to play and at what rate. While the chosen output is away the player
     /// keeps its old number: that is how it knows that it went, and pauses.
     fn apply_output(&mut self) {
-        let direct = self.settings.output.direct().is_some();
-        let rate = self.settings.rate.hertz(self.out.mixer, direct);
+        let direct = self.chosen_output().direct().is_some();
+        let rate = match self.settings.basic {
+            true => None,
+            false => self.settings.rate.hertz(self.out.mixer, direct),
+        };
         if rate != self.out.rate {
             self.out.rate = rate;
             self.player.set_out_rate(rate);
@@ -499,7 +649,7 @@ impl App {
         // Nothing is said of it while a DAC plays without Android.
         match outs::real(&self.out.outs, bridge::routed()) {
             Some(out) => out.label(),
-            None => self.settings.output.label(&self.out.dacs),
+            None => self.chosen_output().label(&self.out.dacs),
         }
     }
 
@@ -576,8 +726,7 @@ impl App {
         *self.pc_files.0.write().unwrap_or_else(|e| e.into_inner()) = None;
         self.pc_lib = Arc::new(Library::default());
         let _ = self.store.save_pc_tracks(&[]);
-        self.pages
-            .retain(|p| !matches!(p, Page::Album(Shelf::Pc, _) | Page::Artist(Shelf::Pc, _)));
+        self.pages.retain(|p| !p.is_of(Shelf::Pc));
         self.remote = Remote::default();
         self.sheets.clear();
         self.drop_pc_tracks();
@@ -669,8 +818,7 @@ impl App {
         }
         self.pc_lib = Arc::new(Library::new(tracks));
         self.covers.clear();
-        self.pages
-            .retain(|p| !matches!(p, Page::Album(Shelf::Pc, _) | Page::Artist(Shelf::Pc, _)));
+        self.pages.retain(|p| !p.is_of(Shelf::Pc));
         // The queue keeps the tracks it has; their files are still asked for by token.
         if let Err(e) = self.store.save_pc_tracks(&self.pc_lib.files()) {
             crate::log::write(&format!("could not keep the library of the PC: {e}"));
@@ -712,6 +860,7 @@ impl App {
         self.follow_outputs();
         self.follow_profile();
         self.tick_pc(ctx);
+        self.tick_lists(ctx);
         if self.link.finding.is_some() || self.link.pairing.is_some() || self.link.loading.is_some()
         {
             ctx.request_repaint_after(Duration::from_millis(150));
@@ -722,6 +871,10 @@ impl App {
         }
         if let Some(volume) = crate::usb::take_note() {
             self.notify(volume);
+        }
+        if bridge::take_stopped() {
+            self.sleep.cancel();
+            self.notify(crate::sleep::FIRED);
         }
         if let Some(text) = crate::sleep::tick(self, ctx) {
             self.notify(text);
@@ -874,8 +1027,13 @@ impl eframe::App for App {
         }
         self.toast(&ctx, bottom + crate::pages::TABS + crate::pages::NOW);
     }
+}
 
-    fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
+/// Android closes the screens without a word to eframe.
+impl Drop for App {
+    fn drop(&mut self) {
+        bridge::leave(self.sleep);
+        self.save_lists();
         if self.dirty.is_some() {
             self.save();
         }

@@ -63,6 +63,8 @@ pub struct Out {
     pub name: String,
     /// The rates Android says the device takes; empty when it does not say.
     pub rates: Vec<u32>,
+    /// Bluetooth LE Audio, which has a codec of its own.
+    pub low_energy: bool,
 }
 
 impl Out {
@@ -96,7 +98,7 @@ impl Out {
         format!("{PREFIX}{}", self.id)
     }
 
-    fn chosen(&self) -> Chosen {
+    pub fn chosen(&self) -> Chosen {
         Chosen {
             kind: self.kind.word().into(),
             name: self.name.clone(),
@@ -112,6 +114,7 @@ pub fn read(list: &str) -> Vec<Out> {
         let mut parts = line.splitn(4, '\t');
         let mut next = || parts.next().unwrap_or_default();
         let (id, kind, rates, name) = (next(), next(), next(), next());
+        let low_energy = matches!(kind, "26" | "27" | "30");
         let (Ok(id), Some(kind)) = (id.parse(), kind.parse().ok().and_then(Kind::of)) else {
             continue;
         };
@@ -122,6 +125,7 @@ pub fn read(list: &str) -> Vec<Out> {
             kind,
             name: name.trim().to_string(),
             rates,
+            low_energy,
         };
         let twin = |o: &Out| o.kind == kind && (kind.nameless() || o.name == out.name);
         if !all.iter().any(twin) {
@@ -146,6 +150,23 @@ pub struct Chosen {
 const DIRECT_KIND: &str = "direct";
 
 impl Chosen {
+    /// The DAC `id`, played to without Android.
+    pub fn dac(id: &str) -> Chosen {
+        Chosen {
+            kind: DIRECT_KIND.into(),
+            name: id.into(),
+        }
+    }
+
+    /// A name for what is remembered of this output, the same each time it is plugged in.
+    pub fn key(&self) -> String {
+        let nameless = [Kind::Speaker, Kind::Wired, Kind::Line];
+        match nameless.iter().any(|k| k.word() == self.kind) {
+            true => self.kind.clone(),
+            false => format!("{}:{}", self.kind, self.name),
+        }
+    }
+
     pub fn is_automatic(&self) -> bool {
         self.kind.is_empty()
     }
@@ -210,10 +231,7 @@ pub fn lines(outs: &[Out], dacs: &[DeviceInfo], chosen: &Chosen) -> Vec<Line> {
         about: o.about().into(),
     }));
     all.extend(dacs.iter().map(|d| Line {
-        chosen: Chosen {
-            kind: DIRECT_KIND.into(),
-            name: d.id.clone(),
-        },
+        chosen: Chosen::dac(&d.id),
         name: format!("{} (direto, sem o Android)", d.name),
         about: "DAC USB, com a taxa do arquivo".into(),
     }));

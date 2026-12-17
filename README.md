@@ -32,7 +32,9 @@ Player de música em alta resolução para Windows e Android, leve e escrito em 
 - Toca nas caixas Google Home, Nest e outras com Google Cast, pela rede.
 - Abre músicas pelo Explorador de Arquivos ou arrastadas para a janela.
 - Desfazer, reordenar a fila e as playlists arrastando, ordenar listas por coluna e atalhos de teclado (F1 mostra todos).
-- Cópia diária das playlists e favoritas, e músicas que mudam de pasta continuam nelas.
+- Cópia diária das playlists e favoritas, e músicas que mudam de pasta ou de nome continuam nelas.
+- Notas de 1 a 5 estrelas, e volume máximo para cada saída.
+- Modo básico, só com o essencial e mais leve, ou avançado, com tudo. Trocar de modo não apaga nenhum ajuste.
 - Organiza músicas novas em pastas de artista e álbum, com revisão antes, repetidas na Lixeira e Desfazer.
 - Discord: mostra no perfil “Ouvindo” com música, artista, capa e tempo restante. Vem desligado.
 
@@ -57,6 +59,9 @@ O sixhz para Android (Android 8 ou mais novo, processador de 64 bits ARM) toca a
 - Controle o que toca no PC: capa, volume, favorita e a fila dele. Para ver a fila e passar a música para o PC, o sixhz do PC precisa ser o 0.8.0 ou mais novo.
 - DAC USB direto: toca em DACs USB Audio Class 1 e 2 sem passar pelo mixer do Android, na taxa e nos bits do arquivo, só em estéreo e PCM. O volume é o do sixhz e começa baixo em cada DAC novo. Se o DAC não tiver a taxa do arquivo, o sixhz converte. É novo e foi testado até agora com um DAC simulado.
 - Nas outras saídas, o mixer do Android pode reamostrar o som. O caminho do som, no player, mostra isso.
+- Playlists, favoritas, notas, contagem de plays e tempo ouvido ficam iguais no celular e no PC, enquanto os dois estão abertos e conectados. O equalizador e os perfis de som também, se você ligar.
+- A biblioteca pode ser vista por pastas, e a música continua depois de fechar o app nos recentes.
+- Com fone Bluetooth, o caminho do som mostra o codec, nos celulares que o dizem aos apps.
 - "Som" tem o equalizador gráfico e o paramétrico, perfis do AutoEQ, balanço, crossfeed e volume igual. A taxa de saída pode ser automática, igual à do Android ou fixa.
 - Com a tela desligada a música continua, com os controles na notificação e na tela de bloqueio. Uma ligação ou outro app pausa a música, e tirar o fone também.
 - Para gerar o APK, sem Gradle: `android\build.ps1`. Precisa do JDK, do SDK e do NDK em `%USERPROFILE%\android-tools`, e da chave `sixhz.keystore`, a mesma em todas as versões. Gera `dist\sixhz-<versão>-android-arm64.apk`.
@@ -134,6 +139,7 @@ Ajustes, playlists, a fila, o índice da biblioteca e o que você ouviu (`listen
 | `covers.rs` | Capas |
 | `open.rs` | Músicas abertas pelo Explorador ou arrastadas |
 | `remote.rs`, `remote.html` | Controle pelo celular |
+| `sync.rs`, `sync_pc.rs` | Playlists, notas e o que foi ouvido, iguais no celular e no PC |
 | `link.rs`, `client.rs` | O que o app do Android e o PC dizem um ao outro, e o lado do celular |
 | `android/` | O app para Android: as telas, a saída AAudio, a ponte com o Java e o serviço que toca com a tela desligada |
 | `cast.rs`, `cast_media.rs` | Caixas Google Cast: busca na rede, controle e o servidor das músicas |

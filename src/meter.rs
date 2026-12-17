@@ -48,6 +48,7 @@ pub struct Readout {
     /// The queue entry whose clipped samples are counted, and the count.
     uid: AtomicU64,
     clips: AtomicU64,
+    off: AtomicBool,
 }
 
 impl Readout {
@@ -57,6 +58,14 @@ impl Readout {
             peak: [0, 1].map(|s| f(&self.peak[s])),
             rms: [0, 1].map(|s| f(&self.rms[s])),
             clipped: [0, 1].map(|s| self.clipped[s].load(Relaxed)),
+        }
+    }
+
+    /// Nothing is measured while nobody looks.
+    pub fn turn_off(&self, off: bool) {
+        self.off.store(off, Relaxed);
+        if off {
+            self.rest();
         }
     }
 
@@ -111,6 +120,8 @@ pub struct Probe {
     done: Option<Reading>,
     uid: Option<u64>,
     clips: u64,
+    /// Nobody looks at the meters: nothing is measured.
+    off: bool,
 }
 
 impl Default for Probe {
@@ -132,12 +143,16 @@ impl Probe {
             done: None,
             uid: None,
             clips: 0,
+            off: false,
         }
     }
 
     /// One sample, 1.0 at full scale, in the order of the frames.
     #[inline]
     pub fn add(&mut self, value: f32, clipped: bool) {
+        if self.off {
+            return;
+        }
         // Odd channels count as the right side, so that surround folds into two bars.
         let side = self.at & 1;
         self.peak[side] = self.peak[side].max(value.abs());
@@ -171,6 +186,7 @@ impl Probe {
 
     /// Clips are counted for the queue entry that is being measured.
     pub fn track(&mut self, uid: u64, readout: &Readout) {
+        self.off = readout.off.load(Relaxed);
         if self.uid != Some(uid) {
             self.publish(readout);
             self.uid = Some(uid);

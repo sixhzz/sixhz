@@ -3,52 +3,13 @@
 //!
 //! Plain Rust, without Android, so that the Windows tests build it too.
 
+pub use crate::eq::Preset;
 use crate::eq::{
     self, BANDS, COUNT, Equalizer, Filter, HERTZ, LIMIT, Mode, PREAMP, Parametric, Q, decimal,
     parse_decimal,
 };
 use eframe::egui::{Pos2, Rect, pos2};
-use serde::{Deserialize, Serialize};
 use std::path::Path;
-
-/// The bands or the filters under a name. The balance and the crossfeed belong to the listener and
-/// the headphone of the moment, not to the preset.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct Preset {
-    pub name: String,
-    pub mode: Mode,
-    pub bands: [f32; COUNT],
-    pub parametric: Parametric,
-}
-
-impl Preset {
-    fn of(name: &str, e: &Equalizer) -> Preset {
-        Preset {
-            name: name.to_string(),
-            mode: e.mode,
-            bands: e.bands,
-            parametric: e.parametric.clone(),
-        }
-    }
-
-    pub fn apply(&self, e: &mut Equalizer) {
-        (e.on, e.mode) = (true, self.mode);
-        match self.mode {
-            Mode::Graphic => e.bands = self.bands,
-            Mode::Parametric => e.parametric = self.parametric.clone(),
-        }
-    }
-
-    /// True while the equalizer is what this preset makes of it.
-    pub fn is(&self, e: &Equalizer) -> bool {
-        e.mode == self.mode
-            && match self.mode {
-                Mode::Graphic => e.bands == self.bands,
-                Mode::Parametric => e.parametric == self.parametric,
-            }
-    }
-}
 
 /// Keeps the equalizer under `name`, in place of one with the same name. False without a name.
 pub fn keep(presets: &mut Vec<Preset>, name: &str, e: &Equalizer) -> bool {

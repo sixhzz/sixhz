@@ -21,6 +21,8 @@ use crate::pages::note;
 use crate::qobuz::QobuzCovers;
 use crate::queue::{Entry, Repeat, SavedQueue};
 use crate::source::{LocalFiles, Sources, TrackId};
+use crate::sync::Ask;
+use crate::sync_pc::Reply;
 use crate::widgets::*;
 use eframe::egui::{self, Color32, Context, Rect, RichText, Sense, Ui, Vec2, pos2, vec2};
 use serde::{Deserialize, Serialize};
@@ -28,6 +30,7 @@ use std::collections::{HashMap, VecDeque};
 use std::hash::{BuildHasher, RandomState};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::SeqCst};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -207,6 +210,8 @@ enum Command {
     Listen(Page),
     /// The page of this tab gives the music back to this PC.
     Quiet(String),
+    /// The phone and this PC make their lists the same. The answer goes back to the connection.
+    Sync(Box<Ask>, Reply),
 }
 
 /// A browser that asked to play the music itself.
@@ -254,7 +259,7 @@ fn run(app: &mut App, command: Command) -> bool {
             };
             // As a search in the app: alone, so similar tracks follow, or with its album.
             match lib.album_of(&id) {
-                Some(i) if how == How::Play && !app.settings.autoplay => {
+                Some(i) if how == How::Play && (!app.settings.autoplay || app.settings.basic) => {
                     let tracks = &lib.albums[i].tracks;
                     let at = tracks.iter().position(|t| t.id == id).unwrap_or(0);
                     add(app, tracks.clone(), at, how);
@@ -275,6 +280,14 @@ fn run(app: &mut App, command: Command) -> bool {
             if playing_on(app, &tab) {
                 app.player.stop_cast();
             }
+        }
+        Command::Sync(ask, Reply(answer)) => {
+            let Some(server) = &app.remote.server else {
+                return false;
+            };
+            let key = *lock(&server.shared.key);
+            let token = |id: &TrackId| format!("{:016x}", lasting_token(&key, id));
+            let _ = answer.send(app.sync_with_phone(*ask, &token));
         }
     }
     false
@@ -462,6 +475,7 @@ fn publish(app: &App, shared: &Shared) {
     news.state = state;
     news.at = Some(Instant::now());
     news.lib = app.lib.clone();
+    news.folders.clone_from(&app.settings.folders);
     if moved {
         news.queue = entries.into();
     }
@@ -495,6 +509,8 @@ struct Published {
     /// When `state.position` was true.
     at: Option<Instant>,
     lib: Arc<Library>,
+    /// The music folders.
+    folders: Vec<PathBuf>,
     queue: Arc<[Entry]>,
     /// The cover of the current track, which is always known.
     cover: Option<(u64, TrackId)>,
@@ -611,12 +627,14 @@ struct Shared {
 #[derive(Default)]
 struct Catalog {
     lib: Arc<Library>,
+    /// The music folders of the settings.
+    folders: Vec<PathBuf>,
     key: Key,
     tracks: HashMap<u64, Arc<Track>>,
 }
 
 impl Catalog {
-    fn new(lib: Arc<Library>, key: Key) -> Catalog {
+    fn new(lib: Arc<Library>, folders: Vec<PathBuf>, key: Key) -> Catalog {
         let tracks = lib
             .tracks
             .iter()
@@ -624,14 +642,33 @@ impl Catalog {
         Catalog {
             tracks: tracks.collect(),
             lib,
+            folders,
             key,
         }
+    }
+
+    /// The folder of a track from its music folder on, which is named too. Nothing is said of where
+    /// the music folder is.
+    fn folder(&self, id: &TrackId) -> String {
+        let Some(place) = id.path().and_then(Path::parent) else {
+            return String::new();
+        };
+        let Some((root, inside)) = (self.folders.iter())
+            .filter_map(|root| Some((root, place.strip_prefix(root).ok()?)))
+            .max_by_key(|(root, _)| root.as_os_str().len())
+        else {
+            return String::new();
+        };
+        let parts = root.file_name().into_iter().chain(inside);
+        let parts: Vec<String> = parts.map(|p| p.to_string_lossy().into_owned()).collect();
+        parts.join("/")
     }
 
     /// The library with tokens in place of the paths.
     fn listing(&self) -> link::Listing {
         let named = |t: &Arc<Track>| Track {
             id: TrackId::new(format!("{:016x}", lasting_token(&self.key, &t.id))),
+            folder: self.folder(&t.id),
             ..(**t).clone()
         };
         link::Listing {
@@ -760,11 +797,14 @@ impl Shared {
 
     /// The library as the phone app knows it, by the tokens of [`Catalog`].
     fn catalog(&self) -> Arc<Catalog> {
-        let lib = lock(&self.news).lib.clone();
+        let (lib, folders) = {
+            let news = lock(&self.news);
+            (news.lib.clone(), news.folders.clone())
+        };
         let key = *lock(&self.key);
         let mut catalog = lock(&self.catalog);
-        if !Arc::ptr_eq(&catalog.lib, &lib) || catalog.key != key {
-            *catalog = Arc::new(Catalog::new(lib, key));
+        if !Arc::ptr_eq(&catalog.lib, &lib) || catalog.key != key || catalog.folders != folders {
+            *catalog = Arc::new(Catalog::new(lib, folders, key));
         }
         catalog.clone()
     }
@@ -1425,8 +1465,12 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<Option<(Head, usize)>, u16> {
         head.headers.push((name, value));
     }
     head.length = length.unwrap_or(0);
-    let queue = method == "POST" && target == link::QUEUE;
-    if head.length > if queue { MAX_QUEUE } else { MAX_BODY } {
+    let longest = match target {
+        link::QUEUE if method == "POST" => MAX_QUEUE,
+        link::SYNC if method == "POST" => link::MAX_SYNC,
+        _ => MAX_BODY,
+    };
+    if head.length > longest {
         return Err(413);
     }
     if head.headers.iter().filter(|h| h.0 == "host").count() != 1 {
@@ -2054,6 +2098,9 @@ fn command(head: &Head, name: &str, peer: IpAddr, shared: &Shared) -> Response {
         }
         return Response::json(&serde_json::json!({ "ok": true }));
     }
+    if name == "sync" {
+        return sync(head, shared);
+    }
     // Made by the page for itself; it names the device, never a file.
     let tab = (head.param("tab"))
         .filter(|t| (1..=32).contains(&t.len()) && t.bytes().all(|b| b.is_ascii_alphanumeric()));
@@ -2116,6 +2163,26 @@ fn command(head: &Head, name: &str, peer: IpAddr, shared: &Shared) -> Response {
         ctx.request_repaint();
     }
     Response::json(&serde_json::json!({ "ok": true }))
+}
+
+/// Hands the lists of the phone to the app and waits for what both have from now on.
+fn sync(head: &Head, shared: &Shared) -> Response {
+    let Ok(ask) = serde_json::from_slice::<Ask>(&head.body) else {
+        return Response::text(400, "Pedido inválido");
+    };
+    let (tx, rx) = mpsc::channel();
+    let command = Command::Sync(Box::new(ask), Reply(tx));
+    if shared.commands.send(command).is_err() {
+        return Response::text(503, "O sixhz está fechando");
+    }
+    if let Some(ctx) = &shared.ctx {
+        ctx.request_repaint();
+    }
+    // The phone sends it all again when this comes too late, and nothing counts twice.
+    match rx.recv_timeout(shared.limits.request) {
+        Ok(answer) => Response::json(&answer),
+        Err(_) => Response::text(503, "Ocupado"),
+    }
 }
 
 /// What the listener calls the device, from what its browser says it is, to follow "No" or "do".
@@ -2463,7 +2530,8 @@ fn ready(app: &mut App, ui: &mut Ui, address: String, devices: usize) {
     note(
         ui,
         "No sixhz para Android, abra “No PC” e digite o mesmo código para ouvir as músicas \
-         deste computador no celular.",
+         deste computador no celular. Com isto ligado, as playlists, as favoritas, as notas e o \
+         que você ouve ficam iguais nos dois sozinhos.",
     );
 }
 
@@ -3197,6 +3265,56 @@ mod tests {
             key: KEY.into(),
             name: String::new(),
         }
+    }
+
+    #[test]
+    fn the_phone_learns_the_folders_but_not_where_they_are() {
+        let (server, port, paths) = server_with_library("phone-folders");
+        let root = paths[0].parent().unwrap();
+        let folder = |of: Vec<PathBuf>| {
+            lock(&server.shared.news).folders = of;
+            phone(port).library().unwrap().tracks[0].folder.clone()
+        };
+        let name = root.file_name().unwrap().to_string_lossy().into_owned();
+        assert_eq!(folder(vec![root.to_path_buf()]), name);
+        let above = root.parent().unwrap();
+        let both = format!("{}/{name}", above.file_name().unwrap().to_string_lossy());
+        assert_eq!(folder(vec![above.to_path_buf()]), both);
+        assert_eq!(folder(vec![PathBuf::from("Z:/outra")]), "");
+    }
+
+    #[test]
+    fn the_lists_of_the_phone_reach_the_app_and_its_answer_comes_back() {
+        let limits = Limits {
+            request: Duration::from_secs(10),
+            ..LIMITS
+        };
+        let (server, port) = test_server(limits);
+        let stranger = format!(
+            "POST {} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Sixhz: 1\r\nContent-Length: 2\r\n\
+             Connection: close\r\n\r\n{{}}",
+            link::SYNC
+        );
+        assert_eq!(super::tests::ask(port, &stranger).0, 403);
+        let sent = Ask {
+            phone: "um".into(),
+            // Longer than any other request may be.
+            listens: vec![Default::default(); 2000],
+            ..Default::default()
+        };
+        let same = sent.clone();
+        let waiting = std::thread::spawn(move || phone(port).sync(&same));
+        let got = server.commands.recv_timeout(Duration::from_secs(10));
+        let Ok(Command::Sync(got, Reply(reply))) = got else {
+            panic!("{got:?}");
+        };
+        assert_eq!(*got, sent);
+        let answer = crate::sync::Answer {
+            book: 9,
+            ..Default::default()
+        };
+        reply.send(answer.clone()).unwrap();
+        assert_eq!(waiting.join().unwrap().unwrap(), answer);
     }
 
     #[test]

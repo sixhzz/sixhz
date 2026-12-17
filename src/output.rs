@@ -132,6 +132,8 @@ pub struct Chain {
     pub gain: f64,
     /// The speaker being cast to, which then plays the file itself.
     pub cast: Option<String>,
+    /// The codec of Bluetooth headphones, when it is known.
+    pub wireless: Option<String>,
 }
 
 impl Chain {
@@ -201,6 +203,10 @@ pub fn stages(path: Option<&SignalPath>, chain: &Chain) -> Vec<Stage> {
         Tone::Clean
     };
     all.push(stage("Saída", output, tone));
+    if let Some(codec) = &chain.wireless {
+        // All of them leave something out, the best ones very little.
+        all.push(stage("Bluetooth", codec.clone(), Tone::Changed));
+    }
     all
 }
 
@@ -279,6 +285,16 @@ pub fn list_devices() -> Vec<DeviceInfo> {
     })
     .join()
     .unwrap_or_default()
+}
+
+/// The output that Windows sends the sound to when none is chosen.
+#[cfg(windows)]
+pub fn default_device() -> Option<String> {
+    let ask = || {
+        let _ = wasapi::initialize_mta();
+        Windows.default_id()
+    };
+    std::thread::spawn(ask).join().ok()?
 }
 
 const LOST: &str = "O dispositivo de som foi desconectado. A música foi pausada.";
@@ -1260,6 +1276,8 @@ impl Engine {
             self.learned.clear();
         }
         self.used = Some(wanted.clone());
+        // Before the first sample goes out.
+        self.shared.plays_on(&wanted);
         self.devices.ready(&wanted);
         let chosen = self.shared.out_rate();
         let rates = rates(format.rate, chosen);
@@ -1894,6 +1912,7 @@ mod tests {
             crossfeed: Crossfeed::Off,
             gain: 1.0,
             cast: None,
+            wireless: None,
         }
     }
 
@@ -2033,6 +2052,21 @@ mod tests {
         let (all, said) = walk(Some(&path), &chain);
         assert_eq!(all[0], ("Fonte", Tone::Changed));
         assert_ne!(said, "Bit-perfect");
+    }
+
+    #[test]
+    fn the_codec_of_the_headphones_comes_last() {
+        let path = SignalPath {
+            exclusive: false,
+            ..exclusive_path(Some(16), 32)
+        };
+        let chain = Chain {
+            wireless: Some("LDAC · 96 kHz / 24 bits".into()),
+            ..plain_chain()
+        };
+        let (all, said) = walk(Some(&path), &chain);
+        assert_eq!(all.last(), Some(&("Bluetooth", Tone::Changed)));
+        assert_eq!(said, "O som é alterado em 2 etapas");
     }
 
     #[test]

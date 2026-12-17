@@ -3,8 +3,8 @@
 use crate::app::App;
 use crate::crossfeed::Crossfeed;
 use crate::eq::{
-    BANDS, COUNT, Equalizer, Filter, HERTZ, Kind, LIMIT, Mode, PREAMP, PRESETS, Parametric, Q,
-    decibels, decimal, hertz, kind_name, parse_decimal, profile_name, read_autoeq, side,
+    BANDS, COUNT, Equalizer, Filter, HERTZ, Kind, LIMIT, Mode, PREAMP, PRESETS, Parametric, Preset,
+    Q, decibels, decimal, hertz, kind_name, parse_decimal, profile_name, read_autoeq, side,
 };
 use crate::widgets::*;
 use eframe::egui::{
@@ -92,6 +92,7 @@ impl App {
         let mut e = self.settings.equalizer.clone();
         let error = self.profile.error.clone();
         let mut import = false;
+        let mut gone = None;
         ScrollArea::vertical()
             .id_salt("equalizer")
             .auto_shrink([false, false])
@@ -100,6 +101,10 @@ impl App {
                 ui.checkbox(&mut e.on, "Ligar o equalizador");
                 modes(ui, &mut e);
                 ui.add_space(6.0);
+                if !self.settings.presets.is_empty() {
+                    gone = saved(ui, &self.settings.presets, &mut e);
+                    ui.add_space(6.0);
+                }
                 let text = match e.mode {
                     Mode::Graphic => {
                         presets(ui, &mut e);
@@ -130,6 +135,10 @@ impl App {
         if import {
             self.profile.start();
         }
+        if let Some(i) = gone {
+            self.settings.presets.remove(i);
+            self.changed();
+        }
         if e != self.settings.equalizer {
             self.set_equalizer(e);
         }
@@ -151,6 +160,29 @@ fn modes(ui: &mut Ui, e: &mut Equalizer) {
             }
         }
     });
+}
+
+/// The ones with a name, which the phone also has. Gives the one to take out.
+fn saved(ui: &mut Ui, presets: &[Preset], e: &mut Equalizer) -> Option<usize> {
+    let mut gone = None;
+    ui.horizontal_wrapped(|ui| {
+        ui.label(RichText::new("Salvos").color(theme().muted));
+        for (i, preset) in presets.iter().enumerate() {
+            let chosen = e.on && preset.is(e);
+            let ink = if chosen { theme().text } else { theme().muted };
+            let text = RichText::new(&preset.name).font(bold(14.0)).color(ink);
+            let label = ui.selectable_label(chosen, text);
+            if label.clicked() {
+                preset.apply(e);
+            }
+            label.context_menu(|ui| {
+                if ui.button("Excluir").clicked() {
+                    gone = Some(i);
+                }
+            });
+        }
+    });
+    gone
 }
 
 fn presets(ui: &mut Ui, e: &mut Equalizer) {

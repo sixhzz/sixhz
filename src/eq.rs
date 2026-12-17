@@ -106,6 +106,45 @@ pub struct Equalizer {
     pub crossfeed: Crossfeed,
 }
 
+/// The bands or the filters under a name. The balance and the crossfeed belong to the listener and
+/// the headphone of the moment, not to the preset.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Preset {
+    pub name: String,
+    pub mode: Mode,
+    pub bands: [f32; COUNT],
+    pub parametric: Parametric,
+}
+
+impl Preset {
+    pub fn of(name: &str, e: &Equalizer) -> Preset {
+        Preset {
+            name: name.to_string(),
+            mode: e.mode,
+            bands: e.bands,
+            parametric: e.parametric.clone(),
+        }
+    }
+
+    pub fn apply(&self, e: &mut Equalizer) {
+        (e.on, e.mode) = (true, self.mode);
+        match self.mode {
+            Mode::Graphic => e.bands = self.bands,
+            Mode::Parametric => e.parametric = self.parametric.clone(),
+        }
+    }
+
+    /// True while the equalizer is what this preset makes of it.
+    pub fn is(&self, e: &Equalizer) -> bool {
+        e.mode == self.mode
+            && match self.mode {
+                Mode::Graphic => e.bands == self.bands,
+                Mode::Parametric => e.parametric == self.parametric,
+            }
+    }
+}
+
 /// What is really applied: always ten filters, some of them doing nothing.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Shape {

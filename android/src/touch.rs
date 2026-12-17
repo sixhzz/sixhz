@@ -147,6 +147,68 @@ pub fn chip(ui: &mut Ui, text: &str, chosen: bool) -> Response {
     named(response, text)
 }
 
+/// The parts of a page side by side across it, the one that shows underlined. Gives the one that
+/// was tapped.
+pub fn parts(ui: &mut Ui, names: &[&str], shown: usize) -> Option<usize> {
+    let font = |size: f32, i: usize| if i == shown { bold(size) } else { body(size) };
+    let whole = ui.available_width();
+    let measure = |ui: &Ui, size: f32| -> Vec<f32> {
+        (names.iter().enumerate())
+            .map(|(i, name)| {
+                let text = (*name).to_string();
+                let galley = (ui.painter()).layout_no_wrap(text, font(size, i), theme().text);
+                galley.size().x
+            })
+            .collect()
+    };
+    // Each is wide enough for the finger and its word; what is left over is shared.
+    let room = |widths: &[f32]| -> f32 { widths.iter().map(|w| (w + 6.0).max(TOUCH)).sum() };
+    let mut size = 16.0;
+    let mut widths = measure(ui, size);
+    while size > 12.0 && room(&widths) > whole {
+        size -= 0.5;
+        widths = measure(ui, size);
+    }
+    let spare = ((whole - room(&widths)) / names.len() as f32).clamp(0.0, 28.0);
+    let mut tapped = None;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        for (i, name) in names.iter().enumerate() {
+            let (rect, response) = ui.allocate_exact_size(
+                vec2((widths[i] + 6.0).max(TOUCH) + spare, TOUCH),
+                Sense::click(),
+            );
+            pressed(ui, &response, rect, 8.0);
+            let ink = if i == shown {
+                theme().text
+            } else {
+                theme().muted
+            };
+            (ui.painter()).text(
+                rect.center(),
+                Align2::CENTER_CENTER,
+                *name,
+                font(size, i),
+                ink,
+            );
+            if i == shown {
+                let under = Rect::from_center_size(
+                    rect.center_bottom() - vec2(0.0, 8.0),
+                    vec2(widths[i], 2.5),
+                );
+                ui.painter().rect_filled(under, 1.0, theme().accent);
+            }
+            response.widget_info(|| {
+                egui::WidgetInfo::selected(egui::Role::Tab, true, i == shown, *name)
+            });
+            if response.clicked() {
+                tapped = Some(i);
+            }
+        }
+    });
+    tapped
+}
+
 /// A row as wide as the page, to tap. Returns its place for what is drawn in it.
 pub fn row(ui: &mut Ui, height: f32) -> (Rect, Response) {
     let size = vec2(ui.available_width(), height.max(TOUCH));

@@ -1,8 +1,11 @@
 //! What the screens ask of Android, answered by the test.
 
+use crate::client::PcFiles;
+use crate::codec::{self, Codec};
 use crate::outs::{self, Out};
 use crate::player::Player;
 use crate::queue::SavedQueue;
+use crate::sleep::Sleep;
 use crate::source::Sources;
 use eframe::egui::Context;
 use std::path::PathBuf;
@@ -14,6 +17,7 @@ use std::time::Instant;
 pub enum Permission {
     Music,
     Notifications,
+    Bluetooth,
 }
 
 pub struct Profile {
@@ -30,6 +34,10 @@ pub static FONT: Mutex<f32> = Mutex::new(1.0);
 pub static PROFILE: Mutex<Option<Profile>> = Mutex::new(None);
 static OUTPUTS: Mutex<String> = Mutex::new(String::new());
 static CHANGES: AtomicU64 = AtomicU64::new(0);
+/// What `Codec.java` answers.
+pub static CODEC: Mutex<&str> = Mutex::new("");
+/// How many times Android was asked to link the app to the headphones.
+pub static LINKED: AtomicU64 = AtomicU64::new(0);
 
 /// The outputs of Android from now on, as `Outputs.java` lists them.
 pub fn plug(list: &str) {
@@ -79,6 +87,16 @@ pub fn routed() -> i32 {
     ROUTED.load(SeqCst)
 }
 
+pub fn hold_volume() {}
+
+pub fn codec() -> Codec {
+    codec::read(&CODEC.lock().unwrap())
+}
+
+pub fn link_codec() {
+    LINKED.fetch_add(1, SeqCst);
+}
+
 pub fn choose_profile() {}
 
 pub fn paste_profile() {}
@@ -95,4 +113,24 @@ pub fn home() {}
 
 pub fn stop_at(_: Option<Instant>) {}
 
-pub fn keep(_: Arc<Player>, _: Sources, _: PathBuf, _: SavedQueue, _: &Context) {}
+pub struct Kept {
+    pub player: Arc<Player>,
+    pub sources: Sources,
+    pub pc_files: PcFiles,
+    pub sleep: Sleep,
+}
+
+/// What the next screens take up, when a test says that the app was closed and opened again.
+pub static KEPT: Mutex<Option<Kept>> = Mutex::new(None);
+
+pub fn kept(_: &Context) -> Option<Kept> {
+    KEPT.lock().unwrap().take()
+}
+
+pub fn leave(_: Sleep) {}
+
+pub fn take_stopped() -> bool {
+    false
+}
+
+pub fn keep(_: Arc<Player>, _: (Sources, PcFiles), _: PathBuf, _: SavedQueue, _: &Context) {}

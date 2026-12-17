@@ -383,13 +383,18 @@ public class PlaybackService extends Service {
         stopSelf();
     }
 
-    /** Swiped away from the recent apps: the app closes, after the queue was saved. */
+    /**
+     * Swiped away from the recent apps. What plays goes on, with its controls in the notification,
+     * also after a call that interrupted it. Paused, the app closes, after the queue was saved.
+     */
     @Override
     public void onTaskRemoved(Intent intent) {
-        Bridge.command(Bridge.PAUSE, 0);
         main.postDelayed(() -> {
-            end();
-            Process.killProcess(Process.myPid());
+            boolean wanted = resume || (now != null && now.playing);
+            if (!wanted && Bridge.activity == null) {
+                end();
+                Process.killProcess(Process.myPid());
+            }
         }, 1500);
     }
 

@@ -1,7 +1,8 @@
 //! sixhz for Android. The player, the decoders, the equalizer, the library and the look are the
 //! Windows app's own files, compiled here from `../src`; this crate adds the phone's screens, its
 //! sound output (AAudio, in `aaudio.rs`, or straight to a USB DAC, in `usb.rs`), the client of the
-//! PC's library and the bridge to the Java part, which keeps the music going with the screen off.
+//! PC's library and the bridge to the Java part, which keeps the music going with the screen off
+//! and after the app was swiped out of the recent apps.
 //!
 //! The modules are public so that what the phone does not use of the shared files is not taken for
 //! dead code.
@@ -13,6 +14,7 @@ pub mod bridge;
 pub mod cast;
 #[path = "../../src/client.rs"]
 pub mod client;
+pub mod codec;
 #[path = "../../src/covers.rs"]
 pub mod covers;
 #[path = "../../src/crossfeed.rs"]
@@ -25,13 +27,17 @@ pub mod dr;
 pub mod eq;
 #[path = "../../src/files.rs"]
 pub mod files;
+pub mod folders;
 pub mod icons;
 #[path = "../../src/library.rs"]
 pub mod library;
+pub mod limits;
 #[path = "../../src/link.rs"]
 pub mod link;
 #[path = "../../src/listens.rs"]
 pub mod listens;
+pub mod lists;
+pub mod lists_page;
 #[path = "../../src/log.rs"]
 pub mod log;
 #[path = "../../src/loudness.rs"]
@@ -59,6 +65,8 @@ pub mod sound;
 #[path = "../../src/source.rs"]
 pub mod source;
 pub mod store;
+#[path = "../../src/sync.rs"]
+pub mod sync;
 #[path = "../../src/theme.rs"]
 pub mod theme;
 pub mod touch;
@@ -68,33 +76,82 @@ pub mod usb;
 pub mod widgets;
 
 use android_activity::AndroidApp;
-use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use eframe::{EframeWinitApplication, UserEvent};
+use std::path::PathBuf;
+use std::sync::Once;
+use winit::application::ApplicationHandler;
+use winit::event::{DeviceEvent, DeviceId, StartCause, WindowEvent};
+use winit::event_loop::{ActiveEventLoop, EventLoop};
+use winit::platform::android::EventLoopBuilderExtAndroid;
+use winit::window::WindowId;
 
-/// Called by android-activity on a thread of its own, each time the activity is made.
+/// Called by android-activity on a thread of its own, each time the activity is made, and left when
+/// it is destroyed. The player and its keeper in `bridge.rs` go on from one to the next: the music
+/// does not stop when the app leaves the recent apps.
 #[unsafe(no_mangle)]
 fn android_main(android: AndroidApp) {
-    // The window system can start only once in a process. An activity made again while the music
-    // went on, which Android rarely does, asks for a fresh start instead.
-    static STARTED: AtomicBool = AtomicBool::new(false);
-    if STARTED.swap(true, SeqCst) {
-        bridge::start_over();
-        return;
-    }
+    static LOG: Once = Once::new();
     let dir = android
         .internal_data_path()
         .unwrap_or_else(|| "/data/local/tmp/sixhz".into());
-    log::start(dir.clone());
+    LOG.call_once(|| log::start(dir.clone()));
+    if let Err(e) = screens(android, dir) {
+        log::write(&format!("could not open the window: {e}"));
+    }
+    bridge::screens_gone();
+}
+
+fn screens(android: AndroidApp, dir: PathBuf) -> Result<(), winit::error::EventLoopError> {
+    let events = EventLoop::<UserEvent>::with_user_event()
+        .with_android_app(android)
+        .build()?;
     let options = eframe::NativeOptions {
-        android_app: Some(android),
         renderer: eframe::Renderer::Glow,
         ..Default::default()
     };
-    let result = eframe::run_native(
+    let app = eframe::create_native(
         "sixhz",
         options,
         Box::new(|cc| Ok(Box::new(app::App::new(cc, dir)))),
+        &events,
     );
-    if let Err(e) = result {
-        log::write(&format!("could not open the window: {e}"));
+    events.run_app(&mut Screens(app))
+}
+
+/// eframe, except for what it does at the end: it asks for the window, which Android has already
+/// taken away by then. [`app::App`] saves what it must when it is dropped.
+struct Screens<'a>(EframeWinitApplication<'a>);
+
+impl ApplicationHandler<UserEvent> for Screens<'_> {
+    fn new_events(&mut self, events: &ActiveEventLoop, cause: StartCause) {
+        self.0.new_events(events, cause);
+    }
+
+    fn resumed(&mut self, events: &ActiveEventLoop) {
+        self.0.resumed(events);
+    }
+
+    fn user_event(&mut self, events: &ActiveEventLoop, event: UserEvent) {
+        self.0.user_event(events, event);
+    }
+
+    fn window_event(&mut self, events: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        self.0.window_event(events, id, event);
+    }
+
+    fn device_event(&mut self, events: &ActiveEventLoop, id: DeviceId, event: DeviceEvent) {
+        self.0.device_event(events, id, event);
+    }
+
+    fn about_to_wait(&mut self, events: &ActiveEventLoop) {
+        self.0.about_to_wait(events);
+    }
+
+    fn suspended(&mut self, events: &ActiveEventLoop) {
+        self.0.suspended(events);
+    }
+
+    fn memory_warning(&mut self, events: &ActiveEventLoop) {
+        self.0.memory_warning(events);
     }
 }

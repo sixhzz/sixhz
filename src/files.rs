@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 pub const SOUNDS_FILE: &str = "sounds.json";
 pub const DYNAMICS_FILE: &str = "dr.json";
 pub const LOUDNESS_FILE: &str = "loudness.json";
-const LISTENS_FILE: &str = "listens.jsonl";
+pub const LISTENS_FILE: &str = "listens.jsonl";
 
 /// Where a damaged file goes, next to earlier ones, so that nothing is ever lost.
 pub fn aside(dir: &Path, name: &str) -> Option<PathBuf> {
@@ -55,21 +55,43 @@ pub fn replace(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 
 /// One line per listen, so adding one never rewrites years of them. Damaged lines are skipped.
 pub fn listens(dir: &Path) -> Vec<Listen> {
-    std::fs::read(dir.join(LISTENS_FILE))
-        .unwrap_or_default()
-        .split(|&b| b == b'\n')
-        .filter_map(|line| serde_json::from_slice(line).ok())
-        .collect()
+    listens_after(dir, LISTENS_FILE, 0, usize::MAX).0
+}
+
+/// At most `most` of the listens in the file `name` after its first `from` bytes, and the bytes
+/// read so far. A line that is still being written is left for the next time.
+pub fn listens_after(dir: &Path, name: &str, from: u64, most: usize) -> (Vec<Listen>, u64) {
+    let mut bytes = Vec::new();
+    let read = File::open(dir.join(name)).and_then(|mut file| {
+        file.seek(SeekFrom::Start(from))?;
+        file.read_to_end(&mut bytes)
+    });
+    if read.is_err() {
+        return (Vec::new(), from);
+    }
+    let (mut listens, mut end) = (Vec::new(), from);
+    for line in bytes.split_inclusive(|&b| b == b'\n') {
+        if listens.len() == most || (from > 0 && !line.ends_with(b"\n")) {
+            break;
+        }
+        end += line.len() as u64;
+        listens.extend(serde_json::from_slice::<Listen>(line).ok());
+    }
+    (listens, end)
 }
 
 pub fn add_listens(dir: &Path, listens: &[Listen]) -> anyhow::Result<()> {
+    add_listens_to(dir, LISTENS_FILE, listens)
+}
+
+pub fn add_listens_to(dir: &Path, name: &str, listens: &[Listen]) -> anyhow::Result<()> {
     std::fs::create_dir_all(dir)?;
     let mut file = OpenOptions::new()
         .create(true)
         .truncate(false)
         .read(true)
         .write(true)
-        .open(dir.join(LISTENS_FILE))?;
+        .open(dir.join(name))?;
     let mut text = Vec::new();
     // A line cut short, by the PC turning off, must not swallow the next one.
     let mut last = *b"\n";

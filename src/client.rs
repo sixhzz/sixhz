@@ -12,6 +12,7 @@ use crate::library::Track;
 use crate::link::{self, Here, Listing, Queued};
 use crate::queue::{Repeat, SavedQueue};
 use crate::source::{Media, MusicSource, TrackId};
+use crate::sync;
 use anyhow::{Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -189,6 +190,24 @@ impl Pc {
         }
         answer.skip();
         Ok(())
+    }
+
+    /// Makes the lists of both the same. See [`crate::sync`].
+    pub fn sync(&self, ask: &sync::Ask) -> Result<sync::Answer> {
+        let body = serde_json::to_vec(ask)?;
+        let request = Request {
+            method: "POST",
+            key: Some(&self.key),
+            extra: "Content-Type: application/json\r\n",
+            body: &body,
+            ..Request::get(link::SYNC)
+        };
+        let mut answer = request.send(self.socket()?)?;
+        if answer.status == 404 {
+            bail!(OLD_PC);
+        }
+        answer.expect(200)?;
+        Ok(serde_json::from_slice(&answer.body()?)?)
     }
 
     /// The whole library, each track named by its token.

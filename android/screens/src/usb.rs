@@ -57,7 +57,10 @@ pub fn volume() -> f32 {
 }
 
 pub fn set_volume(volume: f32) {
-    *VOLUME.lock().unwrap() = volume;
+    let most = list()
+        .first()
+        .map_or(1.0, |d| crate::limits::of(&crate::outs::Chosen::dac(&d.id)));
+    *VOLUME.lock().unwrap() = volume.min(most);
 }
 
 pub fn take_note() -> Option<String> {

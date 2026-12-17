@@ -40,6 +40,10 @@ pub enum Icon {
     Folder,
     Paste,
     Erase,
+    /// To drag a row by.
+    Grip,
+    Star,
+    StarFull,
 }
 
 /// Draws `icon` in a square of `size` around `center`.
@@ -271,6 +275,27 @@ pub fn paint(painter: &Painter, center: Pos2, size: f32, icon: Icon, color: Colo
             // Each half is convex on its own.
             filled((0..=18).map(|i| p_heart(&p, i)).collect());
             filled((18..=36).map(|i| p_heart(&p, i)).collect());
+        }
+        Icon::Grip => {
+            for y in [-0.4, 0.0, 0.4] {
+                segment(p(-0.7, y), p(0.7, y));
+            }
+        }
+        Icon::Star | Icon::StarFull => {
+            // From the top, a tip and then the notch after it.
+            let at = |i: usize| {
+                let a = (i as f32 * 36.0 - 90.0).to_radians();
+                let r = if i.is_multiple_of(2) { 0.95 } else { 0.42 };
+                p(r * a.cos(), 0.06 + r * a.sin())
+            };
+            if icon == Icon::Star {
+                painter.add(Shape::closed_line((0..10).map(at).collect(), line));
+            } else {
+                for i in (0..10).step_by(2) {
+                    filled(vec![at((i + 9) % 10), at(i), at(i + 1)]);
+                }
+                filled((1..10).step_by(2).map(at).collect());
+            }
         }
         Icon::Refresh => {
             let points = (0..=24)

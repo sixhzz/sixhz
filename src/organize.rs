@@ -771,7 +771,8 @@ const IN_BIN: &str = "As repetidas continuam na Lixeira: para trazê-las de volt
 pub fn tick(app: &mut App, ctx: &Context) {
     let scanning = app.scanning();
     let ended = std::mem::replace(&mut app.organizer.was_scanning, scanning) && !scanning;
-    if ended && app.settings.organize_alone && !app.organizer.busy() && has_new_loose(app) {
+    let wanted = app.settings.organize_alone && !app.settings.basic;
+    if ended && wanted && !app.organizer.busy() && has_new_loose(app) {
         plan_now(app, ctx, true);
     }
     let Some(rx) = &app.organizer.job else {

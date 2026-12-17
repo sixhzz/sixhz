@@ -678,6 +678,7 @@ fn plain(source: &str) -> Chain {
         crossfeed: Crossfeed::Off,
         gain: 1.0,
         cast: None,
+        wireless: None,
     }
 }
 

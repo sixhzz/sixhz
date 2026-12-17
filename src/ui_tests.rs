@@ -2143,3 +2143,43 @@ fn the_mark_in_three_themes() {
     }
     crate::theme::choose("sixhz");
 }
+
+#[test]
+#[ignore = "needs a sound device and SIXHZ_DEMO"]
+fn the_basic_mode_shows_the_essential_and_keeps_every_setting() {
+    let mut h = open("mode", false);
+    let state = h.state_mut();
+    let mut equalizer = state.settings.equalizer.clone();
+    (equalizer.on, equalizer.bands[0]) = (true, 4.0);
+    state.set_equalizer(equalizer.clone());
+    state.settings.leveling = Leveling::Track;
+    state.settings.meter = true;
+    open_settings(&mut h);
+    click(&mut h, "Básico");
+    shot(&mut h, "80-basic-settings");
+    assert!(h.state().settings.basic);
+    assert_eq!(h.state().sounds.missing(), 0, "still measuring");
+    for gone in [
+        "Mesma vibe",
+        "Retrospectiva",
+        "Conta Qobuz",
+        "Modo exclusivo",
+    ] {
+        assert!(h.query_by_label(gone).is_none(), "{gone}");
+    }
+    click(&mut h, "Álbuns");
+    let title = h.state().lib.albums[0].title.clone();
+    click(&mut h, &format!("Abrir {title}"));
+    click(&mut h, "Aleatório");
+    wait(&mut h, "playback", |a| a.player.position() > 0.5);
+    assert!(h.query_by_label("Equalizador").is_none());
+    assert!(h.query_by_label("Letra").is_none());
+    shot(&mut h, "81-basic-playing");
+    h.state().player.pause();
+    click(&mut h, "Ajustes");
+    click(&mut h, "Avançado");
+    assert!(h.state().settings.equalizer == equalizer);
+    assert!(h.state().settings.leveling == Leveling::Track && h.state().settings.meter);
+    assert!(h.query_by_label("Mesma vibe").is_some());
+    measured(&mut h);
+}

@@ -9,11 +9,14 @@ use sixhz_screens::client::Pc;
 use sixhz_screens::eq::{Equalizer, Filter, Kind, Mode, Parametric};
 use sixhz_screens::library::Track;
 use sixhz_screens::link;
+use sixhz_screens::lists::Listed;
+use sixhz_screens::loudness::Leveling;
 use sixhz_screens::output::DeviceInfo;
-use sixhz_screens::outs::Rate;
+use sixhz_screens::outs::{Chosen, Rate};
 use sixhz_screens::queue::SavedQueue;
 use sixhz_screens::source::TrackId;
 use sixhz_screens::store::{self, Settings};
+use sixhz_screens::sync;
 use sixhz_screens::tuning::Number;
 use sixhz_screens::usb;
 use std::io::{Read, Write};
@@ -101,6 +104,7 @@ fn open(name: &str, size: [f32; 2], tracks: usize, settings: Settings) -> Phone 
     *bridge::INSETS.lock().unwrap() = [0, 56, 0, 48];
     bridge::plug(OUTPUTS);
     usb::plug(Vec::new(), false);
+    usb::set_volume(0.2);
     let dir = std::env::temp_dir().join(format!("sixhz-screens-{name}"));
     let _ = std::fs::remove_dir_all(&dir);
     let own = own_tracks(tracks);
@@ -490,6 +494,8 @@ struct FakePc {
     address: String,
     asked: Arc<Mutex<Vec<String>>>,
     queue: Arc<Mutex<link::Queue>>,
+    /// Its favourites, playlists and stars.
+    lists: Arc<Mutex<sync::State>>,
 }
 
 fn fake_pc(new: bool) -> FakePc {
@@ -497,6 +503,7 @@ fn fake_pc(new: bool) -> FakePc {
     let pc = FakePc {
         address: listener.local_addr().unwrap().to_string(),
         asked: Arc::default(),
+        lists: Arc::default(),
         queue: Arc::new(Mutex::new(link::Queue {
             tracks: (0..60)
                 .map(|i| link::Queued {
@@ -513,11 +520,11 @@ fn fake_pc(new: bool) -> FakePc {
             ..Default::default()
         })),
     };
-    let (asked, queue) = (pc.asked.clone(), pc.queue.clone());
+    let (asked, queue, lists) = (pc.asked.clone(), pc.queue.clone(), pc.lists.clone());
     std::thread::spawn(move || {
         for stream in listener.incoming().flatten() {
-            let (asked, queue) = (asked.clone(), queue.clone());
-            std::thread::spawn(move || answer(stream, new, &asked, &queue));
+            let (asked, queue, lists) = (asked.clone(), queue.clone(), lists.clone());
+            std::thread::spawn(move || answer(stream, new, &asked, &queue, &lists));
         }
     });
     pc
@@ -528,6 +535,7 @@ fn answer(
     new: bool,
     asked: &Mutex<Vec<String>>,
     queue: &Mutex<link::Queue>,
+    lists: &Mutex<sync::State>,
 ) {
     let mut got = Vec::new();
     let mut part = [0; 4096];
@@ -583,7 +591,23 @@ fn answer(
                 serde_json::from_slice(&got[length - body_length(&head)..]).unwrap();
             (200, "{}".into())
         }
-        ("POST", "/api/pause" | "/api/queue") if !new => (404, String::new()),
+        ("POST", link::SYNC) if new => {
+            let ask: sync::Ask =
+                serde_json::from_slice(&got[length - body_length(&head)..]).unwrap();
+            let mut lists = lists.lock().unwrap();
+            if let Some(change) = ask.change {
+                *lists = sync::merge(&change.base, &change.mine, &lists);
+            }
+            let seal = lists.seal();
+            let answer = sync::Answer {
+                book: 5,
+                seal,
+                state: (seal != ask.seal).then(|| lists.clone()),
+                ..Default::default()
+            };
+            (200, serde_json::to_string(&answer).unwrap())
+        }
+        ("POST", "/api/pause" | "/api/queue" | link::SYNC) if !new => (404, String::new()),
         ("POST", _) => (200, "{}".into()),
         _ => (404, String::new()),
     };
@@ -677,6 +701,106 @@ fn the_music_passes_to_the_pc_is_controlled_and_comes_back() {
 }
 
 #[test]
+fn playlists_hearts_and_stars_are_made_here_and_the_same_on_the_pc() {
+    for (name, size) in SIZES {
+        let pc = fake_pc(true);
+        let mut p = open(&format!("lists-{name}"), size, 60, paired(&pc));
+        p.tap("Pastas");
+        p.look("0-folders");
+        p.tap("Playlists");
+        p.look("1-empty");
+        p.tap("Nova playlist");
+        p.app().lists.name = " Viagem ".into();
+        p.look_whole("2-name", "Salvar");
+        p.tap("Salvar");
+        assert_eq!(p.app().lists.playlists()[0].name, "Viagem");
+        p.look("3-new");
+
+        // An album goes in whole, in its order.
+        let album = p.app().lib.albums.iter().find(|a| a.tracks.len() > 3);
+        let album = album.unwrap().tracks.clone();
+        p.app().add_to_list(&album);
+        p.look("4-choose");
+        p.tap("Viagem");
+        let titles = |p: &mut Phone| -> Vec<String> {
+            let songs = &p.app().lists.playlists()[0].songs;
+            songs.iter().map(|s| s.title.clone()).collect()
+        };
+        let mut order: Vec<String> = album.iter().map(|t| t.title.clone()).collect();
+        assert_eq!(titles(&mut p), order);
+        p.look("5-list");
+
+        // Dragged by its handle, the first song goes after the second.
+        let grip = |p: &mut Phone, title: &str| {
+            let label = format!("Mover “{title}”");
+            p.h.get_by_label(&label).rect().center()
+        };
+        let (a, b) = (grip(&mut p, &order[0]), grip(&mut p, &order[1]));
+        p.drag(a, b + vec2(0.0, 20.0));
+        order.swap(0, 1);
+        assert_eq!(titles(&mut p), order);
+
+        // What plays gets a heart and stars.
+        p.show(&[Sheet::Player]);
+        p.tap("Favoritar");
+        p.tap("Nota");
+        p.look("6-stars");
+        p.tap("4 estrelas");
+        p.show(&[Sheet::Player]);
+        p.look_whole("7-player", "Fila");
+        let track = p.app().player.current().unwrap().track.clone();
+        assert!(p.app().is_favorite(&track));
+        assert_eq!(p.app().stars(&track), 4);
+
+        p.until("the count of the plays", |a| a.lists.ready());
+        p.app().sync_now();
+        p.until("the PC", |_| !pc.lists.lock().unwrap().playlists.is_empty());
+        p.until("the answer", |a| !a.lists.syncing());
+        {
+            let mut lists = pc.lists.lock().unwrap();
+            assert_eq!(lists.favorites[0].title, track.title);
+            assert_eq!(lists.ratings[0].stars, 4);
+            // The PC changes things too, with a song of its own.
+            lists.ratings[0].stars = 2;
+            lists.playlists[0].songs.truncate(2);
+            let song = sync::Song {
+                id: token(5),
+                ..sync::Song::of(&made_up(5, String::new()), String::new())
+            };
+            let songs = vec![song];
+            let name = "Do PC".into();
+            lists.playlists.insert(0, sync::List { name, songs });
+        }
+        p.app().sync_now();
+        p.until("the changes", |a| a.lists.playlists().len() == 2);
+        assert_eq!(p.app().stars(&track), 2);
+        // The page that was open is still of its own playlist.
+        p.show(&[]);
+        p.look("8-after");
+        let nodes = p.h.get_all_by_label_contains("Mover").count();
+        assert_eq!(nodes, 2);
+        let shown = p.app().lists.shown(Listed::List(0), false);
+        assert!(shown.tracks[0].is_some(), "a song of the PC was not found");
+        p.app().pages.clear();
+        p.look("9-lists");
+        p.app().tab = Tab::Settings;
+        p.settle();
+        let node = p.h.get_by_label("Sincronizar agora");
+        node.scroll_to_me();
+        p.look("10-settings");
+
+        p.app().open(Sheet::DeleteList(1));
+        p.look("11-delete");
+        p.tap("Excluir");
+        assert_eq!(p.app().lists.playlists().len(), 1);
+        p.app().sync_now();
+        p.until("the deletion", |_| {
+            pc.lists.lock().unwrap().playlists.len() == 1
+        });
+    }
+}
+
+#[test]
 fn an_older_pc_is_controlled_and_asked_to_be_updated() {
     let pc = fake_pc(false);
     let mut p = open("old-pc", [360.0, 740.0], 20, paired(&pc));
@@ -692,4 +816,123 @@ fn an_older_pc_is_controlled_and_asked_to_be_updated() {
     p.until("the refusal", |a| !a.remote.moving());
     assert!(!p.app().remote.on);
     p.look("refused");
+}
+
+#[test]
+fn the_basic_mode_hides_the_rest_and_keeps_every_setting() {
+    let dac = DeviceInfo {
+        id: "usb:2972:0047".into(),
+        name: "FiiO K3".into(),
+    };
+    for (name, size) in SIZES {
+        let settings = Settings {
+            output: Chosen::dac(&dac.id),
+            rate: Rate::Fixed(96_000),
+            leveling: Leveling::Track,
+            ..tuned()
+        };
+        let mut p = open(&format!("mode-{name}"), size, 60, settings.clone());
+        usb::plug(vec![dac.clone()], true);
+        p.settle();
+        let all = (Some(dac.id.clone()), true);
+        assert_eq!(p.app().player.output(), all);
+        assert_eq!(p.app().player.out_rate(), Some(96_000));
+        p.app().tab = Tab::Settings;
+        p.settle();
+        p.tap("Básico");
+        p.look("1-settings");
+        assert!(p.app().settings.basic);
+        assert_eq!(p.app().player.output(), (None, false));
+        assert_eq!(p.app().player.out_rate(), None);
+        assert!(!p.app().equalizer().changes_sound());
+        let sound = "Equalizador, crossfeed";
+        assert!(p.h.query_by_label_contains(sound).is_none());
+        p.app().tab = Tab::Home;
+        p.show(&[Sheet::Player]);
+        p.look_whole("2-player", "Fila");
+        assert!(p.h.query_by_label("Som").is_none());
+        p.show(&[Sheet::Output]);
+        p.look("3-output");
+        assert!(p.h.query_by_label_contains("direto").is_none());
+        p.app().tab = Tab::Settings;
+        p.show(&[]);
+        p.tap("Avançado");
+        assert_eq!(p.app().player.output(), all);
+        assert_eq!(p.app().player.out_rate(), Some(96_000));
+        let now = &p.app().settings;
+        assert!(now.equalizer == settings.equalizer && now.leveling == settings.leveling);
+        assert!(now.output == settings.output && now.rate == settings.rate);
+    }
+}
+
+#[test]
+fn each_output_has_a_limit_and_a_dac_never_goes_above_it() {
+    let dac = DeviceInfo {
+        id: "usb:2972:0047".into(),
+        name: "FiiO K3".into(),
+    };
+    let settings = Settings {
+        output: Chosen::dac(&dac.id),
+        ..Default::default()
+    };
+    let mut p = open("limit", [360.0, 740.0], 60, settings);
+    usb::plug(vec![dac.clone()], true);
+    usb::set_volume(0.55);
+    p.show(&[Sheet::Output]);
+    p.tap("Limite: FiiO K3 (direto)");
+    p.look("1-choices");
+    p.tap("Até 40%");
+    assert_eq!(usb::volume(), 0.4, "turned down at once");
+    usb::set_volume(1.0);
+    assert_eq!(usb::volume(), 0.4);
+    // Without the limit it does not jump back up.
+    p.tap("Sem limite");
+    assert_eq!(usb::volume(), 0.4);
+    p.tap("Até 40%");
+    p.app().close();
+    p.settle();
+    p.look("2-output");
+    p.tap("Limite: Fone Bluetooth de Nome Muito Comprido XM5");
+    p.tap("Até 70%");
+    let limits = &p.app().settings.limits;
+    let of = |key: &str| limits.get(key).copied();
+    assert_eq!(of("direct:usb:2972:0047"), Some(40));
+    let phones = "bluetooth:Fone Bluetooth de Nome Muito Comprido XM5";
+    assert_eq!(of(phones), Some(70));
+    assert_eq!(of("speaker"), None);
+    usb::plug(Vec::new(), false);
+    sixhz_screens::limits::set(&Default::default());
+}
+
+#[test]
+fn the_codec_is_shown_only_for_bluetooth_and_asked_for_on_a_tap() {
+    let mut p = open("codec", [360.0, 740.0], 60, Settings::default());
+    let ask = "Ver o codec do Bluetooth";
+    let set = |text| *bridge::CODEC.lock().unwrap() = text;
+    set("ask");
+    p.show(&[Sheet::Path]);
+    assert!(
+        p.h.query_by_label(ask).is_none(),
+        "the speaker has no codec"
+    );
+    bridge::ROUTED.store(29, SeqCst);
+    p.settle();
+    p.look("1-ask");
+    assert!(p.h.query_by_label(ask).is_some());
+    set("link");
+    p.settle();
+    p.look("2-link");
+    let before = bridge::LINKED.load(SeqCst);
+    p.tap(ask);
+    assert_eq!(bridge::LINKED.load(SeqCst), before + 1);
+    set(
+        "{mCodecConfig:{codecName:LDAC,mCodecType:4,mSampleRate:0x8(96000),\
+         mBitsPerSample:0x2(24),mCodecSpecific1:1000}}",
+    );
+    p.settle();
+    p.look("3-ldac");
+    assert!(p.h.query_by_label(ask).is_none());
+    // Nothing plays here, so the path has no stages yet: the words are tested in `codec.rs`.
+    set("");
+    bridge::ROUTED.store(2, SeqCst);
 }

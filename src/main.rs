@@ -9,6 +9,9 @@ mod cast_media;
 // here to be tested, the first against the real server.
 #[cfg(test)]
 mod client;
+#[cfg(test)]
+#[path = "../android/src/codec.rs"]
+mod codec;
 mod cover_url;
 mod covers;
 mod crossfeed;
@@ -20,6 +23,9 @@ mod eq;
 mod eq_page;
 mod files;
 mod library;
+#[cfg(test)]
+#[path = "../android/src/limits.rs"]
+mod limits;
 mod link;
 mod listens;
 mod log;
@@ -45,6 +51,8 @@ mod sleep;
 mod sound;
 mod source;
 mod store;
+mod sync;
+mod sync_pc;
 mod taskbar;
 mod theme;
 #[cfg(test)]

@@ -42,6 +42,9 @@ pub struct Track {
     pub size: u64,
     /// When the track first showed up in the library, in Unix seconds.
     pub added: u64,
+    /// Of a track of the PC on the phone: its folder, from the music folder on. Empty otherwise.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub folder: String,
 }
 
 /// How faithful a file is to the recording, for the filters of the library.
@@ -661,9 +664,34 @@ pub fn relink(old: &[Arc<Track>], new: &[Track]) -> HashMap<TrackId, TrackId> {
         return HashMap::new();
     }
     let places = only(new.iter());
-    gone.into_iter()
+    let mut moved: HashMap<TrackId, TrackId> = (gone.into_iter())
         .filter_map(|(key, id)| Some((id?.clone(), (*places.get(&key)?)?.clone())))
-        .collect()
+        .collect();
+    // A file without tags is called by its name, and a new name changes its title too. It is still
+    // the same file when nothing else in it is different.
+    type Bare = (u64, u64, u64);
+    fn bare<'a>(tracks: impl Iterator<Item = &'a Track>) -> HashMap<Bare, Option<&'a TrackId>> {
+        let mut all = HashMap::new();
+        for t in tracks.filter(|t| t.size > 0 && t.modified > 0) {
+            let key = (t.size, t.seconds.to_bits(), t.modified);
+            all.entry(key)
+                .and_modify(|id| *id = None)
+                .or_insert(Some(&t.id));
+        }
+        all
+    }
+    let was: HashSet<&TrackId> = old.iter().map(|t| &t.id).collect();
+    let taken: HashSet<TrackId> = moved.values().cloned().collect();
+    let left =
+        (old.iter().map(|t| &**t)).filter(|t| !here.contains(&t.id) && !moved.contains_key(&t.id));
+    let left = bare(left);
+    let fresh = (new.iter()).filter(|t| !was.contains(&t.id) && !taken.contains(&t.id));
+    let fresh = bare(fresh);
+    let renamed: Vec<(TrackId, TrackId)> = (left.into_iter())
+        .filter_map(|(key, id)| Some((id?.clone(), (*fresh.get(&key)?)?.clone())))
+        .collect();
+    moved.extend(renamed);
+    moved
 }
 
 /// For each thread that reads tags: the usual limit refuses files with a large cover.

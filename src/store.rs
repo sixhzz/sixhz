@@ -1,6 +1,6 @@
 //! Saves settings, favourites, playlists and the library index as JSON in the user's data folder.
 
-use crate::eq::Equalizer;
+use crate::eq::{Equalizer, Preset};
 use crate::files::aside;
 pub use crate::files::{DYNAMICS_FILE, LOUDNESS_FILE, SOUNDS_FILE, load_at, replace};
 use crate::library::Track;
@@ -12,7 +12,7 @@ use crate::window::Place;
 use chrono::{Local, NaiveDate};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value, json};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{File, TryLockError};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -26,12 +26,19 @@ const BACKUPS: usize = 10;
 #[serde(default)]
 pub struct Settings {
     pub folders: Vec<PathBuf>,
+    /// The basic mode: only the simplest functions are shown and run. What the others are set to
+    /// stays here for the advanced mode.
+    pub basic: bool,
     pub device: Option<String>,
+    /// The most the volume may be on each output, by its id, in percent.
+    pub limits: BTreeMap<String, u8>,
     pub exclusive: bool,
     /// The rate of exclusive mode in Hz, `None` for each file's own.
     pub out_rate: Option<u32>,
     pub volume: f32,
     pub equalizer: Equalizer,
+    /// The equalizers with a name, made here or on the phone.
+    pub presets: Vec<Preset>,
     /// Evens out the loudness of tracks.
     pub leveling: crate::loudness::Leveling,
     /// Go on with similar tracks when the queue ends.
@@ -54,6 +61,10 @@ pub struct Settings {
     /// Apart from `window`, which keeps the full window to go back to.
     pub mini: crate::mini::MiniPlace,
     pub favorites: Vec<TrackId>,
+    /// From 1 to 5 stars.
+    pub ratings: BTreeMap<TrackId, u8>,
+    /// The number the phones know these lists by. See `sync.rs`.
+    pub book: u64,
     pub playlists: Vec<Playlist>,
     /// Most recent first.
     pub history: Vec<TrackId>,
@@ -87,6 +98,15 @@ impl Settings {
                 ids.retain(|id| seen.insert(id.clone()));
             }
         }
+        let rated: Vec<TrackId> = (self.ratings.keys().filter(|id| moved.contains_key(id)))
+            .cloned()
+            .collect();
+        for id in rated {
+            if let Some(stars) = self.ratings.remove(&id) {
+                self.ratings.entry(moved[&id].clone()).or_insert(stars);
+                changed = true;
+            }
+        }
         changed
     }
 }
@@ -95,11 +115,14 @@ impl Default for Settings {
     fn default() -> Self {
         Settings {
             folders: Vec::new(),
+            basic: false,
             device: None,
+            limits: BTreeMap::new(),
             exclusive: false,
             out_rate: None,
             volume: 1.0,
             equalizer: Equalizer::default(),
+            presets: Vec::new(),
             leveling: Default::default(),
             autoplay: true,
             organize_alone: false,
@@ -112,6 +135,8 @@ impl Default for Settings {
             window: Place::default(),
             mini: Default::default(),
             favorites: Vec::new(),
+            ratings: BTreeMap::new(),
+            book: 0,
             playlists: Vec::new(),
             history: Vec::new(),
             other: Map::new(),

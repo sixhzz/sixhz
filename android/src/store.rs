@@ -8,7 +8,6 @@ use crate::library::Track;
 use crate::loudness::Leveling;
 use crate::outs::{Chosen, Rate};
 use crate::queue::SavedQueue;
-use crate::source::TrackId;
 use crate::tuning::Preset;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value};
@@ -25,6 +24,11 @@ const PLACE: &str = "queue-place.json";
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    /// The basic mode: only the simplest functions are shown and run. What the others are set to
+    /// stays here for the advanced mode.
+    pub basic: bool,
+    /// The most the volume may be on each output.
+    pub limits: crate::limits::Limits,
     pub equalizer: Equalizer,
     /// The equalizers the listener gave a name.
     pub presets: Vec<Preset>,
@@ -33,9 +37,10 @@ pub struct Settings {
     /// Where the sound goes, and the rate it is handed over at.
     pub output: Chosen,
     pub rate: Rate,
+    /// The equalizer and its presets are kept the same on the PC too.
+    pub sync_sound: bool,
     /// The id of one in `theme.rs`.
     pub theme: String,
-    pub favorites: Vec<TrackId>,
     /// The PC the phone paired with.
     pub pc: Option<Pc>,
     /// What a newer version of the app saved, kept for when it is used again.

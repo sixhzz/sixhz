@@ -27,6 +27,12 @@ pub const STATE: &str = "/api/state";
 /// Read, the play queue of the PC; posted, the one that takes its place. A [`Queue`] either way.
 pub const QUEUE: &str = "/api/queue";
 
+/// Posted by the phone with a [`crate::sync::Ask`]: the PC joins the lists of both and answers with
+/// a [`crate::sync::Answer`].
+pub const SYNC: &str = "/api/sync";
+/// The longest [`SYNC`] request, in bytes.
+pub const MAX_SYNC: usize = 16 * 1024 * 1024;
+
 /// The answer of a PC to [`FINDER_ASK`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Here {

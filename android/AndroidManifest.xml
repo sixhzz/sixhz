@@ -17,6 +17,18 @@
     <!-- The music of the PC, on the local network. -->
     <uses-permission android:name="android.permission.INTERNET" />
 
+    <!-- To say which codec the Bluetooth headphones use. Asked for only when that is tapped. -->
+    <uses-permission
+        android:name="android.permission.BLUETOOTH"
+        android:maxSdkVersion="30" />
+    <uses-permission
+        android:name="android.permission.BLUETOOTH_CONNECT"
+        android:usesPermissionFlags="neverForLocation" />
+    <uses-feature android:name="android.hardware.bluetooth" android:required="false" />
+    <uses-feature
+        android:name="android.software.companion_device_setup"
+        android:required="false" />
+
     <!-- To play straight to a USB DAC, on the phones that can have one. -->
     <uses-feature android:name="android.hardware.usb.host" android:required="false" />
 

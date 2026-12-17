@@ -26,6 +26,9 @@ pub struct Listen {
     pub artist: String,
     pub album: String,
     pub album_artist: String,
+    /// The phone it was heard on, as that phone calls itself; empty when it was here.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub from: String,
 }
 
 impl Listen {
@@ -39,16 +42,17 @@ impl Listen {
             artist: track.artist.clone(),
             album: track.album.clone(),
             album_artist: track.album_artist.clone(),
+            from: String::new(),
         }
     }
 
     /// Half is enough for a track that is shorter than a minute.
-    fn is_play(&self) -> bool {
+    pub fn is_play(&self) -> bool {
         self.heard >= PLAY || (self.length > 0.0 && self.heard >= self.length / 2.0)
     }
 
     /// The same song from a single and from its album is one song.
-    fn song(&self) -> (String, String) {
+    pub fn song(&self) -> (String, String) {
         (fold(&self.title), fold(&self.album_artist))
     }
 }
@@ -314,6 +318,7 @@ pub mod tests {
             artist: artist.into(),
             album: album.into(),
             album_artist: artist.into(),
+            from: String::new(),
         }
     }
 

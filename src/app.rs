@@ -17,6 +17,7 @@ use crate::signal::{signal_chain, source_text};
 use crate::sound::{self, Sounds};
 use crate::source::{LocalFiles, Sources, TrackId};
 use crate::store::{Playlist, Settings, Store};
+use crate::sync;
 use crate::vibe::VibePage;
 use crate::widgets::*;
 use eframe::egui::{
@@ -72,6 +73,14 @@ pub enum View {
 }
 
 impl View {
+    /// Shown only in the advanced mode.
+    fn is_advanced(&self) -> bool {
+        matches!(
+            self,
+            View::Recap | View::Vibe | View::Equalizer | View::Lyrics | View::Qobuz
+        )
+    }
+
     /// The same page after its files moved.
     fn relink(&mut self, moved: &HashMap<TrackId, TrackId>) {
         if let View::Album(id) = self
@@ -96,6 +105,8 @@ pub enum Action {
     PlayNext(Vec<Arc<Track>>),
     Enqueue(Vec<Arc<Track>>),
     ToggleFavorite(TrackId),
+    /// Gives a track 1 to 5 stars, or takes them away with 0.
+    Rate(TrackId, u8),
     AddToPlaylist(usize, Vec<TrackId>),
     AskNewPlaylist(Vec<TrackId>),
     RemoveFromPlaylist(usize, usize),
@@ -110,6 +121,10 @@ pub enum Action {
     /// Decodes every file to find the damaged ones, or stops doing it.
     Verify(bool),
     SetOutput(Option<String>, bool),
+    /// The most the volume may be on the output with this id, in percent.
+    SetLimit(String, u8),
+    /// Basic, or advanced.
+    SetBasic(bool),
     /// The rate of exclusive mode, `None` for each file's own.
     SetOutRate(Option<u32>),
     /// Plays on a speaker on the network instead.
@@ -268,8 +283,10 @@ pub struct App {
     pub lib: Arc<Library>,
     pub covers: Covers,
     pub qobuz: Account,
-    /// Everything heard so far, oldest first.
+    /// Everything heard so far, here and on the phone, in the order it became known.
     pub listens: Vec<Listen>,
+    /// Finds the songs that the phone names. See `sync_pc.rs`.
+    pub songs: sync::Index,
     pub recap: RecapPage,
     pub sounds: Sounds,
     pub levels: Levels,
@@ -311,6 +328,8 @@ pub struct App {
     pub profile: crate::eq_page::Import,
     opener: Opener,
     pub devices: Vec<DeviceInfo>,
+    /// The one Windows uses when none is chosen.
+    default_device: Option<String>,
     /// The device changes the list above has seen.
     devices_seen: u64,
     pub actions: Vec<Action>,
@@ -422,15 +441,23 @@ impl App {
         let sources = Sources::new(vec![Box::new(LocalFiles), Box::new(QobuzCovers)]);
         let mut player = Player::new(sources.clone());
         player.set_volume(settings.volume);
-        player.set_output(settings.device.clone(), settings.exclusive);
-        player.set_out_rate(settings.out_rate);
-        player.set_equalizer(settings.equalizer.clone());
+        player.set_limits(limits_of(&settings));
+        // The basic mode leaves the sound as it comes, through the mixer of Windows.
+        if settings.basic {
+            player.set_output(settings.device.clone(), false);
+        } else {
+            player.set_output(settings.device.clone(), settings.exclusive);
+            player.set_out_rate(settings.out_rate);
+            player.set_equalizer(settings.equalizer.clone());
+        }
+        player.readout().turn_off(settings.basic);
         let dir = store.dir().to_path_buf();
         let (work, measures) = crate::analysis::start(&cc.egui_ctx, sources.clone(), dir);
         let mut app = App {
             player,
             lib: Arc::new(Library::new(store.tracks())),
             listens: store.listens(),
+            songs: Default::default(),
             recap: RecapPage::default(),
             sounds: Sounds::new((work.clone(), measures.sounds)),
             levels: Levels::new((work.clone(), measures.loudness)),
@@ -447,7 +474,10 @@ impl App {
             opener: Opener::new(&cc.egui_ctx, store.dir()),
             store,
             covers: Covers::new(&cc.egui_ctx, sources),
-            qobuz: Account::load(),
+            qobuz: match settings.basic {
+                true => Account::closed(),
+                false => Account::load(),
+            },
             view: View::Home,
             back: Vec::new(),
             search: String::new(),
@@ -465,6 +495,7 @@ impl App {
             picked: None,
             profile: Default::default(),
             devices: output::list_devices(),
+            default_device: output::default_device(),
             devices_seen: 0,
             actions: Vec::new(),
             toast: None,
@@ -487,6 +518,7 @@ impl App {
             queue_checked: (Instant::now(), false),
             settings,
         };
+        app.expect_output();
         app.saved_queue = app.store.queue();
         // Without the library, the queue and the measures would be thrown away as unknown.
         app.held = app.lib.tracks.is_empty() && !app.settings.folders.is_empty();
@@ -532,10 +564,117 @@ impl App {
         let lib = self.lib.clone();
         self.player
             .restore(&self.saved_queue, |id| lib.track(id).cloned());
+        self.follow_measures();
+        self.verifier.list_problems(&self.lib);
+    }
+
+    /// Measures what the library has new. The basic mode has no use for any of it, and then not
+    /// even what was measured before is read.
+    fn follow_measures(&mut self) {
+        if self.settings.basic {
+            return;
+        }
         self.sounds.follow(&self.lib);
         self.dynamics.follow(&self.lib);
         self.follow_levels();
-        self.verifier.list_problems(&self.lib);
+    }
+
+    /// The output that is chosen and there, or else that of Windows.
+    pub fn output_id(&self) -> Option<&String> {
+        let chosen = self.settings.device.as_ref();
+        let there = |id: &&String| self.devices.iter().any(|d| d.id == **id);
+        chosen.filter(there).or(self.default_device.as_ref())
+    }
+
+    fn expect_output(&self) {
+        if let Some(id) = self.output_id() {
+            self.player.expect_output(id);
+        }
+    }
+
+    fn look_at_devices(&mut self) {
+        self.devices = output::list_devices();
+        self.default_device = output::default_device();
+        self.expect_output();
+    }
+
+    fn set_limit(&mut self, id: String, percent: u8) {
+        if percent >= 100 {
+            self.settings.limits.remove(&id);
+        } else {
+            self.settings.limits.insert(id, percent);
+        }
+        self.player.set_limits(limits_of(&self.settings));
+        self.changed();
+    }
+
+    /// Every setting stays as it is: the basic mode only does not use those of the advanced one.
+    fn set_basic(&mut self, basic: bool, ctx: &Context) {
+        if basic == self.settings.basic {
+            return;
+        }
+        self.settings.basic = basic;
+        self.changed();
+        self.player.readout().turn_off(basic);
+        self.player.set_equalizer(self.equalizer());
+        let exclusive = self.settings.exclusive && !basic;
+        let rate = self.settings.out_rate.filter(|_| !basic);
+        // Opening the device again would cut the sound for nothing.
+        if self.player.output().1 != exclusive {
+            self.player
+                .set_output(self.settings.device.clone(), exclusive);
+        }
+        if self.player.out_rate() != rate {
+            self.player.set_out_rate(rate);
+        }
+        if basic {
+            self.save_sounds();
+            self.save_levels();
+            self.save_dynamics();
+            self.verifier.cancel();
+            self.measure_anew(ctx);
+            self.vibe = VibePage::default();
+            self.recap = RecapPage::default();
+            self.lyrics = crate::lyrics::Panel::new(self.store.dir());
+            self.qobuz = Account::closed();
+            self.speakers = Default::default();
+            // A browser that plays belongs to the remote control, which stays.
+            if self.player.casting().is_some_and(|d| !d.browser) {
+                self.player.stop_cast();
+            }
+        } else {
+            self.qobuz = Account::load();
+            if !self.held {
+                self.follow_measures();
+            }
+        }
+        self.levels_sent = 0;
+    }
+
+    /// Lets go of everything measured, which is on disk, and of the thread that measures.
+    fn measure_anew(&mut self, ctx: &Context) {
+        let sources = Sources::new(vec![Box::new(LocalFiles), Box::new(QobuzCovers)]);
+        let dir = self.store.dir().to_path_buf();
+        let (work, measures) = crate::analysis::start(ctx, sources, dir);
+        self.sounds = Sounds::new((work.clone(), measures.sounds));
+        self.levels = Levels::new((work.clone(), measures.loudness));
+        self.dynamics = crate::dr::Dynamics::new((work, measures.dr));
+    }
+
+    /// The equalizer that acts: none in the basic mode.
+    fn equalizer(&self) -> Equalizer {
+        match self.settings.basic {
+            true => Equalizer::default(),
+            false => self.settings.equalizer.clone(),
+        }
+    }
+
+    /// How the loudness is evened out now: not at all in the basic mode.
+    fn leveling(&self) -> Leveling {
+        match self.settings.basic {
+            true => Leveling::Off,
+            false => self.settings.leveling,
+        }
     }
 
     fn finish_scan(&mut self, mut tracks: Vec<Track>, unreadable: Vec<(PathBuf, String)>) {
@@ -559,10 +698,9 @@ impl App {
             self.lib = lib;
             self.covers.clear();
             self.follow_moved(&moved);
+            self.find_songs_from_phone();
             if !self.held {
-                self.sounds.follow(&self.lib);
-                self.dynamics.follow(&self.lib);
-                self.follow_levels();
+                self.follow_measures();
             }
             self.library_unsaved = true;
         }
@@ -572,9 +710,7 @@ impl App {
             if self.player.entries().is_empty() {
                 self.restore_queue();
             } else {
-                self.sounds.follow(&self.lib);
-                self.dynamics.follow(&self.lib);
-                self.follow_levels();
+                self.follow_measures();
             }
         }
         self.unreadable = unreadable;
@@ -721,8 +857,8 @@ impl App {
     }
 
     pub fn set_equalizer(&mut self, equalizer: Equalizer) {
-        self.settings.equalizer = equalizer.clone();
-        self.player.set_equalizer(equalizer);
+        self.settings.equalizer = equalizer;
+        self.player.set_equalizer(self.equalizer());
         self.changed();
     }
 
@@ -776,7 +912,7 @@ impl App {
 
     /// Measures loudness only for someone who wants it evened out.
     fn follow_levels(&mut self) {
-        if self.settings.leveling != Leveling::Off {
+        if self.leveling() != Leveling::Off {
             self.levels.follow(&self.lib);
         }
     }
@@ -787,18 +923,23 @@ impl App {
             return;
         }
         self.levels_sent = self.levels.version();
-        let table = match self.settings.leveling {
+        let leveling = self.leveling();
+        let table = match leveling {
             Leveling::Off => Default::default(),
             _ => Arc::new(self.levels.table(&self.lib)),
         };
-        self.player.set_leveling(self.settings.leveling, table);
+        self.player.set_leveling(leveling, table);
+    }
+
+    pub fn add_listens(&mut self, new: Vec<Listen>) {
+        self.listens.extend(new.iter().cloned());
+        self.unsaved_listens.extend(new);
     }
 
     /// Listens count at once, and are written as soon as that works.
     fn save_listens(&mut self) {
         let new = self.player.take_listens();
-        self.listens.extend(new.iter().cloned());
-        self.unsaved_listens.extend(new);
+        self.add_listens(new);
         if self.unsaved_listens.is_empty() || self.waiting(LISTENS) {
             return;
         }
@@ -816,6 +957,7 @@ impl App {
             return;
         }
         let wanted = self.settings.autoplay
+            && !self.settings.basic
             && self.player.is_playing()
             && self.player.repeat() == Repeat::Off;
         let Some(current) = self.player.current().filter(|_| wanted) else {
@@ -942,7 +1084,7 @@ impl App {
         }
         if self.player.devices() != self.devices_seen {
             self.devices_seen = self.player.devices();
-            self.devices = output::list_devices();
+            self.look_at_devices();
         }
         let started = self.player.started();
         if started != self.started {
@@ -1111,6 +1253,30 @@ impl App {
             .filter_map(|(v, s)| Some((place(&v)?, s)))
             .collect();
         self.view = place(&self.view).unwrap_or(View::Home);
+    }
+
+    /// The playlists after the phone changed some. `origins` has the place each one had before.
+    pub fn replace_playlists(&mut self, new: Vec<Playlist>, origins: &[Option<usize>]) {
+        let stay = new.len() == self.settings.playlists.len()
+            && (origins.iter().enumerate()).all(|(i, from)| *from == Some(i));
+        self.settings.playlists = new;
+        // These know their playlist and the tracks in it by place.
+        if matches!(
+            &self.undo,
+            Some((_, _, Undo::Playlist(..) | Undo::PlaylistTrack(..)))
+        ) {
+            self.undo = None;
+        }
+        if stay {
+            return;
+        }
+        self.renumber_playlists(|p| origins.iter().position(|from| *from == Some(p)));
+        if matches!(
+            self.dialog,
+            Some(Dialog::RenamePlaylist { .. } | Dialog::DeletePlaylist(_))
+        ) {
+            self.dialog = None;
+        }
     }
 
     fn delete_playlist(&mut self, i: usize) {
@@ -1318,6 +1484,13 @@ impl App {
                     }
                     self.changed();
                 }
+                Action::Rate(id, stars) => {
+                    match stars {
+                        0 => drop(self.settings.ratings.remove(&id)),
+                        _ => drop(self.settings.ratings.insert(id, stars)),
+                    }
+                    self.changed();
+                }
                 Action::AddToPlaylist(i, ids) => {
                     if let Some(p) = self.settings.playlists.get_mut(i) {
                         p.tracks.extend(ids);
@@ -1388,9 +1561,13 @@ impl App {
                     self.player.stop_cast();
                     self.settings.device = device.clone();
                     self.settings.exclusive = exclusive;
+                    let exclusive = exclusive && !self.settings.basic;
                     self.player.set_output(device, exclusive);
+                    self.expect_output();
                     self.changed();
                 }
+                Action::SetLimit(id, percent) => self.set_limit(id, percent),
+                Action::SetBasic(basic) => self.set_basic(basic, ctx),
                 Action::SetOutRate(rate) => {
                     self.settings.out_rate = rate;
                     self.player.set_out_rate(rate);
@@ -1398,8 +1575,10 @@ impl App {
                 }
                 Action::Cast(device) => self.cast_to(device, ctx),
                 Action::RefreshDevices => {
-                    self.devices = output::list_devices();
-                    self.speakers.look(ctx, true);
+                    self.look_at_devices();
+                    if !self.settings.basic {
+                        self.speakers.look(ctx, true);
+                    }
                 }
                 Action::SetAutoplay(on) => {
                     self.settings.autoplay = on;
@@ -1562,6 +1741,9 @@ impl App {
             (View::Vibe, icon::VIBE, "Mesma vibe"),
             (View::Recap, icon::CHART, "Retrospectiva"),
         ] {
+            if self.settings.basic && view.is_advanced() {
+                continue;
+            }
             self.nav_item(ui, view, symbol, label);
         }
 
@@ -1579,7 +1761,8 @@ impl App {
                 }
             });
         });
-        let room = (ui.available_height() - 94.0).max(0.0);
+        let below = if self.settings.basic { 56.0 } else { 94.0 };
+        let room = (ui.available_height() - below).max(0.0);
         egui::ScrollArea::vertical()
             .id_salt("playlists")
             .max_height(room)
@@ -1592,7 +1775,9 @@ impl App {
                 }
             });
         ui.add_space(8.0);
-        self.nav_item(ui, View::Qobuz, icon::CLOUD, "Conta Qobuz");
+        if !self.settings.basic {
+            self.nav_item(ui, View::Qobuz, icon::CLOUD, "Conta Qobuz");
+        }
         self.nav_item(ui, View::Settings, icon::SETTINGS, "Ajustes");
     }
 
@@ -1765,9 +1950,15 @@ impl App {
         }
         let x = cover.right() + 12.0;
         // In a small window the name of the track needs the room more.
-        let room = area.width() > 290.0 && in_album;
+        let basic = self.settings.basic;
+        let room = area.width() > 290.0 && in_album && !basic;
         // The heart, the lyrics and maybe the vibe are on the right, 34 points each.
-        let width = area.right() - x - if room { 108.0 } else { 74.0 };
+        let buttons = match (basic, room) {
+            (true, _) => 40.0,
+            (_, true) => 108.0,
+            (_, false) => 74.0,
+        };
+        let width = area.right() - x - buttons;
         let y = area.center().y;
         let album = in_album.then(|| {
             let label = format!("{}, abrir o álbum", track.title);
@@ -1788,7 +1979,9 @@ impl App {
         );
         let heart = Rect::from_center_size(pos2(area.right() - 18.0, y), Vec2::splat(34.0));
         self.heart(ui, heart, &track.id);
-        crate::lyrics::button(self, ui, heart.translate(vec2(-34.0, 0.0)));
+        if !basic {
+            crate::lyrics::button(self, ui, heart.translate(vec2(-34.0, 0.0)));
+        }
         if room {
             let rect = heart.translate(vec2(-68.0, 0.0));
             let response = ui.interact(rect, ui.scope_id().with("vibe"), Sense::click());
@@ -1966,7 +2159,8 @@ impl App {
 
     fn output_side(&mut self, ui: &mut Ui) {
         ui.spacing_mut().item_spacing.x = GAP;
-        let meter = self.settings.meter && self.player.casting().is_none();
+        let basic = self.settings.basic;
+        let meter = self.settings.meter && !basic && self.player.casting().is_none();
         let fit = fold(ui.available_width(), meter);
         let volume = self.player.volume();
         let (slider, moved) = slider(ui, fit.slider, volume, 0.05, "Volume");
@@ -2017,8 +2211,8 @@ impl App {
         {
             self.mini.toggle = true;
         }
-        let equalized = self.settings.equalizer.changes_sound();
-        if fit.shown >= 2 {
+        let equalized = !basic && self.settings.equalizer.changes_sound();
+        if fit.shown >= 2 && !basic {
             let ink = if equalized {
                 theme().accent
             } else {
@@ -2044,7 +2238,7 @@ impl App {
             if ui.button("Mini player").clicked() {
                 self.mini.toggle = true;
             }
-            if shown < 2 && ui.button("Equalizador").clicked() {
+            if shown < 2 && !self.settings.basic && ui.button("Equalizador").clicked() {
                 self.actions.push(Action::Go(View::Equalizer));
             }
             if shown < 1 {
@@ -2060,6 +2254,9 @@ impl App {
         if let Some(device) = self.player.casting() {
             let (name, browser) = (device.name.clone(), device.browser);
             return self.speaker_badge(ui, &name, browser);
+        }
+        if self.settings.basic {
+            return;
         }
         let (Some(path), Some(entry)) = (self.player.path(), self.player.current()) else {
             return;
@@ -2137,6 +2334,7 @@ impl App {
                     // The same cube as the player applies.
                     gain: f64::from(self.player.volume()).powi(3),
                     cast: None,
+                    wireless: None,
                 };
                 signal_chain(ui, Some(&path), &chain);
                 let readout = self.player.readout();
@@ -2215,6 +2413,7 @@ impl App {
                         crossfeed: Crossfeed::Off,
                         gain: 1.0,
                         cast: Some(name.to_string()),
+                        wireless: None,
                     };
                     signal_chain(ui, None, &chain);
                 } else {
@@ -2712,6 +2911,12 @@ impl eframe::App for App {
         let ctx = ui.ctx().clone();
         self.covers.update(&ctx);
         self.shortcuts(&ctx);
+        if self.settings.basic {
+            self.back.retain(|(view, _)| !view.is_advanced());
+            if self.view.is_advanced() {
+                self.view = View::Home;
+            }
+        }
         if self.mini_frame(ui, frame) {
             self.run_actions(&ctx);
             return;
@@ -2781,6 +2986,13 @@ impl eframe::App for App {
             self.save_library();
         }
     }
+}
+
+/// The limits as positions of the volume. A damaged file never silences an output.
+fn limits_of(settings: &Settings) -> HashMap<String, f32> {
+    let part = |percent: &u8| f32::from((*percent).clamp(1, 100)) / 100.0;
+    let limits = settings.limits.iter();
+    limits.map(|(id, p)| (id.clone(), part(p))).collect()
 }
 
 /// A moved track keeps the day it first came, so it is not shown as new.
@@ -2902,6 +3114,163 @@ mod tests {
 
     fn id(path: &Path) -> TrackId {
         TrackId::local(path)
+    }
+
+    /// A phone that only has its lists: it asks as `android/src/lists.rs` does.
+    #[derive(Default)]
+    struct Phone {
+        ask: sync::Ask,
+        base: Option<sync::State>,
+        state: sync::State,
+    }
+
+    impl Phone {
+        fn meet(&mut self, app: &mut App) -> sync::Answer {
+            let change = (self.base.as_ref() != Some(&self.state)).then(|| sync::Change {
+                base: self.base.clone().unwrap_or_default(),
+                mine: self.state.clone(),
+            });
+            let ask = sync::Ask {
+                change,
+                ..self.ask.clone()
+            };
+            let token = |id: &TrackId| format!("{:x}", md5::compute(id.as_str()));
+            let answer = app.sync_with_phone(ask, &token);
+            if self.ask.book != 0 && self.ask.book != answer.book {
+                self.ask.book = 0;
+                self.base = None;
+                return self.meet(app);
+            }
+            self.ask.book = answer.book;
+            self.ask.seal = answer.seal;
+            self.ask.since = answer.next;
+            self.ask.listens.clear();
+            if let Some(state) = &answer.state {
+                self.state = state.clone();
+            }
+            self.base = Some(self.state.clone());
+            answer
+        }
+    }
+
+    fn song(title: &str) -> sync::Song {
+        sync::Song {
+            title: title.into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_phone_and_the_pc_keep_the_same_lists_and_listens() {
+        let (data, music) = folders("sync");
+        let mut h = launch(&data);
+        let (a, b) = (id(&music.join("a.wav")), id(&music.join("b.wav")));
+        let app = h.state_mut();
+        let list = |name: &str, tracks: &[&TrackId]| Playlist {
+            name: name.into(),
+            tracks: tracks.iter().map(|t| (*t).clone()).collect(),
+            ..Default::default()
+        };
+        app.settings.playlists = vec![list("Viagem", &[&a, &b])];
+        app.listens = vec![Listen {
+            at: 10,
+            heard: 40.0,
+            id: a.clone(),
+            title: "a".into(),
+            ..Default::default()
+        }];
+        let mut phone = Phone::default();
+        phone.ask.phone = "um".into();
+        phone.ask.listens = vec![Listen {
+            at: 20,
+            heard: 50.0,
+            id: TrackId::new("/storage/emulated/0/Music/lua.mp3"),
+            title: "Lua".into(),
+            ..Default::default()
+        }];
+        // Only the phone has this song, which is also its favourite.
+        phone.state.favorites = vec![song("Lua")];
+
+        // The first time nothing is lost on either side.
+        let answer = phone.meet(app);
+        assert_eq!(phone.state.playlists[0].songs[1].title, "b");
+        assert_eq!(phone.state.favorites, [song("Lua")]);
+        assert_eq!(app.settings.favorites.len(), 1);
+        assert_eq!(answer.listens.len(), 1, "its own do not come back");
+        assert!(answer.listens[0].id.path().is_none(), "no path is told");
+        assert_eq!(app.listens.len(), 2);
+        assert!(app.listens[1].id.path().is_none());
+        assert_eq!(app.unsaved_listens.len(), 1);
+        // Nothing changed: nothing is sent.
+        let answer = phone.meet(app);
+        assert!(answer.state.is_none() && answer.listens.is_empty());
+
+        // Each side changes something else. The page that is open follows its playlist.
+        app.settings.playlists.insert(0, list("Nova", &[&b]));
+        app.settings.ratings.insert(a.clone(), 4);
+        phone.state.playlists[0].songs.swap(0, 1);
+        phone
+            .state
+            .favorites
+            .push(phone.state.playlists[0].songs[0].clone());
+        phone.meet(app);
+        let names: Vec<&str> = app.settings.playlists.iter().map(|p| &*p.name).collect();
+        assert_eq!(names, ["Nova", "Viagem"]);
+        assert_eq!(app.settings.playlists[1].tracks, [b.clone(), a.clone()]);
+        assert_eq!(app.settings.favorites[1], b);
+        assert_eq!(phone.state.playlists[0].name, "Nova");
+        assert_eq!(phone.state.ratings[0].stars, 4);
+
+        // Deleted on the phone, it is deleted here.
+        phone.state.playlists.remove(0);
+        phone.state.favorites.clear();
+        phone.meet(app);
+        assert_eq!(app.settings.playlists.len(), 1);
+        assert!(app.settings.favorites.is_empty());
+
+        // The settings of the PC were lost: that deletes nothing on the phone.
+        app.settings.playlists.clear();
+        app.settings.ratings.clear();
+        app.settings.book = 0;
+        phone.meet(app);
+        assert_eq!(app.settings.playlists[0].name, "Viagem");
+        assert_eq!(app.settings.playlists[0].tracks, [b.clone(), a.clone()]);
+        assert_eq!(app.settings.ratings[&a], 4);
+        assert_eq!(phone.state.playlists.len(), 1);
+
+        // The sound goes along only when the listener wants it.
+        let before = app.settings.equalizer.clone();
+        let mut loud = before.clone();
+        loud.on = !loud.on;
+        let sound = sync::Sound {
+            equalizer: loud.clone(),
+            ..Default::default()
+        };
+        phone.state.sound = Some(sound);
+        phone.meet(app);
+        assert!(app.settings.equalizer == before);
+        let sound = sync::Sound {
+            equalizer: loud.clone(),
+            ..Default::default()
+        };
+        phone.state.sound = Some(sound);
+        phone.base.as_mut().unwrap().sound = None;
+        phone.ask.sound = true;
+        phone.meet(app);
+        assert!(app.settings.equalizer == loud);
+
+        // Its file arrives, and the favourite that only the phone had is played from here.
+        let of_b = app.lib.track(&b).unwrap();
+        phone.state.favorites = vec![sync::Song {
+            title: "c".into(),
+            seconds: 0,
+            ..sync::Song::of(of_b, String::new())
+        }];
+        phone.meet(app);
+        assert!(app.settings.favorites[0].path().is_none());
+        wav(&music.join("c.wav"), 2000);
+        rescan(&mut h);
+        assert_eq!(h.state().settings.favorites, [id(&music.join("c.wav"))]);
     }
 
     #[test]

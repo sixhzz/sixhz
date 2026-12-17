@@ -10,8 +10,9 @@ use crate::loudness::{self, Leveling, Table};
 use crate::output::{self, SignalPath};
 use crate::queue::{Entry, Queue, Repeat, SavedQueue};
 use crate::source::{Sources, TrackId};
+use std::collections::HashMap;
 use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed, Release};
-use std::sync::atomic::{AtomicBool, AtomicU64};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::thread::Thread;
@@ -94,6 +95,11 @@ pub struct Shared {
     /// The same for a USB DAC driven directly, on Android, which has no other volume. Low until
     /// that of the DAC in use is known.
     direct_gain: AtomicU64,
+    /// The most the listener lets the volume be on each output of Windows, by its id.
+    limits: Mutex<HashMap<String, f32>>,
+    /// The output that plays, or would, and its limit: a position of the volume, as an `f32`.
+    plays_on: Mutex<String>,
+    limit: AtomicU32,
     /// The sleep timer turns the sound down until then; it stays silent until the next play.
     pub fade_end: Mutex<Option<Instant>>,
     /// The level of what goes to the device, for the meters.
@@ -124,6 +130,9 @@ impl Shared {
             quit: AtomicBool::new(false),
             gain: AtomicU64::new(1f64.to_bits()),
             direct_gain: AtomicU64::new(0.2f64.powi(3).to_bits()),
+            limits: Mutex::default(),
+            plays_on: Mutex::default(),
+            limit: AtomicU32::new(1f32.to_bits()),
             fade_end: Mutex::new(None),
             readout: Default::default(),
             started: AtomicU64::new(0),
@@ -159,8 +168,26 @@ impl Shared {
         self.wake();
     }
 
+    /// Never above the limit of the output that plays.
     pub fn gain(&self) -> f64 {
-        f64::from_bits(self.gain.load(Relaxed))
+        let gain = f64::from_bits(self.gain.load(Relaxed));
+        gain.min(f64::from(self.limit()).powi(3))
+    }
+
+    /// The highest position of the volume on the output that plays, 1.0 without a limit.
+    pub fn limit(&self) -> f32 {
+        f32::from_bits(self.limit.load(Relaxed))
+    }
+
+    /// The sound goes to the output `id` from now on: its limit is the one that counts.
+    pub fn plays_on(&self, id: &str) {
+        let limits = self.limits.lock().unwrap_or_else(|e| e.into_inner());
+        let mut on = self.plays_on.lock().unwrap_or_else(|e| e.into_inner());
+        if *on != id {
+            *on = id.into();
+        }
+        let limit = limits.get(id).copied().unwrap_or(1.0);
+        self.limit.store(limit.to_bits(), Relaxed);
     }
 
     pub fn direct_gain(&self) -> f64 {
@@ -652,7 +679,27 @@ impl Player {
     pub fn volume(&self) -> f32 {
         match &self.cast {
             Some(cast) => cast.volume(),
-            None => self.volume,
+            None => self.volume.min(self.shared.limit()),
+        }
+    }
+
+    /// The most the volume may be on each output, by its id, as positions of the volume. What is
+    /// heard now goes on as loud as it is, or softer, also when a limit is taken away.
+    #[cfg_attr(target_os = "android", allow(dead_code))]
+    pub fn set_limits(&mut self, limits: HashMap<String, f32>) {
+        let heard = self.volume.min(self.shared.limit());
+        *(self.shared.limits.lock()).unwrap_or_else(|e| e.into_inner()) = limits;
+        let on = self.shared.plays_on.lock();
+        let on = on.unwrap_or_else(|e| e.into_inner()).clone();
+        self.shared.plays_on(&on);
+        self.set_local_volume(heard);
+    }
+
+    /// Where the sound will go when something plays, so that the volume shown is already right.
+    #[cfg_attr(target_os = "android", allow(dead_code))]
+    pub fn expect_output(&self, id: &str) {
+        if !self.is_playing() || self.cast.is_some() {
+            self.shared.plays_on(id);
         }
     }
 
@@ -666,6 +713,10 @@ impl Player {
         if let Some(cast) = &self.cast {
             return cast.set_volume(volume.clamp(0.0, 1.0));
         }
+        self.set_local_volume(volume.min(self.shared.limit()));
+    }
+
+    fn set_local_volume(&mut self, volume: f32) {
         self.volume = volume.clamp(0.0, 1.0);
         let gain = (self.volume as f64).powi(3);
         self.shared.gain.store(gain.to_bits(), Relaxed);
@@ -725,6 +776,17 @@ impl Player {
             s.exclusive = exclusive;
         }
         self.reopen();
+    }
+
+    /// The output and the rate it was told to use.
+    #[cfg_attr(windows, allow(dead_code))]
+    pub fn output(&self) -> (Option<String>, bool) {
+        self.shared.output_config()
+    }
+
+    #[cfg_attr(windows, allow(dead_code))]
+    pub fn out_rate(&self) -> Option<u32> {
+        self.shared.out_rate()
     }
 
     /// For exclusive mode: `None` plays each file at its own rate when the device takes it.
@@ -1590,6 +1652,32 @@ mod tests {
         assert!(!stale());
         shared.queue().end_after = Some(a);
         assert!(stale(), "the next track would still be heard");
+    }
+
+    #[test]
+    fn the_volume_never_goes_above_the_limit_of_the_output_that_plays() {
+        let (mut player, _plays) = test_player();
+        let limits = |part: f32| HashMap::from([("fone".to_string(), part)]);
+        player.set_volume(0.8);
+        player.set_limits(limits(0.5));
+        assert_eq!(player.volume(), 0.8, "the speakers have no limit");
+        player.expect_output("fone");
+        assert_eq!(player.volume(), 0.5);
+        assert_eq!(player.shared.gain(), 0.125);
+        // From the slider, the keys or the phone, all come through here.
+        player.set_volume(1.0);
+        assert_eq!((player.volume(), player.shared.gain()), (0.5, 0.125));
+        // Another output without a limit, and back.
+        player.shared.plays_on("caixas");
+        player.set_volume(0.9);
+        assert_eq!(player.volume(), 0.9);
+        player.shared.plays_on("fone");
+        assert_eq!(player.volume(), 0.5);
+        // Taking the limit away does not make it louder by itself.
+        player.set_limits(HashMap::new());
+        assert_eq!(player.volume(), 0.5);
+        player.set_volume(1.0);
+        assert_eq!(player.volume(), 1.0);
     }
 
     #[test]
