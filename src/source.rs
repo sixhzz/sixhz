@@ -28,10 +28,68 @@ impl TrackId {
         &self.0
     }
 
-    /// The file behind a local track.
+    /// A track that is only a part of a file, such as an album kept whole.
+    pub fn part_of(path: &Path, part: Part) -> TrackId {
+        TrackId(format!("{}|{part}", path.to_string_lossy()))
+    }
+
+    /// The name without the part, and the part.
+    fn cut(&self) -> (&str, Option<Part>) {
+        let cut = self.0.rsplit_once('|');
+        match cut.and_then(|(name, part)| Some((name, part.parse().ok()?))) {
+            Some((name, part)) => (name, Some(part)),
+            None => (&self.0, None),
+        }
+    }
+
+    /// The file of a local track that is all of it. What changes, moves or deletes files goes by
+    /// this one, so that it never touches a file with other tracks inside.
     pub fn path(&self) -> Option<&Path> {
-        let path = Path::new(&self.0);
+        self.file().filter(|_| self.part().is_none())
+    }
+
+    /// The file that a local track is in, with others or alone.
+    pub fn file(&self) -> Option<&Path> {
+        let path = Path::new(self.cut().0);
         path.is_absolute().then_some(path)
+    }
+
+    pub fn part(&self) -> Option<Part> {
+        self.cut().1
+    }
+}
+
+/// Where a track is in a file with a whole album, in frames of a CD: 75 a second.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Part {
+    pub number: u32,
+    pub start: u32,
+    /// `None` for the end of the file.
+    pub end: Option<u32>,
+}
+
+impl std::fmt::Display for Part {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}:{}-", self.number, self.start)?;
+        self.end.map_or(Ok(()), |end| write!(f, "{end}"))
+    }
+}
+
+impl std::str::FromStr for Part {
+    type Err = ();
+
+    fn from_str(text: &str) -> Result<Part, ()> {
+        let number = |t: &str| t.parse::<u32>().map_err(drop);
+        let (name, span) = text.split_once(':').ok_or(())?;
+        let (start, end) = span.split_once('-').ok_or(())?;
+        Ok(Part {
+            number: number(name)?,
+            start: number(start)?,
+            end: match end {
+                "" => None,
+                end => Some(number(end)?),
+            },
+        })
     }
 }
 
@@ -40,6 +98,8 @@ pub struct Media {
     pub stream: Box<dyn MediaSource>,
     /// A hint such as `flac`.
     pub extension: Option<String>,
+    /// The track is only this part of the stream.
+    pub part: Option<Part>,
 }
 
 /// Called from worker threads, so an implementation may block on a disk or a network.
@@ -77,20 +137,21 @@ pub struct LocalFiles;
 
 impl MusicSource for LocalFiles {
     fn owns(&self, id: &TrackId) -> bool {
-        id.path().is_some()
+        id.file().is_some()
     }
 
     fn open(&self, id: &TrackId) -> Result<Media> {
-        let path = id.path().ok_or_else(|| anyhow!("caminho inválido"))?;
+        let path = id.file().ok_or_else(|| anyhow!("caminho inválido"))?;
         let file = File::open(path).context("não foi possível abrir o arquivo")?;
         Ok(Media {
             stream: Box::new(file),
             extension: path.extension().map(|e| e.to_string_lossy().into_owned()),
+            part: id.part(),
         })
     }
 
     fn cover(&self, id: &TrackId) -> Option<Vec<u8>> {
-        let track = id.path()?;
+        let track = id.file()?;
         embedded(track).or_else(|| beside(track))
     }
 }
@@ -133,6 +194,7 @@ pub mod tests {
             Ok(Media {
                 stream: Box::new(std::io::Cursor::new(self.0.clone())),
                 extension: None,
+                part: None,
             })
         }
 

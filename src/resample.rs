@@ -1,6 +1,8 @@
 //! Changes the sample rate for a device that does not take the file's own: a windowed-sinc
 //! polyphase filter in 64-bit floats, flat to 0.45 of the lower rate and 140 dB down from its half.
 
+use rustfft::{FftPlanner, num_complex::Complex};
+use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::f64::consts::PI;
 
@@ -9,11 +11,52 @@ const STOPBAND_DB: f64 = 140.0;
 /// Edges of the passband and of the stopband, as parts of the lower of the two rates.
 const PASS: f64 = 0.45;
 const STOP: f64 = 0.5;
+/// The passband of [`Cut::Soft`].
+const PASS_SOFT: f64 = 0.36;
+/// A longer filter than this stays linear: turning it takes too much memory. No usual pair of
+/// rates needs one.
+const MAX_TURNED: usize = 200_000;
 /// An odd pair of rates would need a table too large: such files go to the Windows mixer.
 const MAX_PHASES: u64 = 4096;
 /// Output kept back, so that the filter of a next track at another rate can overlap the end of
 /// this one. Longer than the delay of any filter for rates from 22.05 kHz up.
 const HOLD_SECONDS: f64 = 0.005;
+
+/// How the filter cuts off what the lower rate cannot hold.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Cut {
+    /// Steep, and every frequency is as late as the others.
+    #[default]
+    Linear,
+    /// As steep, without any ringing before a sound.
+    Minimum,
+    /// Not steep, with the least ringing. The highest treble gets a little softer.
+    Soft,
+}
+
+impl Cut {
+    pub const ALL: [(Cut, &str, &str); 3] = [
+        (
+            Cut::Linear,
+            "Fase linear",
+            "O mais exato: corte firme e todas as frequências juntas no tempo",
+        ),
+        (
+            Cut::Minimum,
+            "Fase mínima",
+            "Corte firme sem eco antes das batidas, só depois delas",
+        ),
+        (
+            Cut::Soft,
+            "Corte suave",
+            "Quase sem eco nas batidas, com o finzinho do agudo mais leve",
+        ),
+    ];
+
+    pub fn name(self) -> &'static str {
+        Cut::ALL[self as usize].1
+    }
+}
 
 /// True when sound at `from` can be resampled to `to`.
 pub fn supports(from: u32, to: u32) -> bool {
@@ -42,7 +85,7 @@ struct Filter {
 }
 
 impl Filter {
-    fn new(from: u32, to: u32) -> Filter {
+    fn new(from: u32, to: u32, cut: Cut) -> Filter {
         let g = gcd(from, to);
         let (up, down) = (u64::from(to / g), u64::from(from / g));
         if up == down {
@@ -57,24 +100,38 @@ impl Filter {
         // Frequencies in cycles per step of the rate both share, `from * up`.
         let fine = f64::from(from) * up as f64;
         let low = f64::from(from.min(to));
-        let cutoff = (PASS + STOP) / 2.0 * low / fine;
-        let width = 2.0 * PI * (STOP - PASS) * low / fine;
+        let pass = if cut == Cut::Soft { PASS_SOFT } else { PASS };
+        let cutoff = (pass + STOP) / 2.0 * low / fine;
+        let width = 2.0 * PI * (STOP - pass) * low / fine;
         // Kaiser's estimate of the length that reaches the attenuation over that width.
         let half = ((STOPBAND_DB - 7.95) / (2.285 * width) / 2.0).ceil() as u64;
-        // A whole number of outputs late, so that the output keeps the input's time exactly.
-        let delay = half.div_ceil(down);
-        let center = delay * down;
-        let taps = (center + half + 1).div_ceil(up) as usize;
         let beta = 0.1102 * (STOPBAND_DB - 8.7);
         let window = 1.0 / bessel_i0(beta);
+        let mut shape: Vec<f64> = (0..=2 * half)
+            .map(|n| {
+                let x = n as f64 - half as f64;
+                let r = x / half as f64;
+                let arg = 2.0 * PI * cutoff * x;
+                let sinc = if x == 0.0 { 1.0 } else { arg.sin() / arg };
+                2.0 * cutoff * sinc * bessel_i0(beta * (1.0 - r * r).sqrt()) * window
+            })
+            .collect();
+        // How late the low frequencies come out.
+        let mut middle = half;
+        if cut == Cut::Minimum && shape.len() <= MAX_TURNED {
+            shape = turned(&shape);
+            let late: f64 = (shape.iter().zip(0u32..))
+                .map(|(c, n)| c * f64::from(n))
+                .sum();
+            middle = (late / shape.iter().sum::<f64>()).round() as u64;
+        }
+        // A whole number of outputs late, so that the output keeps the input's time exactly.
+        let delay = middle.div_ceil(down);
+        let first = (delay * down - middle) as usize;
+        let taps = (first + shape.len()).div_ceil(up as usize);
         let mut coefs = vec![0.0; up as usize * taps];
-        for n in center - half..=center + half {
-            let x = n as f64 - center as f64;
-            let r = x / half as f64;
-            let arg = 2.0 * PI * cutoff * x;
-            let sinc = if x == 0.0 { 1.0 } else { arg.sin() / arg };
-            let value = 2.0 * cutoff * sinc * bessel_i0(beta * (1.0 - r * r).sqrt()) * window;
-            let (phase, age) = ((n % up) as usize, (n / up) as usize);
+        for (n, value) in (first..).zip(shape) {
+            let (phase, age) = (n % up as usize, n / up as usize);
             coefs[phase * taps + taps - 1 - age] = value;
         }
         // Each phase passes a constant at its own level: together they sum to `up`.
@@ -88,6 +145,36 @@ impl Filter {
             coefs,
         }
     }
+}
+
+/// The filter with the same curve that comes as early as it can, by way of its cepstrum.
+fn turned(shape: &[f64]) -> Vec<f64> {
+    let size = (shape.len() * 8).next_power_of_two();
+    let mut planner = FftPlanner::new();
+    let (there, back) = (
+        planner.plan_fft_forward(size),
+        planner.plan_fft_inverse(size),
+    );
+    let mut all: Vec<Complex<f64>> = shape.iter().map(|&c| c.into()).collect();
+    all.resize(size, Complex::default());
+    there.process(&mut all);
+    // Below this there is nothing to hear, and the logarithm of nothing has no end.
+    let least = all.iter().map(|c| c.norm()).fold(0.0, f64::max) * 1e-9;
+    (all.iter_mut()).for_each(|c| *c = c.norm().max(least).ln().into());
+    back.process(&mut all);
+    let part = 1.0 / size as f64;
+    for (i, c) in all.iter_mut().enumerate() {
+        *c *= match i {
+            0 => part,
+            i if i == size / 2 => part,
+            i if i < size / 2 => 2.0 * part,
+            _ => 0.0,
+        };
+    }
+    there.process(&mut all);
+    all.iter_mut().for_each(|c| *c = c.exp());
+    back.process(&mut all);
+    all[..shape.len()].iter().map(|c| c.re * part).collect()
 }
 
 fn bessel_i0(x: f64) -> f64 {
@@ -121,6 +208,7 @@ pub struct Resampler {
     from: u32,
     to: u32,
     channels: usize,
+    cut: Cut,
     filter: Filter,
     /// Input of each channel, starting with the oldest that the next output still needs.
     history: Vec<Vec<f64>>,
@@ -139,6 +227,10 @@ pub struct Resampler {
 
 impl Resampler {
     pub fn new(from: u32, to: u32, channels: usize) -> Option<Resampler> {
+        Resampler::with(Cut::Linear, from, to, channels)
+    }
+
+    pub fn with(cut: Cut, from: u32, to: u32, channels: usize) -> Option<Resampler> {
         if !supports(from, to) || channels == 0 {
             return None;
         }
@@ -146,7 +238,8 @@ impl Resampler {
             from,
             to,
             channels,
-            filter: Filter::new(from, to),
+            cut,
+            filter: Filter::new(from, to, cut),
             history: Vec::new(),
             first: 0,
             fed: 0,
@@ -279,7 +372,7 @@ impl Resampler {
         }
         let end = self.end();
         self.flush();
-        let filter = Filter::new(from, self.to);
+        let filter = Filter::new(from, self.to, self.cut);
         let begin = self.frame_of(end) - filter.delay as i64;
         let frames = (self.pending.len() / self.channels) as i64;
         if begin > frames {
@@ -324,7 +417,11 @@ mod tests {
 
     /// In pieces of uneven size, as the output thread sends them.
     fn resample(from: u32, to: u32, input: &[i32]) -> Vec<f64> {
-        let mut r = Resampler::new(from, to, 1).unwrap();
+        resample_with(Cut::Linear, from, to, input)
+    }
+
+    fn resample_with(cut: Cut, from: u32, to: u32, input: &[i32]) -> Vec<f64> {
+        let mut r = Resampler::with(cut, from, to, 1).unwrap();
         let mut out = Vec::new();
         let mut take = |r: &mut Resampler| {
             let ready = r.ready();
@@ -426,6 +523,53 @@ mod tests {
             let left = db(power(&out[2205..out.len() - 2205]) / power(&input));
             assert!(left < -120.0, "{hz} Hz: {left:.1} dB folded back");
         }
+    }
+
+    #[test]
+    fn the_other_filters_are_clean_too_and_ring_as_they_should() {
+        for (i, (cut, name, _)) in Cut::ALL.into_iter().enumerate() {
+            assert_eq!((cut as usize, cut.name()), (i, name));
+            // Clean, at its level, and nothing folded back.
+            for (from, to) in [(44_100, 96_000), (96_000, 44_100)] {
+                let input = sine(from, 1000.0, 0.9, from as usize * 5 / 4);
+                let out = resample_with(cut, from, to, &input);
+                let wanted = input.len() as f64 * f64::from(to) / f64::from(from);
+                assert_eq!(out.len(), wanted.round() as usize, "{name}");
+                let power = spectrum(&out[to as usize / 8..][..to as usize], None);
+                let level = 20.0 * (power[1000].sqrt() * 2.0 / f64::from(to) / FULL / 0.9).log10();
+                let rest: f64 = power[1..].iter().sum::<f64>() - power[1000];
+                let thd_n = db(rest / power[1000]);
+                assert!(thd_n < -110.0, "{name}: THD+N {thd_n:.1} dB");
+                assert!(level.abs() < 0.001, "{name}: {level:.5} dB");
+                // It comes out when it should, also from the filter that is not symmetrical.
+                let ideal = sine(to, 1000.0, 0.9, out.len());
+                let middle = out.len() / 2..out.len() / 2 + 500;
+                let error =
+                    (middle.map(|i| (out[i] - f64::from(ideal[i])).abs())).fold(0.0, f64::max);
+                assert!(error / FULL < 2e-2, "{name}: {}", error / FULL);
+            }
+            let high = sine(96_000, 23_000.0, 0.9, 48_000);
+            let out = resample_with(cut, 96_000, 44_100, &high);
+            let power = |s: &[f64]| s.iter().map(|v| v * v).sum::<f64>() / s.len() as f64;
+            let left = db(power(&out[2205..out.len() - 2205]) / (0.405 * FULL * FULL));
+            assert!(left < -110.0, "{name}: {left:.1} dB folded back");
+        }
+        // What rings before the loudest part of a click, as a part of the whole.
+        let mut click = vec![0; 8820];
+        click[4410] = i32::MAX / 2;
+        let before = |cut| {
+            let out = resample_with(cut, 44_100, 88_200, &click);
+            let all: f64 = out.iter().map(|v| v * v).sum();
+            let peak = (0..out.len()).max_by(|&a, &b| out[a].abs().total_cmp(&out[b].abs()));
+            let early = &out[..peak.unwrap() - 24];
+            db(early.iter().map(|v| v * v).sum::<f64>() / all)
+        };
+        let [linear, minimum, soft] = Cut::ALL.map(|c| before(c.0));
+        assert!(
+            minimum < linear - 25.0,
+            "{minimum:.1} against {linear:.1} dB"
+        );
+        assert!(soft < linear - 8.0, "{soft:.1} against {linear:.1} dB");
     }
 
     #[test]

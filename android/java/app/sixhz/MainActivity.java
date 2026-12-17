@@ -85,7 +85,9 @@ public class MainActivity extends NativeActivity {
     /** The document picker answered; nothing when the listener left it without choosing. */
     @Override
     protected void onActivityResult(int request, int result, Intent data) {
-        if (request == Files.WRITE || request == Files.TRASH) {
+        if (request == 1 + Bridge.FILES) {
+            Bridge.answered();
+        } else if (request == Files.WRITE || request == Files.TRASH) {
             Bridge.granted(request, result == RESULT_OK);
         } else if (request == Files.PICTURE) {
             if (result == RESULT_OK && data != null && data.getData() != null) {

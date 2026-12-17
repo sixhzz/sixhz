@@ -98,6 +98,13 @@ final class Outputs {
         }
     }
 
+    /** Where the music volume is, from 0 to 1. */
+    static float volume(Context context) {
+        AudioManager audio = context.getSystemService(AudioManager.class);
+        int top = Math.max(1, audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC));
+        return (float) audio.getStreamVolume(AudioManager.STREAM_MUSIC) / top;
+    }
+
     /** The rate the mixer of Android works at, or 0 when it does not say. */
     static int mixerRate(Context context) {
         String rate = context.getSystemService(AudioManager.class)

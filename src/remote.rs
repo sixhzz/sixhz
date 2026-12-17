@@ -652,7 +652,7 @@ impl Catalog {
     /// The folder of a track from its music folder on, which is named too. Nothing is said of where
     /// the music folder is.
     fn folder(&self, id: &TrackId) -> String {
-        let Some(place) = id.path().and_then(Path::parent) else {
+        let Some(place) = id.file().and_then(Path::parent) else {
             return String::new();
         };
         let Some((root, inside)) = (self.folders.iter())
@@ -671,6 +671,7 @@ impl Catalog {
         let named = |t: &Arc<Track>| Track {
             id: TrackId::new(format!("{:016x}", lasting_token(&self.key, &t.id))),
             folder: self.folder(&t.id),
+            inside: t.id.part().is_some(),
             ..(**t).clone()
         };
         link::Listing {
@@ -1850,28 +1851,36 @@ fn served(piece: Result<Piece, Refusal>) -> Response {
 /// A file of the library for the phone app, as it is: the phone decodes every format this PC
 /// plays. Only a track of the catalog, never a path from the request, and in any range.
 fn file(head: &Head, shared: &Shared) -> Response {
-    let Some(path) = path_of(head, link::FILE, shared) else {
+    let Some(id) = track_of(head, link::FILE, shared) else {
+        return Response::text(404, "Não encontrado");
+    };
+    let Some(path) = id.file() else {
         return Response::text(404, "Não encontrado");
     };
     let range = head.header("range");
-    served(Piece::open(&path, "application/octet-stream", range))
+    let response = served(Piece::open(path, "application/octet-stream", range));
+    // Of a file with a whole album, the phone is told which part the track is.
+    match id.part() {
+        Some(part) => response.with(format!("{}: {part}", link::PART)),
+        None => response,
+    }
 }
 
-/// The file behind the token in the address of a request.
-fn path_of(head: &Head, before: &str, shared: &Shared) -> Option<PathBuf> {
+/// The track behind the token in the address of a request.
+fn track_of(head: &Head, before: &str, shared: &Shared) -> Option<TrackId> {
     let token = (head.path.strip_prefix(before)).filter(|t| t.len() == 16)?;
     let token = u64::from_str_radix(token, 16).ok()?;
     let catalog = shared.catalog();
-    Some(catalog.tracks.get(&token)?.id.path()?.to_path_buf())
+    Some(catalog.tracks.get(&token)?.id.clone())
 }
 
 /// The words of a track that are on this PC, in a file or in its tags.
 fn words(head: &Head, shared: &Shared) -> Response {
-    let Some(path) = path_of(head, link::WORDS, shared) else {
+    let Some(id) = track_of(head, link::WORDS, shared) else {
         return Response::text(404, "Não encontrado");
     };
     // A file that makes the tag reader panic just has no lyrics.
-    let found = std::panic::catch_unwind(|| crate::words::local(&path));
+    let found = std::panic::catch_unwind(|| crate::words::local(id.path()?));
     Response::json(&found.ok().flatten().map(|l| l.words))
 }
 
@@ -3217,6 +3226,38 @@ mod tests {
             address: format!("127.0.0.1:{port}"),
             key: KEY.into(),
             name: String::new(),
+        }
+    }
+
+    #[test]
+    fn a_track_inside_a_file_plays_on_the_phone_as_on_the_pc() {
+        let (server, port, paths) = server_with_library("phone-part");
+        let base = crate::library::read(&paths[0]).unwrap();
+        let tracks = [(1, 0, Some(20)), (2, 20, None)].map(|(number, start, end)| {
+            let part = crate::source::Part { number, start, end };
+            Track {
+                id: TrackId::part_of(&paths[0], part),
+                number,
+                title: number.to_string(),
+                ..base.clone()
+            }
+        });
+        let ids = tracks.each_ref().map(|t| t.id.clone());
+        lock(&server.shared.news).lib = Arc::new(Library::new(tracks.into()));
+        let pc = phone(port);
+        let there = client::tracks(pc.library().unwrap());
+        assert!(there.iter().all(|t| t.inside && t.id.path().is_none()));
+        let files = PcFiles(
+            Arc::new(std::sync::RwLock::new(Some(pc))),
+            Default::default(),
+        );
+        for (track, id) in there.iter().zip(&ids) {
+            let mut source = Source::open(files.open(&track.id).unwrap(), 0.0).unwrap();
+            let (mut all, mut block) = (Vec::new(), Vec::new());
+            while source.next(&mut block).unwrap().is_some() {
+                all.extend_from_slice(&block);
+            }
+            assert!(all == crate::library::tests::sound_of(id, 0.0));
         }
     }
 

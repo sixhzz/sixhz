@@ -42,7 +42,7 @@ impl<'a> Names<'a> {
         let kept = (settings.favorites.iter())
             .chain(lists)
             .chain(settings.ratings.keys())
-            .filter(|id| id.path().is_some());
+            .filter(|id| id.file().is_some());
         let files = (index.library().tracks.iter().map(|t| &t.id))
             .chain(kept)
             .map(|id| (token(id), id.clone()))
@@ -64,7 +64,7 @@ impl<'a> Names<'a> {
             // Its drive may be away. Only the name of the file is told, never where it is.
             None => Song {
                 id: token,
-                title: (id.path().and_then(|p| p.file_stem()))
+                title: (id.file().and_then(|p| p.file_stem()))
                     .map(|s| s.to_string_lossy().into_owned())
                     .unwrap_or_default(),
                 ..Default::default()
@@ -202,7 +202,7 @@ impl App {
         let listens = (self.listens[since..next].iter())
             .filter(|l| l.from != ask.phone)
             .map(|l| Listen {
-                id: match l.id.path() {
+                id: match l.id.file() {
                     Some(_) => TrackId::new(token(&l.id)),
                     None => TrackId::default(),
                 },

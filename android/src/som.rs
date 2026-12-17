@@ -13,6 +13,8 @@ use crate::limits;
 use crate::loudness::Leveling;
 use crate::outs::{self, Chosen, Rate};
 use crate::pages::{keys, rows_from};
+use crate::resample::Cut;
+use crate::shape::Dither;
 use crate::touch::{self, TOUCH, chip, choice, heading, icon_button, note, pill, row};
 use crate::tuning::{self, Fader, Number, Plot, Typed};
 use crate::usb;
@@ -116,6 +118,10 @@ pub fn sound(app: &mut App, ui: &mut Ui) {
                 "Passa um pouco de cada lado para o outro, como em caixas de som, e cansa menos o \
                  ouvido nos fones.",
             );
+            heading(ui, "Compensação de loudness");
+            loudness(app, ui);
+            heading(ui, "Um equalizador para cada saída");
+            own(app, ui);
             heading(ui, "Correção de sala");
             room(app, ui);
             heading(ui, "Volume igual");
@@ -148,6 +154,87 @@ pub fn sound(app: &mut App, ui: &mut Ui) {
         });
     if e != app.settings.equalizer {
         app.set_equalizer(e);
+    }
+}
+
+/// More bass and treble at a low volume.
+fn loudness(app: &mut App, ui: &mut Ui) {
+    let mut new = app.settings.shaping.clone();
+    ui.horizontal_wrapped(|ui| {
+        for (on, name) in [(false, "Sem reforço"), (true, "Reforçar baixinho")] {
+            if chip(ui, name, new.loudness.on == on).clicked() {
+                new.loudness.on = on;
+            }
+        }
+    });
+    if new.loudness.on {
+        note(ui, "Começa abaixo do volume:");
+        ui.horizontal_wrapped(|ui| {
+            for percent in [100, 90, 80, 70, 60, 50, 40] {
+                if chip(ui, &format!("{percent}%"), new.loudness.from == percent).clicked() {
+                    new.loudness.from = percent;
+                }
+            }
+        });
+    }
+    note(
+        ui,
+        "Baixinho, o ouvido perde os graves e um pouco dos agudos. O reforço cresce conforme você \
+         baixa o volume do celular, ou o do DAC direto, e some quando aumenta. Escolha o volume em \
+         que a música já soa certa para você.",
+    );
+    if new != app.settings.shaping {
+        app.set_shaping(new);
+    }
+}
+
+/// Whether each output has an equalizer of its own.
+fn own(app: &mut App, ui: &mut Ui) {
+    let now = app.settings.own_equalizers;
+    ui.horizontal_wrapped(|ui| {
+        for (on, name) in [(false, "Um para tudo"), (true, "Um para cada saída")] {
+            if chip(ui, name, now == on).clicked() && now != on {
+                app.set_own_equalizers(on);
+            }
+        }
+    });
+    note(
+        ui,
+        "Troca o equalizador, o balanço e o crossfeed sozinho quando você conecta outro fone, caixa \
+         ou DAC. Uma saída nova começa com o ajuste da anterior, e o que você mudar nela fica só \
+         nela.",
+    );
+}
+
+/// How the rate is changed and the bits are left out.
+fn last_steps(app: &mut App, ui: &mut Ui) {
+    let mut new = app.settings.shaping.clone();
+    heading(ui, "Filtro de reamostragem");
+    ui.horizontal_wrapped(|ui| {
+        for (cut, name, _) in Cut::ALL {
+            if chip(ui, name, new.cut == cut).clicked() {
+                new.cut = cut;
+            }
+        }
+    });
+    let text = Cut::ALL[new.cut as usize].2;
+    note(ui, &format!("{text}. Vale quando o sixhz converte a taxa."));
+    heading(ui, "Dither");
+    ui.horizontal_wrapped(|ui| {
+        for (dither, name, _) in Dither::ALL {
+            if chip(ui, name, new.dither == dither).clicked() {
+                new.dither = dither;
+            }
+        }
+    });
+    let text = Dither::ALL[new.dither as usize].2;
+    let text = format!(
+        "{text}. Só entra quando o som perde bits, como de 24 para 16 num DAC direto. Pelo Android \
+         o som vai inteiro e não precisa dele."
+    );
+    note(ui, &text);
+    if new != app.settings.shaping {
+        app.set_shaping(new);
     }
 }
 
@@ -685,6 +772,7 @@ pub fn output(app: &mut App, ui: &mut Ui) {
             limits_of_outputs(app, ui);
             if !app.settings.basic {
                 rates(app, ui);
+                last_steps(app, ui);
                 dsd(app, ui);
             }
         }

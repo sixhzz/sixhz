@@ -457,6 +457,11 @@ pub fn track_menu(
             app.edit_tags(all);
         }
         if let Some(track) = only.as_ref().filter(|_| !app.settings.basic)
+            && ui.button("Espectrograma e origem").clicked()
+        {
+            app.open_spectrum(ui.ctx(), track);
+        }
+        if let Some(track) = only.as_ref().filter(|_| !app.settings.basic)
             && ui.button("Card para compartilhar").clicked()
         {
             app.share_card(track);
@@ -503,6 +508,19 @@ fn album(app: &mut App, ui: &mut Ui, shelf: Shelf, i: usize) {
             }
             crate::downloads_page::button(app, ui, &album.tracks);
             ui.add_space(8.0);
+            if !app.settings.basic && crate::rip::is_cd(&album.tracks) {
+                if pill(ui, "Conferir no AccurateRip", false).clicked() {
+                    let check = crate::rip::Check::start(
+                        ui.ctx(),
+                        app.sources(),
+                        &album.title,
+                        &album.tracks,
+                    );
+                    app.rip = Some(check);
+                    app.open(Sheet::Rip);
+                }
+                ui.add_space(8.0);
+            }
             for (k, t) in album.tracks.iter().enumerate() {
                 let response = track_row(ui, t, &t.artist, Some(t.number));
                 track_menu(app, &response, None, || vec![t.clone()]);
@@ -879,6 +897,15 @@ fn settings(app: &mut App, ui: &mut Ui) {
             } else if pill(ui, "Procurar músicas de novo", false).clicked() {
                 app.start_scan();
             }
+            if !app.settings.basic && !bridge::has(Permission::Files) {
+                ui.add_space(8.0);
+                let about = "O Android esconde esses arquivos dos tocadores. Permita o acesso e \
+                             procure as músicas de novo";
+                let title = "Ver álbuns em CUE e ISO de SACD";
+                if choice(ui, Icon::Folder, title, about, false).clicked() {
+                    bridge::ask(Permission::Files);
+                }
+            }
             crate::downloads_page::settings(app, ui);
             let about = "A mesma música em formatos ou pastas diferentes";
             if !app.settings.basic
@@ -1104,6 +1131,8 @@ pub fn sheet(app: &mut App, ctx: &egui::Context, sheet: Sheet, insets: [f32; 4])
                     Sheet::Rating => fixed(ui, &mut |ui| crate::lists_page::rating(app, ui)),
                     Sheet::Lyrics => crate::lyrics::page(app, ui),
                     Sheet::Edit => fixed(ui, &mut |ui| crate::edit::page(app, ui)),
+                    Sheet::Spectrum => fixed(ui, &mut |ui| spectrum(app, ui)),
+                    Sheet::Rip => fixed(ui, &mut |ui| rip(app, ui)),
                     Sheet::LastFm => fixed(ui, &mut |ui| crate::social::lastfm_page(app, ui)),
                     Sheet::Party => fixed(ui, &mut |ui| crate::social::party_page(app, ui)),
                 }
@@ -1442,6 +1471,51 @@ fn queue(app: &mut App, ui: &mut Ui) {
     );
 }
 
+/// An album beside the rips of others.
+fn rip(app: &mut App, ui: &mut Ui) {
+    let Some(check) = &mut app.rip else {
+        app.close();
+        return;
+    };
+    touch::title(ui, "AccurateRip");
+    note(ui, &check.title);
+    ui.add_space(8.0);
+    check.show(ui);
+    ui.add_space(8.0);
+    note(
+        ui,
+        "Compara com as ripagens de outras pessoas pela internet. Só vai o número que identifica \
+         o CD.",
+    );
+}
+
+/// The spectrogram of a track, and whether it is what it says.
+fn spectrum(app: &mut App, ui: &mut Ui) {
+    let Some(look) = &mut app.spectrum else {
+        app.close();
+        return;
+    };
+    touch::title(ui, "Espectrograma");
+    note(ui, &format!("{} · {}", look.track.title, look.track.artist));
+    ui.add_space(8.0);
+    let width = ui.available_width();
+    look.show(ui, vec2(width, (width * 0.8).clamp(200.0, 420.0)));
+    ui.add_space(8.0);
+    match look.verdict() {
+        Some(text) => {
+            ui.add(egui::Label::new(RichText::new(text).font(body(16.0))).wrap());
+        }
+        None if look.is_ready() => {}
+        None => note(ui, "Lendo a música inteira…"),
+    }
+    ui.add_space(8.0);
+    note(
+        ui,
+        "Quanto mais claro, mais forte o som. Num MP3 convertido, tudo acima de uma linha fica \
+         escuro do começo ao fim. A conta dos bits é exata; o resto é uma estimativa pelo som.",
+    );
+}
+
 fn path(app: &mut App, ui: &mut Ui) {
     touch::title(ui, "Caminho do som");
     ui.add_space(10.0);
@@ -1457,6 +1531,7 @@ fn path(app: &mut App, ui: &mut Ui) {
                 let volume = if direct { crate::usb::volume() } else { 1.0 };
                 let codec = wireless(app, ui);
                 let chain = crate::output::Chain {
+                    shaping: app.player.shaping(),
                     source: crate::signal::source_text(t),
                     lossy: t.bits.is_none(),
                     replay_gain: app.player.replay_gain(),
@@ -1501,6 +1576,12 @@ fn path(app: &mut App, ui: &mut Ui) {
             ui.add_space(10.0);
             if pill(ui, "Saída e taxa", false).clicked() {
                 app.open(Sheet::Output);
+            }
+            ui.add_space(8.0);
+            if let Some(entry) = app.player.current()
+                && pill(ui, "Espectrograma e origem", false).clicked()
+            {
+                app.open_spectrum(ui.ctx(), &entry.track);
             }
             let of_pc = |id: &TrackId| id.as_str().starts_with(crate::client::PREFIX);
             if (app.player.current()).is_some_and(|e| of_pc(&e.track.id)) {

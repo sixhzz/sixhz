@@ -345,6 +345,36 @@ fn the_equalizer_page() {
     assert_eq!(h.state().settings.equalizer, chosen);
 }
 
+/// The filter, the dither, the loudness and the speakers, without playing anything.
+#[test]
+#[ignore = "needs a sound device and SIXHZ_DEMO"]
+fn the_last_steps_of_the_sound() {
+    let mut h = open("last-steps", false);
+    h.set_size([1240.0, 2000.0].into());
+    settle(&mut h);
+    click(&mut h, "Equalizador");
+    click(&mut h, "Reforçar graves e agudos em volume baixo");
+    click(
+        &mut h,
+        "Trocar sozinho quando eu mudar de fone, caixa ou DAC",
+    );
+    click(&mut h, "Mandar os graves para um subwoofer");
+    settle(&mut h);
+    shot(&mut h, "98-last-steps");
+    let settings = h.state().settings.clone();
+    assert!(settings.shaping.loudness.on && settings.shaping.speakers.sub);
+    assert!(settings.own_equalizers && settings.equalizers.len() == 1);
+    open_settings(&mut h);
+    h.set_size([1240.0, 3600.0].into());
+    settle(&mut h);
+    click(&mut h, "Corte suave");
+    click(&mut h, "Noise shaping");
+    shot(&mut h, "99-filter");
+    let chosen = h.state().settings.shaping.clone();
+    assert_eq!(chosen.cut, crate::resample::Cut::Soft);
+    assert_eq!(h.state().player.shaping(), chosen);
+}
+
 /// An AutoEQ profile comes in through the import button, and the filters can be changed.
 #[test]
 #[ignore = "needs a sound device and SIXHZ_DEMO"]
@@ -2272,4 +2302,26 @@ fn sharing_the_queue_a_card_and_lastfm() {
     shot(&mut h, "98-party-queue");
     act(&mut h, Action::SetBasic(true));
     assert!(!shown(&h, "Fila compartilhada") && !shown(&h, "Last.fm"));
+}
+
+#[test]
+#[ignore = "needs a sound device and SIXHZ_DEMO"]
+fn the_origin_and_the_spectrogram_of_a_file() {
+    let mut h = open("spectrum", false);
+    let tracks = h.state().lib.albums[0].tracks.clone();
+    wait_up_to(&mut h, Duration::from_secs(180), "the origins", |a| {
+        a.origins.missing() == 0
+    });
+    act(&mut h, Action::Details(tracks[0].clone()));
+    assert!(shown(&h, &h.state().origins.describe(&tracks[0])));
+    shot(&mut h, "99-details-origin");
+    click(&mut h, "Espectrograma");
+    wait(&mut h, "the spectrogram", |a| {
+        a.spectrum.as_ref().is_some_and(|s| s.is_ready())
+    });
+    shot(&mut h, "100-spectrum");
+    click(&mut h, "Fechar");
+    open_settings(&mut h);
+    h.get_by_label("Falso hi-res").scroll_to_me();
+    shot(&mut h, "101-doubtful");
 }

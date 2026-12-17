@@ -56,7 +56,7 @@ fn folder(track: &Track) -> Option<String> {
     if !track.folder.is_empty() {
         return Some(track.folder.clone());
     }
-    let folder = track.id.path().and_then(Path::parent)?;
+    let folder = track.id.file().and_then(Path::parent)?;
     Some(folder.to_string_lossy().into_owned())
 }
 

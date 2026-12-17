@@ -11,7 +11,7 @@
 use crate::library::Track;
 use crate::link::{self, Here, Listing, Queued};
 use crate::queue::{Repeat, SavedQueue};
-use crate::source::{LocalFiles, Media, MusicSource, TrackId};
+use crate::source::{LocalFiles, Media, MusicSource, Part, TrackId};
 use crate::sync;
 use anyhow::{Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
@@ -242,6 +242,7 @@ impl Pc {
             position: 0,
             length: 0,
             body: None,
+            part: None,
         };
         file.connect()?;
         Ok(file)
@@ -308,8 +309,10 @@ impl MusicSource for PcFiles {
             .pc()
             .ok_or_else(|| anyhow!("o celular não está ligado a um PC"))?;
         let token = token(id).ok_or_else(|| anyhow!("faixa inválida"))?;
+        let file = pc.file(token)?;
         Ok(Media {
-            stream: Box::new(pc.file(token)?),
+            part: file.part,
+            stream: Box::new(file),
             extension: None,
         })
     }
@@ -327,6 +330,8 @@ pub struct RemoteFile {
     position: u64,
     length: u64,
     body: Option<Answer>,
+    /// The track is only this part of the file.
+    part: Option<Part>,
 }
 
 impl RemoteFile {
@@ -339,6 +344,8 @@ impl RemoteFile {
             .get(&format!("{}{}", link::FILE, self.token), &range)?;
         match answer.status {
             206 => {
+                let part = answer.header(&link::PART.to_ascii_lowercase());
+                self.part = part.and_then(|p| p.parse().ok());
                 let total = answer
                     .header("content-range")
                     .and_then(|r| r.rsplit_once('/'));

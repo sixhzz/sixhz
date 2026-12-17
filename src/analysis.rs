@@ -1,12 +1,12 @@
-//! The measures of the library: how each track sounds, its dynamic range and, for leveling, its
-//! loudness. One thread at the lowest priority makes all of them, decoding each file once for
+//! The measures of the library: how each track sounds, its dynamic range, whether it is what it
+//! says and, for leveling, its loudness. One thread at the lowest priority makes all of them, decoding each file once for
 //! everything it still needs. It also reads what was measured before, so that opening the app
 //! waits for none of it.
 
 use crate::decode::{self, PcmFormat, Source};
 use crate::library::{Library, Track};
 use crate::source::{Sources, TrackId};
-use crate::{dr, loudness, sound};
+use crate::{dr, loudness, origin, sound};
 use eframe::egui::Context;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -19,6 +19,9 @@ use std::time::{Duration, Instant};
 pub const SOUND: u8 = 1;
 pub const DR: u8 = 2;
 pub const LOUDNESS: u8 = 4;
+pub const ORIGIN: u8 = 8;
+/// How many of them each app keeps: the phone only levels the volume.
+const USERS: usize = if cfg!(target_os = "android") { 1 } else { 4 };
 
 /// The longest the window waits to show what was measured meanwhile.
 const SHOW_AFTER: Duration = Duration::from_secs(2);
@@ -147,12 +150,15 @@ struct Senders {
     sounds: Sender<News<sound::Sound>>,
     dr: Sender<News<dr::Measured>>,
     loudness: Sender<News<loudness::Loudness>>,
+    origin: Sender<News<origin::Looked>>,
 }
 
 pub struct Channels {
     pub sounds: Receiver<News<sound::Sound>>,
     pub dr: Receiver<News<dr::Measured>>,
     pub loudness: Receiver<News<loudness::Loudness>>,
+    #[cfg_attr(target_os = "android", allow(dead_code))]
+    pub origin: Receiver<News<origin::Looked>>,
 }
 
 /// Starts the thread. `dir` holds the saved measures.
@@ -161,14 +167,16 @@ pub fn start(ctx: &Context, sources: Sources, dir: PathBuf) -> (Arc<Work>, Chann
     let (sounds, sounds_rx) = mpsc::channel();
     let (dr, dr_rx) = mpsc::channel();
     let (loudness, loudness_rx) = mpsc::channel();
+    let (origin, origin_rx) = mpsc::channel();
     let out = Senders {
         sounds,
         dr,
         loudness,
+        origin,
     };
     let (ctx, worker) = (ctx.clone(), work.clone());
     // Counted before the thread looks, so that it does not end before the measures are made.
-    work.lock().users = 3;
+    work.lock().users = USERS;
     std::thread::Builder::new()
         .name("measures".into())
         .spawn(move || {
@@ -198,6 +206,7 @@ pub fn start(ctx: &Context, sources: Sources, dir: PathBuf) -> (Arc<Work>, Chann
         sounds: sounds_rx,
         dr: dr_rx,
         loudness: loudness_rx,
+        origin: origin_rx,
     };
     (work, channels)
 }
@@ -215,6 +224,10 @@ fn load(dir: &std::path::Path, kinds: u8, out: &Senders) {
         let (saved, keep) = loudness::read_saved(dir);
         let _ = out.loudness.send(News::Loaded(saved, keep));
     }
+    if kinds & ORIGIN != 0 {
+        let (saved, keep) = origin::read_saved(dir);
+        let _ = out.origin.send(News::Loaded(saved, keep));
+    }
 }
 
 /// The meters that a file decoded whole goes through.
@@ -223,6 +236,7 @@ struct Ears {
     sound: Option<sound::Listener>,
     dr: Option<dr::Meter>,
     loudness: Option<loudness::Meter>,
+    origin: Option<origin::Meter>,
 }
 
 impl Ears {
@@ -236,6 +250,10 @@ impl Ears {
         }
         if self.wants & LOUDNESS != 0 {
             let meter = (self.loudness).get_or_insert_with(|| loudness::Meter::new(rate, channels));
+            meter.add(block);
+        }
+        if self.wants & ORIGIN != 0 {
+            let meter = (self.origin).get_or_insert_with(|| origin::Meter::new(rate, channels));
             meter.add(block);
         }
         if let Some(sound) = &mut self.sound {
@@ -282,16 +300,17 @@ fn measure(sources: &Sources, track: &Track, needs: u8, out: &Senders, pace: &mu
     // Streamed tracks would have to be fetched whole: they stay at 0 dB.
     let tags = (needs & LOUDNESS != 0).then(|| loudness::read_tags(track));
     let measure_loudness = matches!(tags, Some(Some(t)) if !t.has_track_gain());
-    let mut wants = needs & (SOUND | DR);
+    let mut wants = needs & (SOUND | DR | ORIGIN);
     if measure_loudness {
         wants |= LOUDNESS;
     }
-    if wants & (DR | LOUDNESS) != 0 {
+    if wants & (DR | LOUDNESS | ORIGIN) != 0 {
         let ears = Ears {
             wants,
             sound: (wants & SOUND != 0).then(|| sound::Listener::new(track)),
             dr: None,
             loudness: None,
+            origin: None,
         };
         let passed = catch_unwind(AssertUnwindSafe(|| decode_once(sources, track, ears, pace)));
         let ears = match passed {
@@ -302,6 +321,9 @@ fn measure(sources: &Sources, track: &Track, needs: u8, out: &Senders, pace: &mu
                 if wants & DR != 0 {
                     let _ = out.dr.send(News::Measured(id(), None));
                 }
+                if wants & ORIGIN != 0 {
+                    let _ = out.origin.send(News::Measured(id(), None));
+                }
                 if needs & LOUDNESS != 0 {
                     let _ = out.loudness.send(News::Measured(id(), None));
                 }
@@ -311,10 +333,17 @@ fn measure(sources: &Sources, track: &Track, needs: u8, out: &Senders, pace: &mu
             // A codec that panics on this file will do it again.
             Err(_) => None,
         };
-        let (sound, dr, meter) = match ears {
-            Some(e) => (e.sound.and_then(sound::Listener::finish), e.dr, e.loudness),
-            None => (None, None, None),
+        let (sound, dr, meter, origin) = match ears {
+            Some(e) => {
+                let sound = e.sound.and_then(sound::Listener::finish);
+                (sound, e.dr, e.loudness, e.origin)
+            }
+            None => (None, None, None, None),
         };
+        if wants & ORIGIN != 0 {
+            let found = origin::found(track, origin);
+            let _ = out.origin.send(News::Measured(id(), Some(found)));
+        }
         if wants & SOUND != 0 {
             let _ = out
                 .sounds

@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::ErrorKind;
 use std::ops::Range;
-use std::panic::{UnwindSafe, catch_unwind};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::Sender;
@@ -45,6 +45,9 @@ pub struct Track {
     /// Of a track of the PC on the phone: its folder, from the music folder on. Empty otherwise.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub folder: String,
+    /// Of a track of the PC on the phone: it shares its file with the rest of the album.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub inside: bool,
 }
 
 /// How faithful a file is to the recording, for the filters of the library.
@@ -89,7 +92,7 @@ impl Track {
         // Tracks without an album stay together by folder instead of forming one giant album.
         let album = if self.album.is_empty() {
             self.id
-                .path()
+                .file()
                 .and_then(Path::parent)
                 .map(|p| p.to_string_lossy().into_owned())
                 .unwrap_or_default()
@@ -209,7 +212,7 @@ impl Library {
             let title = match first.album.as_str() {
                 "" => first
                     .id
-                    .path()
+                    .file()
                     .and_then(Path::parent)
                     .and_then(|p| p.file_name())
                     .map_or("Sem álbum".into(), |n| n.to_string_lossy().into_owned()),
@@ -539,7 +542,7 @@ fn whole_names(tracks: &[Track]) -> HashSet<String> {
     let mut names: HashSet<&str> = HashSet::new();
     for t in tracks {
         names.insert(&t.album_artist);
-        let folder = t.id.path().and_then(Path::parent).and_then(Path::parent);
+        let folder = t.id.file().and_then(Path::parent).and_then(Path::parent);
         if let Some(name) = folder.and_then(Path::file_name).and_then(|n| n.to_str()) {
             names.insert(name);
         }
@@ -582,7 +585,7 @@ fn artist_in_file_name(t: &Track) -> Option<String> {
 fn join_guests(tracks: &mut [Track]) {
     let mut groups: HashMap<(PathBuf, String, String), Vec<usize>> = HashMap::new();
     for (i, t) in tracks.iter().enumerate() {
-        let Some(folder) = t.id.path().and_then(Path::parent) else {
+        let Some(folder) = t.id.file().and_then(Path::parent) else {
             continue;
         };
         if t.album.is_empty() {
@@ -717,16 +720,21 @@ fn scan_with(
     events: &Sender<ScanEvent>,
 ) {
     allow_large_covers();
-    let known: HashMap<PathBuf, Arc<Track>> = known
-        .into_iter()
-        .filter_map(|t| Some((t.id.path()?.to_path_buf(), t)))
-        .collect();
-    let mut found: BTreeMap<PathBuf, Track> = BTreeMap::new();
+    // A file with a whole album has many.
+    let mut files: HashMap<PathBuf, Vec<Arc<Track>>> = HashMap::new();
+    for t in known {
+        if let Some(path) = t.id.file() {
+            files.entry(path.to_path_buf()).or_default().push(t);
+        }
+    }
+    let known = files;
+    let mut found: BTreeMap<PathBuf, Vec<Track>> = BTreeMap::new();
     let mut unreadable: Vec<(PathBuf, String)> = Vec::new();
     for folder in folders {
         // Whether everything in the folder was seen, so that what is missing was really deleted.
         let mut complete = folder.is_dir();
         let entries = complete.then(|| walk(folder));
+        let mut sheets = Vec::new();
         for entry in entries.into_iter().flatten() {
             let entry = match entry {
                 Ok(entry) => entry,
@@ -745,7 +753,12 @@ fn scan_with(
                 .unwrap_or_default();
             // What Android keeps in its trash stays in the folder under such a name.
             let trashed = (entry.file_name().to_string_lossy()).starts_with(".trashed-");
-            if !EXTENSIONS.contains(&ext.as_str())
+            if ext == "cue" && !trashed && !entry.file_type().is_dir() {
+                sheets.push(path.to_path_buf());
+                continue;
+            }
+            let disc = ext == "iso";
+            if !(disc || EXTENSIONS.contains(&ext.as_str()))
                 || trashed
                 || entry.file_type().is_dir()
                 || found.contains_key(path)
@@ -761,36 +774,70 @@ fn scan_with(
                 .ok()
                 .and_then(|m| m.duration_since(UNIX_EPOCH).ok())
                 .map_or(0, |d| d.as_secs());
-            let old = known.get(path);
-            let track = match old {
-                Some(t) if t.modified == modified && t.size == meta.len() => Track::clone(t),
-                _ => match guarded(|| read(path)) {
-                    Ok(mut t) => {
-                        t.modified = modified;
-                        t.size = meta.len();
-                        t.added = old.map_or(now, |o| o.added);
-                        t
-                    }
-                    Err(Unread::Gone) => {
-                        complete = false;
-                        continue;
-                    }
-                    Err(Unread::Because(reason)) => {
-                        unreadable.push((path.to_path_buf(), reason.into()));
-                        // It may only be in use. With its old date it is read again next time.
-                        match old {
-                            Some(t) => Track::clone(t),
-                            None => continue,
-                        }
-                    }
-                },
+            let old = known.get(path).map_or(&[][..], Vec::as_slice);
+            let whole = || old.iter().find(|t| t.id.path().is_some());
+            let same = |t: &&Arc<Track>| t.modified == modified && t.size == meta.len();
+            let reading = || match whole().filter(same) {
+                Some(t) => Ok(vec![Track::clone(t)]),
+                None if disc => read_disc(path),
+                None => Ok(vec![read(path)?]),
             };
-            found.insert(path.to_path_buf(), track);
+            let mut tracks = match guarded(reading) {
+                Ok(tracks) => tracks,
+                Err(Unread::Gone) => {
+                    complete = false;
+                    continue;
+                }
+                Err(Unread::Because(reason)) => {
+                    unreadable.push((path.to_path_buf(), reason.into()));
+                    // It may only be in use. With its old date it is read again next time.
+                    if !old.is_empty() {
+                        let old = old.iter().map(|t| Track::clone(t)).collect();
+                        found.insert(path.to_path_buf(), old);
+                    }
+                    continue;
+                }
+            };
+            let added = old.iter().map(|t| t.added).min().unwrap_or(now);
+            for t in &mut tracks {
+                (t.modified, t.added) = (modified, added);
+                if !disc {
+                    t.size = meta.len();
+                }
+            }
+            // Only a long file may have an album inside.
+            if let [one] = &tracks[..]
+                && one.seconds > 600.0
+            {
+                let cut = catch_unwind(|| crate::cue::cut_by_itself(one)).unwrap_or_default();
+                if !cut.is_empty() {
+                    tracks = cut;
+                }
+            }
+            if tracks.is_empty() {
+                continue;
+            }
+            found.insert(path.to_path_buf(), tracks);
             if found.len().is_multiple_of(25) {
                 let _ = events.send(ScanEvent::Progress(found.len()));
             }
         }
-        let mut missing: Vec<(&PathBuf, &Arc<Track>)> = known
+        for sheet in sheets {
+            let Some(dir) = sheet.parent() else { continue };
+            let here: Vec<PathBuf> = (found.keys())
+                .filter(|p| p.parent() == Some(dir))
+                .cloned()
+                .collect();
+            let whole = |path: &Path| match &found.get(path)?[..] {
+                [one] if one.id.path().is_some() => Some(one.clone()),
+                _ => None,
+            };
+            let cut = catch_unwind(AssertUnwindSafe(|| {
+                crate::cue::cut_beside(&sheet, &here, whole)
+            }));
+            found.extend(cut.unwrap_or_default());
+        }
+        let mut missing: Vec<(&PathBuf, &Vec<Arc<Track>>)> = known
             .iter()
             .filter(|(path, _)| path.starts_with(folder) && !found.contains_key(*path))
             .collect();
@@ -810,8 +857,9 @@ fn scan_with(
         } else {
             unreadable.retain(|(path, _)| !path.starts_with(folder));
         }
-        for (path, t) in missing {
-            found.insert(path.clone(), Track::clone(t));
+        for (path, tracks) in missing {
+            let tracks = tracks.iter().map(|t| Track::clone(t)).collect();
+            found.insert(path.clone(), tracks);
         }
     }
     if let Some((path, reason)) = unreadable.first() {
@@ -822,7 +870,7 @@ fn scan_with(
         ));
     }
     let _ = events.send(ScanEvent::Done {
-        tracks: found.into_values().collect(),
+        tracks: found.into_values().flatten().collect(),
         unreadable,
     });
 }
@@ -859,8 +907,20 @@ impl Unread {
 }
 
 /// One strange file must not stop the scan.
-pub fn guarded(read: impl FnOnce() -> Result<Track, Unread> + UnwindSafe) -> Result<Track, Unread> {
-    catch_unwind(read).unwrap_or(Err(DAMAGED))
+pub fn guarded<T>(read: impl FnOnce() -> Result<T, Unread>) -> Result<T, Unread> {
+    catch_unwind(AssertUnwindSafe(read)).unwrap_or(Err(DAMAGED))
+}
+
+/// The tracks of the image of a SACD; none when it is of another kind of disc.
+fn read_disc(path: &Path) -> Result<Vec<Track>, Unread> {
+    match crate::sacd::tracks(path) {
+        Ok(tracks) => Ok(tracks.unwrap_or_default()),
+        Err(e) => {
+            crate::log::write(&format!("{}: {e:#}", path.display()));
+            let io = e.downcast_ref::<std::io::Error>();
+            Err(io.map_or(DAMAGED, Unread::of))
+        }
+    }
 }
 
 pub fn read(path: &Path) -> Result<Track, Unread> {
@@ -871,12 +931,7 @@ pub fn read(path: &Path) -> Result<Track, Unread> {
         Some(Ok(head)) => Some(head),
         Some(Err(e)) => {
             crate::log::write(&format!("{}: {e:#}", path.display()));
-            let compressed = e.to_string().contains("DST");
-            return Err(if compressed {
-                Unread::Because("O arquivo DFF está comprimido em DST, que o sixhz não toca")
-            } else {
-                DAMAGED
-            });
+            return Err(DAMAGED);
         }
         None => None,
     };
@@ -1456,7 +1511,63 @@ pub mod tests {
 
     #[test]
     fn a_crash_in_one_file_is_only_an_unreadable_file() {
-        assert_eq!(guarded(|| panic!("strange tags")), Err(DAMAGED));
+        let odd: Result<Track, Unread> = guarded(|| panic!("strange tags"));
+        assert_eq!(odd, Err(DAMAGED));
+    }
+
+    /// The sound of a track from a place on.
+    pub fn sound_of(id: &TrackId, from: f64) -> Vec<i32> {
+        use crate::source::{LocalFiles, MusicSource};
+        let media = LocalFiles.open(id).unwrap();
+        let mut source = crate::decode::Source::open(media, from).unwrap();
+        let (mut all, mut block) = (Vec::new(), Vec::new());
+        while source.next(&mut block).unwrap().is_some() {
+            all.extend_from_slice(&block);
+        }
+        all
+    }
+
+    #[test]
+    fn an_album_in_one_file_becomes_its_tracks() {
+        let dir = temp("one file");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let wav = temp("one-file.wav");
+        let music = noise(44_100 * 2 * 7 / 2, 16);
+        write_wav(&wav, &music, 44_100, 2, 16);
+        let flac = dir.join("Noite.flac");
+        if !ffmpeg(&["-i", wav.to_str().unwrap(), flac.to_str().unwrap()]) {
+            return;
+        }
+        std::fs::write(dir.join("Noite.cue"), crate::cue::tests::SHEET).unwrap();
+        let plain = vec![0x69; 4704 * 2 * 8];
+        let disc = crate::sacd::tests::disc("library", &plain, 3, false);
+        std::fs::rename(&disc, dir.join("Azul.iso")).unwrap();
+        std::fs::write(dir.join("linux.iso"), [0; 64]).unwrap();
+
+        let (tracks, unreadable) = run(WalkDir::new, &dir, &[]);
+        assert!(unreadable.is_empty(), "{unreadable:?}");
+        assert_eq!(names(&tracks), ["Canção", "Dois", "Faixa 03", "Um", "Um"]);
+        let mut cut: Vec<&Track> = tracks.iter().filter(|t| t.album == "Noite").collect();
+        cut.sort_by_key(|t| t.number);
+        // One after the other they are the file, sample by sample.
+        let all: Vec<i32> = cut.iter().flat_map(|t| sound_of(&t.id, 0.0)).collect();
+        assert!(all == music);
+        let late = sound_of(&cut[1].id, 0.5);
+        let at = (85 * 588 + 22_050) * 2;
+        assert!(late == music[at..150 * 588 * 2]);
+        assert!(sound_of(&cut[1].id, 30.0).is_empty());
+
+        // Nothing changed: the same again. Without the sheet it is one track.
+        let known: Vec<_> = tracks.iter().cloned().map(Arc::new).collect();
+        assert_eq!(run(WalkDir::new, &dir, &known).0, tracks);
+        let lib = Library::new(tracks);
+        assert_eq!(lib.albums.len(), 2);
+        std::fs::remove_file(dir.join("Noite.cue")).unwrap();
+        let (tracks, _) = run(WalkDir::new, &dir, &known);
+        let whole = tracks.iter().find(|t| t.codec == "FLAC").unwrap();
+        assert_eq!(whole.id, TrackId::local(&flac));
+        assert_eq!(tracks.len(), 3);
     }
 
     /// A sound file titled "Com capa", with a cover larger than lofty takes by default. Returns the

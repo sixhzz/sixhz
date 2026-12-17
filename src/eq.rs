@@ -366,6 +366,74 @@ impl Svf {
     }
 }
 
+/// What a low volume gains in bass and treble, in two shelves. See [`crate::shape::Loudness`].
+struct Contour {
+    rate: f64,
+    target: [f32; 2],
+    now: [f32; 2],
+    shelves: [Svf; 2],
+    memory: Vec<[[f64; 2]; 2]>,
+}
+
+impl Contour {
+    /// The sound is turned down by this while it acts, so that the bass fits, and up again with the
+    /// volume, which takes away more than the bass gained.
+    const ROOM: f64 = 0.25;
+
+    fn is_idle(&self) -> bool {
+        self.target == [0.0; 2] && self.now == [0.0; 2]
+    }
+
+    fn prepare(&mut self, rate: f64, channels: usize) {
+        if (self.rate, self.memory.len()) != (rate, channels) {
+            (self.rate, self.now) = (rate, self.target);
+            self.memory = vec![[[0.0; 2]; 2]; channels];
+            self.rebuild();
+        }
+    }
+
+    fn rebuild(&mut self) {
+        let shelf = |kind, hz, gain| Filter {
+            kind,
+            hz,
+            gain,
+            q: 0.5,
+            on: true,
+        };
+        let [bass, treble] = self.now;
+        self.shelves = [
+            Svf::new(shelf(Kind::LowShelf, 120.0, bass), self.rate),
+            Svf::new(shelf(Kind::HighShelf, 9000.0, treble), self.rate),
+        ];
+    }
+
+    fn run(&mut self, sound: &mut [f64]) {
+        let channels = self.memory.len();
+        for part in sound.chunks_mut(STEP * channels) {
+            if self.now != self.target {
+                // Steps too small to hear.
+                for (now, target) in self.now.iter_mut().zip(self.target) {
+                    *now += (target - *now).clamp(-0.03, 0.03);
+                }
+                self.rebuild();
+            }
+            for frame in part.chunks_mut(channels) {
+                for (x, memory) in frame.iter_mut().zip(&mut self.memory) {
+                    for (shelf, m) in self.shelves.iter().zip(memory) {
+                        *x = shelf.run(*x, shelf.mix, m);
+                    }
+                    *x *= Contour::ROOM;
+                }
+            }
+        }
+        for m in self.memory.iter_mut().flatten().flatten() {
+            if m.abs() < 1e-9 {
+                *m = 0.0;
+            }
+        }
+    }
+}
+
 /// Applies an [`Equalizer`] to samples, moving to new values little by little so nothing clicks.
 pub struct Processor {
     rate: f64,
@@ -382,6 +450,10 @@ pub struct Processor {
     crossfeed: Crossfeeder,
     /// Comes before everything else.
     room: Room,
+    /// Comes after the room.
+    contour: Contour,
+    /// What the volume has to give back of the last sound that came out.
+    makeup: f64,
     /// What comes in, in full precision.
     sound: Vec<f64>,
     frame: Vec<f64>,
@@ -410,6 +482,14 @@ impl Processor {
             memory: Vec::new(),
             crossfeed: Crossfeeder::new(),
             room: Room::default(),
+            contour: Contour {
+                rate: 0.0,
+                target: [0.0; 2],
+                now: [0.0; 2],
+                shelves: [Svf::default(); 2],
+                memory: Vec::new(),
+            },
+            makeup: 1.0,
             sound: Vec::new(),
             frame: Vec::new(),
             out: Vec::new(),
@@ -431,6 +511,21 @@ impl Processor {
         self.room.set(impulse);
     }
 
+    /// What the bass and the treble gain at the volume of now, in decibels.
+    pub fn set_loudness(&mut self, gains: [f32; 2]) {
+        self.contour.target = gains;
+    }
+
+    /// The sound that came out last must be made louder by this, together with the volume.
+    pub fn makeup(&self) -> f64 {
+        self.makeup
+    }
+
+    /// What [`Processor::process`] gave last.
+    pub fn last(&self) -> &[i32] {
+        &self.out
+    }
+
     /// Frames that still come out after the music ends.
     pub fn tail(&self) -> usize {
         self.room.tail()
@@ -448,6 +543,7 @@ impl Processor {
         }
         self.crossfeed.prepare(rate);
         self.room.prepare(rate, self.channels);
+        self.contour.prepare(self.rate, self.channels);
     }
 
     /// Forgets the sound before, when another track or place starts.
@@ -459,7 +555,8 @@ impl Processor {
     /// True while there is nothing to do, and the samples should not come through here.
     pub fn is_idle(&self) -> bool {
         let crossfeed = self.channels == 2 && !self.crossfeed.is_idle();
-        self.target.is_flat() && self.now.is_flat() && !crossfeed && self.room.is_idle()
+        let flat = self.target.is_flat() && self.now.is_flat() && self.contour.is_idle();
+        flat && !crossfeed && self.room.is_idle()
     }
 
     fn rebuild(&mut self) {
@@ -503,6 +600,11 @@ impl Processor {
         sound.clear();
         sound.extend(samples.iter().map(|&s| f64::from(s)));
         self.room.run(&mut sound);
+        self.makeup = 1.0;
+        if !self.contour.is_idle() {
+            self.contour.run(&mut sound);
+            self.makeup = 1.0 / Contour::ROOM;
+        }
         for part in sound.chunks(STEP * self.channels) {
             let mut sides = self.sides();
             let mut mixes = self.filters.map(|f| f.mix);

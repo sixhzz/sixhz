@@ -91,6 +91,8 @@ pub enum Permission {
     Notifications = 1,
     /// BLUETOOTH_CONNECT, from Android 12.
     Bluetooth = 2,
+    /// Every file, from Android 11: without it CUE and ISO files cannot be seen.
+    Files = 3,
 }
 
 /// The shared folders where Android keeps music and downloads, on the phone and on a memory card.
@@ -486,15 +488,26 @@ pub fn rerouted() {
 /// Holds the volume of Android under the limit of the output that plays, and only while it plays.
 /// A DAC played to without Android has a volume of its own, limited in `usb.rs`.
 pub fn hold_volume() {
-    let playing = PLAYER.get().is_some_and(|p| p.is_playing());
-    let most = if playing {
+    let playing = PLAYER.get().filter(|p| p.is_playing());
+    let most = if let Some(player) = playing {
         let changes = output_changes();
         let mut known = lock(&KNOWN);
         if known.as_ref().is_none_or(|k| k.0 != changes) {
             *known = Some((changes, outputs()));
         }
         let outs = known.as_ref().map_or(&[][..], |k| &k.1);
-        outs::real(outs, routed()).map_or(1.0, |out| crate::limits::of(&out.chosen()))
+        let out = outs::real(outs, routed()).map(outs::Out::chosen);
+        let dac = player
+            .output()
+            .0
+            .filter(|id| id.starts_with(crate::output::USB));
+        if let Some(out) = dac.map(|id| outs::Chosen::dac(&id)).or(out.clone()) {
+            player.heard_on(&out.key());
+        }
+        if player.shaping().loudness.on {
+            player.set_system_volume(system_volume());
+        }
+        out.map_or(1.0, |out| crate::limits::of(&out))
     } else {
         1.0
     };
@@ -503,6 +516,15 @@ pub fn hold_volume() {
         let args = [JValue::Int(percent)];
         tell(jni_str!("limit"), jni_sig!("(I)V"), &args);
     }
+}
+
+/// The position of the music volume of Android, from 0 to 1.
+fn system_volume() -> f32 {
+    let position = java(|env, class| {
+        let position = env.call_static_method(class, jni_str!("volume"), jni_sig!("()F"), &[]);
+        position?.f()
+    });
+    if position > 0.0 { position } else { 1.0 }
 }
 
 /// The codec of the Bluetooth headphones, asked of Android once a second at most.

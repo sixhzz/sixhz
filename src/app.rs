@@ -106,6 +106,9 @@ pub enum Action {
     Details(Arc<Track>),
     /// Opens the window with the picture to share of the track.
     Card(Arc<Track>),
+    Spectrum(Arc<Track>),
+    /// Compares an album with the rips of others: its title and its tracks.
+    Rip(String, Vec<Arc<Track>>),
     Play(Vec<Arc<Track>>, usize),
     PlayShuffled(Vec<Arc<Track>>),
     PlayInOrder(Vec<Arc<Track>>, usize),
@@ -171,6 +174,7 @@ const SOUNDS: &str = "a análise das músicas";
 const LEVELS: &str = "o volume das faixas";
 const DYNAMICS: &str = "a faixa dinâmica das músicas";
 const VERIFIED: &str = "a verificação dos arquivos";
+const ORIGINS: &str = "a análise da origem dos arquivos";
 const LISTENS: &str = "o que você ouviu";
 const LIBRARY: &str = "a biblioteca";
 /// How long a save that failed waits before it is tried again.
@@ -309,6 +313,9 @@ pub struct App {
     /// The `Levels::version` the player last got.
     levels_sent: u64,
     pub dynamics: crate::dr::Dynamics,
+    pub origins: crate::origin::Origins,
+    pub spectrum: Option<crate::spectrum::Look>,
+    pub rip: Option<crate::rip::Check>,
     pub verifier: crate::verify::Verifier,
     pub organizer: crate::organize::Organizer,
     /// The window "Detalhes do arquivo", while it is open.
@@ -348,6 +355,8 @@ pub struct App {
     default_device: Option<String>,
     /// The device changes the list above has seen.
     devices_seen: u64,
+    /// The output whose equalizer is shown. See [`Player::heard_on`].
+    heard_at: String,
     pub actions: Vec<Action>,
     toast: Option<(String, Instant)>,
     undo: Option<(String, Instant, Undo)>,
@@ -477,6 +486,7 @@ impl App {
             player.set_out_rate(settings.out_rate);
             player.set_equalizer(settings.equalizer.clone());
             player.set_crossfade(settings.crossfade);
+            player.set_shaping(settings.shaping.clone());
         }
         player.readout().turn_off(settings.basic);
         let dir = store.dir().to_path_buf();
@@ -495,7 +505,10 @@ impl App {
             sounds: Sounds::new((work.clone(), measures.sounds)),
             levels: Levels::new((work.clone(), measures.loudness)),
             levels_sent: 0,
-            dynamics: crate::dr::Dynamics::new((work, measures.dr)),
+            dynamics: crate::dr::Dynamics::new((work.clone(), measures.dr)),
+            origins: crate::origin::Origins::new((work, measures.origin)),
+            spectrum: None,
+            rip: None,
             verifier: crate::verify::Verifier::new(store.verified()),
             organizer: Default::default(),
             details: None,
@@ -531,6 +544,7 @@ impl App {
             devices: output::list_devices(),
             default_device: output::default_device(),
             devices_seen: 0,
+            heard_at: String::new(),
             actions: Vec::new(),
             toast: None,
             undo: None,
@@ -553,6 +567,7 @@ impl App {
             queue_checked: (Instant::now(), false),
             settings,
         };
+        app.share_equalizers();
         app.expect_output();
         app.apply_room();
         app.saved_queue = app.store.queue();
@@ -612,6 +627,7 @@ impl App {
         }
         self.sounds.follow(&self.lib);
         self.dynamics.follow(&self.lib);
+        self.origins.follow(&self.lib);
         self.follow_levels();
     }
 
@@ -625,7 +641,62 @@ impl App {
     fn expect_output(&self) {
         if let Some(id) = self.output_id() {
             self.player.expect_output(id);
+            self.player.heard_on(id);
         }
+    }
+
+    /// Gives the player the equalizer of each output, when they have their own.
+    fn share_equalizers(&self) {
+        let own = self.settings.own_equalizers && !self.settings.basic;
+        let all = || self.settings.equalizers.clone().into_iter().collect();
+        self.player.set_own_equalizers(own.then(all));
+    }
+
+    /// Shows the equalizer of the output that plays now. One that is new starts with that of now.
+    fn follow_own_equalizer(&mut self) {
+        let at = self.player.heard_at();
+        if at == self.heard_at {
+            return;
+        }
+        self.heard_at = at;
+        if !self.settings.own_equalizers || self.settings.basic {
+            return;
+        }
+        match self.settings.equalizers.get(&self.heard_at) {
+            Some(own) => self.settings.equalizer = own.clone(),
+            None => self.keep_own_equalizer(),
+        }
+        self.player.set_equalizer(self.equalizer());
+        self.changed();
+    }
+
+    /// What the equalizer is now belongs to the output of now.
+    fn keep_own_equalizer(&mut self) {
+        if self.settings.own_equalizers && !self.settings.basic && !self.heard_at.is_empty() {
+            let (at, own) = (self.heard_at.clone(), self.settings.equalizer.clone());
+            self.settings.equalizers.insert(at, own);
+            self.share_equalizers();
+        }
+    }
+
+    pub fn set_own_equalizers(&mut self, own: bool) {
+        self.settings.own_equalizers = own;
+        self.keep_own_equalizer();
+        self.share_equalizers();
+        self.changed();
+    }
+
+    pub fn set_shaping(&mut self, shaping: crate::shape::Shaping) {
+        self.settings.shaping = shaping;
+        self.apply_shaping();
+        self.changed();
+    }
+
+    fn apply_shaping(&self) {
+        self.player.set_shaping(match self.settings.basic {
+            true => Default::default(),
+            false => self.settings.shaping.clone(),
+        });
     }
 
     fn look_at_devices(&mut self) {
@@ -655,6 +726,8 @@ impl App {
         self.player.set_equalizer(self.equalizer());
         self.player.set_crossfade(self.crossfade());
         self.apply_room();
+        self.apply_shaping();
+        self.share_equalizers();
         self.player
             .set_dsd(dsd_way(&self.settings), self.settings.dsd_level);
         let exclusive = self.settings.exclusive && !basic;
@@ -671,6 +744,9 @@ impl App {
             self.save_sounds();
             self.save_levels();
             self.save_dynamics();
+            self.save_origins();
+            self.spectrum = None;
+            self.rip = None;
             self.verifier.cancel();
             self.measure_anew(ctx);
             self.vibe = VibePage::default();
@@ -698,7 +774,8 @@ impl App {
         let (work, measures) = crate::analysis::start(ctx, sources, dir);
         self.sounds = Sounds::new((work.clone(), measures.sounds));
         self.levels = Levels::new((work.clone(), measures.loudness));
-        self.dynamics = crate::dr::Dynamics::new((work, measures.dr));
+        self.dynamics = crate::dr::Dynamics::new((work.clone(), measures.dr));
+        self.origins = crate::origin::Origins::new((work, measures.origin));
     }
 
     /// The equalizer that acts: none in the basic mode.
@@ -807,6 +884,8 @@ impl App {
         self.save_levels();
         self.dynamics.relink(moved);
         self.save_dynamics();
+        self.origins.relink(moved);
+        self.save_origins();
         let lib = self.lib.clone();
         let find = |id: &TrackId| lib.track(moved.get(id)?).cloned();
         self.player.relink(find);
@@ -917,6 +996,7 @@ impl App {
 
     pub fn set_equalizer(&mut self, equalizer: Equalizer) {
         self.settings.equalizer = equalizer;
+        self.keep_own_equalizer();
         self.player.set_equalizer(self.equalizer());
         self.changed();
     }
@@ -953,6 +1033,18 @@ impl App {
             let result = self.store.save_dynamics(&saved);
             if self.saved(DYNAMICS, result) {
                 self.dynamics.saved();
+            }
+        }
+    }
+
+    fn save_origins(&mut self) {
+        if self.waiting(ORIGINS) {
+            return;
+        }
+        if let Some(saved) = self.origins.save() {
+            let result = self.store.save_origins(&saved);
+            if self.saved(ORIGINS, result) {
+                self.origins.saved();
             }
         }
     }
@@ -1182,6 +1274,7 @@ impl App {
             self.devices_seen = self.player.devices();
             self.look_at_devices();
         }
+        self.follow_own_equalizer();
         let started = self.player.started();
         if started != self.started {
             self.started = started;
@@ -1202,6 +1295,9 @@ impl App {
         }
         if self.dynamics.update() {
             self.save_dynamics();
+        }
+        if self.origins.update(&self.lib) {
+            self.save_origins();
         }
         self.send_levels();
         if let Some(text) = self.verifier.update(&self.lib) {
@@ -1556,6 +1652,13 @@ impl App {
                 }
                 Action::Details(track) => self.open_details(ctx, track),
                 Action::Card(track) => self.open_card(ctx, track),
+                Action::Rip(title, tracks) => {
+                    let check = crate::rip::Check::start(ctx, self.sources(), &title, &tracks);
+                    self.rip = Some(check);
+                }
+                Action::Spectrum(track) => {
+                    self.spectrum = Some(crate::spectrum::Look::open(ctx, self.sources(), track));
+                }
                 Action::Back => self.go_back(),
                 Action::Play(tracks, start) => self.play(tracks, start),
                 Action::PlayInOrder(tracks, start) => {
@@ -2449,6 +2552,7 @@ impl App {
                     cast: None,
                     wireless: None,
                     extras: self.player.extras(),
+                    shaping: self.player.shaping(),
                 };
                 signal_chain(ui, Some(&path), &chain);
                 let readout = self.player.readout();
@@ -2529,6 +2633,7 @@ impl App {
                         cast: Some(name.to_string()),
                         wireless: None,
                         extras: Vec::new(),
+                        shaping: Default::default(),
                     };
                     signal_chain(ui, None, &chain);
                 } else {
@@ -3083,6 +3188,8 @@ impl eframe::App for App {
         self.dialogs(&ctx);
         self.details(&ctx);
         self.card_window(&ctx);
+        self.spectrum_window(&ctx);
+        self.rip_window(&ctx);
         crate::organize::window(self, &ctx);
         self.toast(&ctx);
         open::overlay(&ctx);
@@ -3100,6 +3207,8 @@ impl eframe::App for App {
         self.save_levels();
         self.dynamics.update();
         self.save_dynamics();
+        self.origins.update(&self.lib);
+        self.save_origins();
         self.verifier.cancel();
         self.save_verified();
         self.save_queue();

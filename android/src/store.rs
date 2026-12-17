@@ -12,6 +12,7 @@ use crate::queue::SavedQueue;
 use crate::tuning::Preset;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -31,6 +32,11 @@ pub struct Settings {
     /// The most the volume may be on each output.
     pub limits: crate::limits::Limits,
     pub equalizer: Equalizer,
+    /// Each output keeps an equalizer of its own, by [`Chosen::key`].
+    pub own_equalizers: bool,
+    pub equalizers: BTreeMap<String, Equalizer>,
+    /// The filter for other rates, the dither and the loudness.
+    pub shaping: crate::shape::Shaping,
     /// The impulse that corrects the room or the headphones.
     pub room: crate::room::Choice,
     /// The equalizers the listener gave a name.

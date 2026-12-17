@@ -6,13 +6,18 @@ Player de música em alta resolução para Windows e Android, leve e escrito em 
 
 ## O que faz
 
-- Toca FLAC, ALAC, WAV, AIFF, MP3, AAC, Ogg Vorbis e DSD (DSF e DFF, sem compressão DST).
+- Toca FLAC, ALAC, WAV, AIFF, MP3, AAC, Ogg Vorbis e DSD (DSF, DFF e ISO de SACD). Álbuns em um arquivo só, com CUE, aparecem com as faixas separadas.
 - DSD convertido para PCM ou, com o volume em 100% e sem nenhum ajuste de som, sem mudança por DoP. Não dá para mudar o volume de um DSD puro, então em qualquer outro caso ele vira PCM.
 - Mais de 2 canais: inteiros no DAC que os tem, ou misturados em 2.
 - Botões de anterior, tocar/pausar e próxima na miniatura da barra de tarefas.
 - Modo exclusivo (WASAPI): o áudio vai direto ao DAC, na resolução original de cada faixa.
 - Taxa de saída: se o dispositivo não aceita a taxa de uma faixa no modo exclusivo, o sixhz converte com alta qualidade para a melhor que ele aceita. Também dá para escolher sempre uma taxa.
 - Passa de uma faixa para outra sem pausa, quando as duas têm o mesmo formato. Se quiser, uma entra suave sobre a outra (crossfade).
+- Filtros de reamostragem (fase linear, fase mínima ou corte suave) e dither à escolha (TPDF, TPDF agudo, noise shaping ou nenhum).
+- Compensação de loudness: mais graves e agudos conforme o volume baixa.
+- Um equalizador para cada saída, que troca sozinho com o fone, a caixa ou o DAC.
+- No PC, atraso e polaridade de cada caixa, e corte para subwoofer em dispositivos com saída para ele.
+- Espectrograma, detector de falso hi-res e conferência de CDs ripados no AccurateRip.
 - Correção de sala por convolução, com um arquivo de impulso (WAV) feito no REW, no rePhase e em outros.
 - Mostra o caminho real do som e só diz "bit-perfect" quando nada é alterado.
 - Medidor de nível (pico e RMS) nos detalhes da qualidade e, se quiser, ao lado do volume.
@@ -134,6 +139,10 @@ Ajustes, playlists, a fila, o índice da biblioteca e o que você ouviu (`listen
 | `dsd.rs` | Arquivos DSF e DFF, para PCM, DoP ou DSD nativo |
 | `eq.rs`, `eq_page.rs` | Equalizador e balanço, e a página deles |
 | `room.rs`, `room_page.rs` | Correção de sala por convolução |
+| `shape.rs`, `shape_page.rs`, `speakers.rs` | Filtro, dither, loudness, atraso das caixas e subwoofer |
+| `origin.rs`, `spectrum.rs` | Detector de falso hi-res e espectrograma |
+| `rip.rs` | Conferência no AccurateRip |
+| `cue.rs`, `sacd.rs`, `dst.rs` | Álbuns em um arquivo só: CUE e ISO de SACD, e a compressão DST |
 | `blend.rs`, `onward.rs` | Crossfade, e o que vem depois do álbum ou da pasta |
 | `output.rs` | PCM para o dispositivo, por WASAPI (no Android, por AAudio) |
 | `signal.rs` | O caminho do som na tela |

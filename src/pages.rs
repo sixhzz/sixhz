@@ -87,6 +87,7 @@ pub struct PageState {
     focus: Option<Id>,
     all_unreadable: bool,
     all_problems: bool,
+    all_doubtful: bool,
     licenses: Option<Licenses>,
 }
 
@@ -526,9 +527,31 @@ impl App {
                             {
                                 crate::dr::chip(ui, dr);
                             }
+                            let odd = |t: &&Arc<Track>| self.origins.is_doubtful(t);
+                            if !self.settings.basic
+                                && let Some(track) = album.tracks.iter().find(odd)
+                            {
+                                let text = RichText::new("Origem suspeita").font(bold(12.0));
+                                ui.label(text.color(theme().accent))
+                                    .on_hover_text(self.origins.describe(track));
+                            }
                         });
                         ui.add_space(8.0);
                         self.play_buttons(ui, &album.tracks);
+                        if !self.settings.basic && crate::rip::is_cd(&album.tracks) {
+                            ui.add_space(6.0);
+                            let hint = "Compara com as ripagens de outras pessoas pela internet. \
+                                        Só vai o número que identifica o CD";
+                            let check = text_button(
+                                ui,
+                                "Conferir no AccurateRip",
+                                "Conferir no AccurateRip",
+                            );
+                            if check.on_hover_text(hint).clicked() {
+                                let tracks = album.tracks.clone();
+                                (self.actions).push(Action::Rip(album.title.clone(), tracks));
+                            }
+                        }
                     });
                 });
                 ui.add_space(18.0);
@@ -1241,9 +1264,12 @@ impl App {
                 let name = first.map_or(&track.album_artist, |c| &self.lib.artists[c.artist].name);
                 chosen = Some(Action::Go(View::Artist(name.clone())));
             }
-            let known = track.id.path().is_some() && !self.settings.basic;
+            let known = track.id.file().is_some() && !self.settings.basic;
             if known && ui.button("Detalhes do arquivo").clicked() {
                 chosen = Some(Action::Details(track.clone()));
+            }
+            if !self.settings.basic && ui.button("Espectrograma").clicked() {
+                chosen = Some(Action::Spectrum(track.clone()));
             }
             if !self.settings.basic && ui.button("Card para compartilhar").clicked() {
                 chosen = Some(Action::Card(track.clone()));
@@ -1824,6 +1850,7 @@ impl App {
                     Com o volume do sixhz em 100%, a reprodução é bit-perfect.";
         ui.add(Label::new(RichText::new(text).color(theme().muted)).wrap());
         self.rate_choice(ui);
+        self.filter_choice(ui);
         self.dsd_choice(ui);
         ui.add_space(12.0);
         let mut on = self.settings.meter;
@@ -2009,6 +2036,30 @@ impl App {
             ui.label(RichText::new(text).font(bold(14.0)));
             ui.add_space(4.0);
             file_list(ui, &self.verifier.problems, &mut self.pages.all_problems);
+        }
+        ui.add_space(24.0);
+        ui.label(RichText::new("Falso hi-res").font(bold(16.0)));
+        note(
+            ui,
+            "Procura arquivos de 24 bits que só têm 16, e FLACs que parecem feitos de um MP3 ou de \
+             uma taxa menor. A conta dos bits é exata; o resto é uma estimativa pelo som.",
+        );
+        let left = self.origins.missing();
+        if left > 0 {
+            note(
+                ui,
+                &format!("Falta analisar {}.", count(left, "arquivo", "arquivos")),
+            );
+        }
+        let all = self.origins.doubtful.len();
+        if all > 0 {
+            ui.add_space(8.0);
+            let text = count(all, "arquivo suspeito", "arquivos suspeitos");
+            ui.label(RichText::new(text).font(bold(14.0)));
+            ui.add_space(4.0);
+            file_list(ui, &self.origins.doubtful, &mut self.pages.all_doubtful);
+        } else if left == 0 {
+            note(ui, "Nenhum arquivo suspeito na biblioteca.");
         }
     }
 }
@@ -2421,7 +2472,7 @@ fn error_text(ui: &mut Ui, text: &str) {
 }
 
 /// One of a few choices side by side.
-fn chip(ui: &mut Ui, chosen: bool, text: &str) -> Response {
+pub fn chip(ui: &mut Ui, chosen: bool, text: &str) -> Response {
     let ink = if chosen { theme().text } else { theme().muted };
     ui.selectable_label(chosen, RichText::new(text).font(bold(14.0)).color(ink))
 }

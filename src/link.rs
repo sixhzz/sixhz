@@ -19,6 +19,8 @@ pub const COOKIE: &str = "sixhz";
 pub const LIBRARY: &str = "/api/library";
 /// Followed by a token: the file of that track as it is, in any byte range.
 pub const FILE: &str = "/api/file/";
+/// The header of such an answer when the track is only a part of the file, as a [`crate::source::Part`].
+pub const PART: &str = "X-Sixhz-Part";
 /// Followed by a token: the cover of that track's album, as JPEG.
 pub const COVER: &str = "/cover/";
 

@@ -13,6 +13,7 @@ import android.os.Build;
 import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
+import android.provider.Settings;
 import android.view.View;
 import android.view.Window;
 import android.view.WindowInsets;
@@ -36,6 +37,7 @@ public final class Bridge {
     static final int MUSIC = 0;
     static final int NOTIFICATIONS = 1;
     static final int BLUETOOTH = 2;
+    static final int FILES = 3;
 
     /** The commands for the player, as bridge.rs numbers them. */
     static final int PLAY = 1;
@@ -133,6 +135,9 @@ public final class Bridge {
     }
 
     static boolean has(int what) {
+        if (what == FILES) {
+            return Build.VERSION.SDK_INT < 30 || Environment.isExternalStorageManager();
+        }
         Context context = app;
         String name = permission(what);
         if (name == null) {
@@ -142,9 +147,26 @@ public final class Bridge {
             && context.checkSelfPermission(name) == PackageManager.PERMISSION_GRANTED;
     }
 
+    /** The page of the settings of Android where the listener lets the app see every file. */
+    private static void askFiles(MainActivity a) {
+        try {
+            a.startActivityForResult(
+                new Intent(
+                    Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                    Uri.parse("package:" + a.getPackageName())),
+                1 + FILES);
+        } catch (ActivityNotFoundException notHere) {
+            // This phone has no such page.
+        }
+    }
+
     static void ask(int what) {
         String name = permission(what);
         MainActivity a = activity;
+        if (what == FILES && Build.VERSION.SDK_INT >= 30 && a != null) {
+            MAIN.post(() -> askFiles(a));
+            return;
+        }
         if (name != null && a != null) {
             MAIN.post(() -> a.requestPermissions(new String[] {name}, 1 + what));
         }
@@ -191,6 +213,11 @@ public final class Bridge {
     static int mixerRate() {
         Context context = app;
         return context == null ? 0 : Outputs.mixerRate(context);
+    }
+
+    static float volume() {
+        Context context = app;
+        return context == null ? 0 : Outputs.volume(context);
     }
 
     /** See Outputs.limit(). */

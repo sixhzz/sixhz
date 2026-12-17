@@ -184,7 +184,13 @@ impl Downloads {
         }
         let mut inner = self.lock();
         let before = inner.saved.waiting.len();
+        let mut inside = false;
         for track in tracks {
+            // Its file has the whole album.
+            if track.inside {
+                inside = true;
+                continue;
+            }
             let known = |t: &str| {
                 let waiting = &inner.saved.waiting;
                 inner.saved.files.contains_key(t) || waiting.iter().any(|w| w.id == track.id)
@@ -194,6 +200,11 @@ impl Downloads {
             }
         }
         let new = inner.saved.waiting.len() - before;
+        if new == 0 && inside {
+            return Err(anyhow!(
+                "Faixas de um álbum em arquivo único tocam do PC, mas não podem ser baixadas"
+            ));
+        }
         self.save(&inner)?;
         drop(inner);
         self.go_on();

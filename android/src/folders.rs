@@ -32,7 +32,7 @@ fn path(track: &Track) -> Vec<String> {
         let parts = text.split(['/', '\\']).filter(|p| !p.is_empty());
         parts.map(str::to_string).collect()
     };
-    let Some(file) = track.id.path() else {
+    let Some(file) = track.id.file() else {
         return parts(&track.folder);
     };
     let folder = file.parent().unwrap_or(file).to_string_lossy();
@@ -103,7 +103,7 @@ impl Folders {
             folder.folders.sort_by(|a, b| names[*a].cmp(&names[*b]));
             // By the name of the file, as in a file manager; those of the PC come without it.
             folder.tracks.sort_by_cached_key(|t| {
-                let file = t.id.path().and_then(|p| p.file_name());
+                let file = t.id.file().and_then(|p| p.file_name());
                 let file = file.map(|f| f.to_string_lossy().into_owned());
                 let album = if file.is_some() { "" } else { &*t.album };
                 let place = if file.is_some() {

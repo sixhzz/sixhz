@@ -144,6 +144,8 @@ fn music_span(reader: &mut dyn FormatReader, frames: u64, start: Option<u64>) ->
 pub struct Source {
     kind: Kind,
     pub position: u64,
+    /// Of a track that is part of a file: the frames of the file where it begins and ends.
+    span: Option<(u64, u64)>,
 }
 
 enum Kind {
@@ -160,26 +162,69 @@ impl Source {
     /// With DSD the way the output takes it.
     pub fn open_as(mut media: Media, start_secs: f64, way: Way) -> Result<Source> {
         let failed = |e: std::io::Error| explain("erro de leitura", e.into());
-        if media.stream.is_seekable() {
+        let part = media.part;
+        let start = if part.is_some() { 0.0 } else { start_secs };
+        let kind = 'open: {
+            if !media.stream.is_seekable() {
+                break 'open None;
+            }
             let mut head = Vec::new();
             (&mut media.stream)
                 .take(16)
                 .read_to_end(&mut head)
                 .map_err(failed)?;
             media.stream.rewind().map_err(failed)?;
-            if dsd::is_dsd(&head) {
-                let reader = dsd::Reader::open(media.stream, start_secs, way)?;
-                return Ok(Source {
-                    position: reader.position(),
-                    kind: Kind::Dsd(Box::new(reader)),
-                });
+            // The image of a disc begins with nothing.
+            let disc = head.starts_with(&[0; 8])
+                && crate::sacd::is_disc(&mut *media.stream).map_err(failed)?;
+            if !disc && !dsd::is_dsd(&head) {
+                break 'open None;
+            }
+            let stream = std::mem::replace(&mut media.stream, Box::new(std::io::Cursor::new([])));
+            let reader = dsd::Reader::open(stream, start, way)?;
+            Some(Kind::Dsd(Box::new(reader)))
+        };
+        let kind = match kind {
+            Some(kind) => kind,
+            None => Kind::Coded(Box::new(Coded::open(media, start)?)),
+        };
+        let mut source = Source {
+            position: 0,
+            kind,
+            span: None,
+        };
+        if let Some(part) = part {
+            let rate = u64::from(source.rate());
+            let frame = |at: u32| u64::from(at) * rate / 75;
+            let (from, to) = (frame(part.start), part.end.map_or(u64::MAX, frame));
+            let wanted = from + (start_secs.max(0.0) * rate as f64).round() as u64;
+            source.span = Some((from, to));
+            match &mut source.kind {
+                // A quarter of a frame more, so that rounding cannot give the one before.
+                Kind::Coded(c) if wanted > 0 => c.seek((wanted as f64 + 0.25) / rate as f64)?,
+                Kind::Coded(_) => {}
+                Kind::Dsd(reader) => reader.seek(wanted)?,
             }
         }
-        let coded = Coded::open(media, start_secs)?;
-        Ok(Source {
-            position: coded.position,
-            kind: Kind::Coded(Box::new(coded)),
-        })
+        source.position = source.place();
+        Ok(source)
+    }
+
+    fn rate(&self) -> u32 {
+        match &self.kind {
+            Kind::Coded(c) => c.decoder.codec_params().sample_rate.unwrap_or(44_100),
+            Kind::Dsd(reader) => reader.rate(),
+        }
+    }
+
+    /// The next frame, from the start of the track.
+    fn place(&self) -> u64 {
+        let at = match &self.kind {
+            Kind::Coded(coded) => coded.position,
+            Kind::Dsd(reader) => reader.position(),
+        };
+        self.span
+            .map_or(at, |(from, to)| at.min(to).saturating_sub(from))
     }
 
     pub fn is_dsd(&self) -> bool {
@@ -193,19 +238,27 @@ impl Source {
 
     /// The same with samples of another kind, such as floats, which may go over full scale.
     pub fn next_as<S: ConvertibleSample>(&mut self, out: &mut Vec<S>) -> Result<Option<PcmFormat>> {
-        match &mut self.kind {
-            Kind::Coded(coded) => {
-                let format = coded.next_as(out)?;
-                self.position = coded.position;
-                Ok(format)
-            }
+        if self
+            .span
+            .is_some_and(|(from, to)| self.position >= to - from)
+        {
+            out.clear();
+            return Ok(None);
+        }
+        let (format, after) = match &mut self.kind {
+            Kind::Coded(coded) => (coded.next_as(out)?, coded.position),
             Kind::Dsd(reader) => {
                 out.clear();
                 let format = reader.next(|s| out.push(S::from_sample(s)))?;
-                self.position = reader.position();
-                Ok(format)
+                (format, reader.position())
             }
+        };
+        if let (Some((_, to)), Some(format)) = (self.span, format) {
+            let over = after.saturating_sub(to) as usize * usize::from(format.channels);
+            out.truncate(out.len().saturating_sub(over));
         }
+        self.position = self.place();
+        Ok(format)
     }
 }
 
@@ -412,6 +465,7 @@ pub mod tests {
             Ok(Media {
                 stream: Box::new(Bomb),
                 extension: None,
+                part: None,
             })
         }
 

@@ -12,6 +12,10 @@ use crate::eq::{Equalizer, Processor};
 use crate::meter::Probe;
 use crate::player::{Chunk, Control, Shared, Status};
 use crate::resample::{self, Resampler};
+use crate::shape::{Dither, Shaping};
+#[cfg(windows)]
+use crate::speakers;
+use crate::speakers::Aligner;
 use anyhow::{Result, anyhow};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
@@ -146,6 +150,8 @@ pub struct Chain {
     pub wireless: Option<String>,
     /// What else changes the sound, each with its name and what it does.
     pub extras: Vec<(&'static str, String)>,
+    /// How the rate is changed and the bits are left out, when that is needed.
+    pub shaping: Shaping,
 }
 
 impl Chain {
@@ -194,7 +200,9 @@ pub fn stages(path: Option<&SignalPath>, chain: &Chain) -> Vec<Stage> {
         all.push(stage("Canais", text, Tone::Changed));
     }
     if path.resampled() {
-        let text = format!("{} → {} kHz", khz(path.source.rate), khz(path.out_rate));
+        let cut = chain.shaping.cut.name().to_lowercase();
+        let (from, to) = (khz(path.source.rate), khz(path.out_rate));
+        let text = format!("{from} → {to} kHz, {cut}");
         all.push(stage("Reamostragem", text, Tone::Changed));
     }
     for (name, text) in &chain.extras {
@@ -257,7 +265,11 @@ fn bits_stage(path: &SignalPath, chain: &Chain) -> Option<Stage> {
     let name = "Conversão de bits";
     let changed = chain.changes() || path.resampled() || path.folded();
     if path.out_bits < 32 && (changed || bits > path.out_bits) {
-        let text = format!("Dither TPDF para {} bits", path.out_bits);
+        let text = match chain.shaping.dither.on(path.out_bits) {
+            Dither::None => format!("Arredondado para {} bits, sem dither", path.out_bits),
+            Dither::Shaped => format!("Noise shaping para {} bits", path.out_bits),
+            dither => format!("Dither {} para {} bits", dither.name(), path.out_bits),
+        };
         return Some(Stage {
             name,
             text,
@@ -329,7 +341,7 @@ pub fn list_devices() -> Vec<DeviceInfo> {
 pub fn default_device() -> Option<String> {
     let ask = || {
         let _ = wasapi::initialize_mta();
-        Windows.default_id()
+        Windows::default().default_id()
     };
     std::thread::spawn(ask).join().ok()?
 }
@@ -356,6 +368,8 @@ trait Devices {
         wide: bool,
         rates: &[u32],
     ) -> Result<(Stream, SignalPath)>;
+    /// Whether a subwoofer is wanted from the next device that is opened.
+    fn want_sub(&self, _: bool) {}
     /// Called with the device about to be opened, which may have a volume of its own.
     fn ready(&self, _: &str) {}
     /// Nothing plays any more: what was kept for the next stream is let go.
@@ -534,6 +548,16 @@ struct Converter {
     /// The samples come from the equalizer, so they use all 32 bits.
     equalized: bool,
     rng: u32,
+    dither: Dither,
+    /// For [`Dither::High`] the last noise of each channel, for [`Dither::Shaped`] its last errors,
+    /// the newest first.
+    errors: Vec<[f64; SHAPE.len()]>,
+    /// The channels of what comes in now.
+    channels: usize,
+    /// The volume of the sound before the one of the listener.
+    makeup: f64,
+    /// For mono and stereo: the delay of each speaker and the subwoofer.
+    aligner: Aligner,
     /// Each sample goes out this many times: twice for a mono file on a stereo-only device.
     copies: usize,
     /// For a file with more channels than the device has.
@@ -541,6 +565,10 @@ struct Converter {
     /// Measures each sample as it goes out.
     probe: Probe,
 }
+
+/// Where [`Dither::Shaped`] puts the error: low around 4 kHz at 44.1 and 48 kHz, where the ear hears
+/// best, after Lipshitz, Vanderkooy and Wannamaker.
+const SHAPE: [f64; 5] = [2.033, -2.165, 1.959, -1.590, 0.6149];
 
 /// Mixes many channels into two, as loud as fits: never louder than the file, and never cut.
 struct Fold {
@@ -604,6 +632,11 @@ impl Converter {
             source_bits: format.bits.unwrap_or(24),
             equalized: false,
             rng: 0x9E37_79B9,
+            dither: Dither::default(),
+            errors: Vec::new(),
+            channels: heard.into(),
+            makeup: 1.0,
+            aligner: Aligner::new(rate, channels, None),
             copies: usize::from(channels / heard.max(1)),
             fold,
             probe: Probe::new(rate, heard),
@@ -630,7 +663,46 @@ impl Converter {
         self.rng as i64
     }
 
+    /// The bytes of a frame for the device.
+    fn frame_bytes(&self, channels: usize) -> usize {
+        let all = (self.aligner.layout()).map_or(channels * self.copies, |l| l.channels);
+        self.layout.bytes() * all
+    }
+
+    /// The next samples have `channels` channels, of which the first `heard` are measured.
+    fn hear(&mut self, channels: usize, heard: usize) {
+        if self.channels != channels {
+            self.channels = channels;
+            self.errors.clear();
+        }
+        self.probe.hear(channels, heard);
+    }
+
+    fn tune(&mut self, shaping: &Shaping) {
+        self.dither = shaping.dither;
+        self.aligner.set(shaping.speakers);
+    }
+
+    /// What is added to a sample of the channel `c` before it is rounded to steps of `step`.
+    fn dithered(&mut self, dither: Dither, c: usize, step: i64) -> f64 {
+        let noise = |n: i64| (n & (step - 1)) as f64;
+        match dither {
+            Dither::None => 0.0,
+            // Triangular noise, two steps of the target depth wide.
+            Dither::Tpdf => noise(self.noise()) - noise(self.noise()),
+            Dither::High => {
+                let new = noise(self.noise());
+                new - std::mem::replace(&mut self.errors[c][0], new)
+            }
+            Dither::Shaped => {
+                let past: f64 = self.errors[c].iter().zip(SHAPE).map(|(e, k)| e * k).sum();
+                noise(self.noise()) - noise(self.noise()) - past
+            }
+        }
+    }
+
     fn push(&mut self, samples: &[i32], gain: f64, out: &mut Vec<u8>) {
+        let gain = gain * self.makeup;
         // Clipped: cut by the equalizer, or changed and at the top. An untouched file is not.
         let equalized = self.equalized;
         let changed = gain != 1.0 || equalized;
@@ -652,18 +724,31 @@ impl Converter {
                     drop > 0 && (gain != 1.0 || self.equalized || self.source_bits > valid);
                 let skip = 4 - store as usize / 8;
                 let top = i32::MAX as i64 & !((1i64 << drop) - 1);
-                for &s in samples {
+                let kind = self.dither.on(valid);
+                if dither && self.errors.len() < self.channels {
+                    self.errors.resize(self.channels, Default::default());
+                }
+                for (i, &s) in samples.iter().enumerate() {
                     let mut v = s as i64;
                     if gain != 1.0 {
                         // Too loud is cut at the top, never wrapped around.
                         v = ((s as f64 * gain).round() as i64).clamp(i32::MIN.into(), top);
                     }
                     if dither {
-                        // Triangular noise, two steps of the target depth wide, then rounding.
                         let step = 1i64 << drop;
-                        let tpdf = (self.noise() & (step - 1)) - (self.noise() & (step - 1));
-                        v = (v + tpdf + step / 2) & !(step - 1);
-                        v = v.clamp(i32::MIN as i64, (i32::MAX as i64) & !(step - 1));
+                        let c = i % self.channels;
+                        let noise = self.dithered(kind, c, step).round() as i64;
+                        let round = (v + noise + step / 2) & !(step - 1);
+                        if kind == Dither::Shaped {
+                            // Without the noise of this sample, as if it were part of the sound.
+                            let past: f64 =
+                                (self.errors[c].iter().zip(SHAPE)).map(|(e, k)| e * k).sum();
+                            let error = round as f64 - (v as f64 - past);
+                            let most = 8.0 * step as f64;
+                            self.errors[c].rotate_right(1);
+                            self.errors[c][0] = error.clamp(-most, most);
+                        }
+                        v = round.clamp(i32::MIN as i64, (i32::MAX as i64) & !(step - 1));
                     }
                     let full = v >= top || v == i32::MIN as i64;
                     self.probe
@@ -714,8 +799,28 @@ fn render(
         }
         None => (part, channels),
     };
-    let part = if idle { part } else { equalizer.process(part) };
-    converter.write(part, channels, level, out);
+    let part = if idle {
+        converter.makeup = 1.0;
+        part
+    } else {
+        equalizer.process(part);
+        converter.makeup = equalizer.makeup();
+        equalizer.last()
+    };
+    if channels > 2 || converter.aligner.is_idle() {
+        converter.hear(channels, channels);
+        converter.write(part, channels, level, out);
+    } else {
+        converter.equalized = true;
+        let mut aligner = std::mem::take(&mut converter.aligner);
+        let wide = aligner.channels();
+        let part = aligner.run(part, channels);
+        let (channels, copies) = (wide, std::mem::replace(&mut converter.copies, 1));
+        converter.hear(channels, 2);
+        converter.write(part, channels, level, out);
+        converter.copies = copies;
+        converter.aligner = aligner;
+    }
     converter.fold = fold;
 }
 
@@ -736,7 +841,16 @@ struct Stream {
 
 impl Stream {
     fn frame_bytes(&self) -> usize {
-        self.converter.layout.bytes() * self.channels() * self.converter.copies
+        self.converter.frame_bytes(self.channels())
+    }
+
+    /// The device has an output for a subwoofer, and it is wanted.
+    #[cfg(windows)]
+    fn place(&mut self, layout: Option<speakers::Layout>) {
+        if layout.is_some() {
+            self.converter.copies = 1;
+            self.converter.aligner = Aligner::new(self.rate, 2, layout);
+        }
     }
 
     /// The channels that the sound has after the ones too many were mixed in.
@@ -843,7 +957,10 @@ fn candidates(format: PcmFormat, wide: bool) -> Vec<(u32, u32, u16)> {
 
 /// The sound devices of Windows.
 #[cfg(windows)]
-struct Windows;
+#[derive(Default)]
+struct Windows {
+    sub: std::cell::Cell<bool>,
+}
 
 #[cfg(windows)]
 impl Windows {
@@ -877,7 +994,11 @@ impl Devices for Windows {
         rates: &[u32],
     ) -> Result<(Stream, SignalPath)> {
         let device = self.device(id).ok_or_else(|| anyhow!("{LOST}"))?;
-        open_on(&device, format, exclusive, wide, rates)
+        open_on(&device, format, exclusive, wide, rates, self.sub.get())
+    }
+
+    fn want_sub(&self, sub: bool) {
+        self.sub.set(sub);
     }
 }
 
@@ -888,13 +1009,17 @@ fn open_on(
     exclusive: bool,
     wide: bool,
     rates: &[u32],
+    sub: bool,
 ) -> Result<(Stream, SignalPath)> {
     let name = device.get_friendlyname().unwrap_or_default();
+    // Files with more channels have their own for the subwoofer.
+    let sub = sub && format.channels <= 2 && !format.is_raw();
     let mut fallback = None;
     if exclusive {
-        match open_exclusive(device, format, wide, rates) {
+        match open_exclusive(device, format, wide, rates, sub) {
             Ok((stream, bits)) => {
-                let channels = stream.channels() * stream.converter.copies;
+                let converter = &stream.converter;
+                let channels = converter.frame_bytes(stream.channels()) / converter.layout.bytes();
                 let path = SignalPath {
                     device: name,
                     source: format,
@@ -914,19 +1039,28 @@ fn open_on(
         // The mixer would make noise of it.
         return Err(anyhow!("o mixer do Windows não leva DSD"));
     }
-    let mut stream = open_shared(device, format)?;
-    stream.fallback = fallback.is_some();
-    let mixer_rate = device
-        .get_iaudioclient()
-        .and_then(|c| c.get_mixformat())
+    let mixer = (device.get_iaudioclient().and_then(|c| c.get_mixformat())).ok();
+    let mixer_rate = mixer
+        .as_ref()
         .map_or(format.rate, |m| m.get_samplespersec());
+    // Windows leaves the bass out when the device has no output for it.
+    let place = (mixer.filter(|_| sub))
+        .and_then(|m| speakers::Layout::of(m.get_nchannels(), m.get_dwchannelmask()).zip(Some(m)));
+    let (mut stream, channels) = match &place {
+        Some((layout, mix)) => {
+            let stream = open_shared(device, format, Some((*layout, mix.get_dwchannelmask())))?;
+            (stream, layout.channels as u16)
+        }
+        None => (open_shared(device, format, None)?, format.channels),
+    };
+    stream.fallback = fallback.is_some();
     let path = SignalPath {
         device: name,
         source: format,
         exclusive: false,
         out_bits: 32,
         out_rate: mixer_rate,
-        out_channels: format.channels,
+        out_channels: channels,
         fallback,
     };
     Ok((stream, path))
@@ -958,21 +1092,40 @@ fn open_exclusive(
     format: PcmFormat,
     wide: bool,
     rates: &[u32],
+    sub: bool,
 ) -> Result<(Stream, u32)> {
     let mut client = device.get_iaudioclient()?;
-    let (store, valid, channels, rate, wave) =
-        choose(format, wide, rates, |store, valid, channels, rate| {
-            let want = WaveFormat::new(
-                store as usize,
-                valid as usize,
-                SampleType::Int,
-                rate as usize,
-                channels as usize,
-                None,
-            );
-            client.is_supported_exclusive_with_quirks(&want).ok()
-        })
-        .ok_or_else(|| {
+    let ask = |store: u32, valid: u32, channels: u16, rate: u32, mask: Option<u32>| {
+        let want = WaveFormat::new(
+            store as usize,
+            valid as usize,
+            SampleType::Int,
+            rate as usize,
+            channels as usize,
+            mask,
+        );
+        client.is_supported_exclusive_with_quirks(&want).ok()
+    };
+    let with_sub = SUB_LAYOUTS
+        .into_iter()
+        .filter(|_| sub)
+        .find_map(|(channels, mask)| {
+            let wanted = PcmFormat { channels, ..format };
+            let layout = speakers::Layout::of(channels, mask)?;
+            // Only with all of these channels: fewer have no place for the subwoofer.
+            let found = choose(wanted, true, rates, |store, valid, c, rate| {
+                ask(store, valid, c, rate, Some(mask)).filter(|_| c == channels)
+            })?;
+            Some((found, Some(layout)))
+        });
+    let plain = || {
+        let found = choose(format, wide, rates, |store, valid, channels, rate| {
+            ask(store, valid, channels, rate, None)
+        })?;
+        Some((found, None))
+    };
+    let ((store, valid, channels, rate, wave), place) =
+        with_sub.or_else(plain).ok_or_else(|| {
             anyhow!(
                 "o dispositivo não aceita {} kHz com {} canais",
                 khz(format.rate),
@@ -1009,26 +1162,39 @@ fn open_exclusive(
     let layout = Layout::Int { store, valid };
     let mut stream = finish(client, PcmFormat { rate, ..format }, layout, true, channels)?;
     stream.format = format;
+    stream.place(place);
     Ok((stream, valid))
 }
 
+/// The devices that have an output for a subwoofer, as Windows names their speakers: 5.1, 7.1,
+/// 2.1, and interfaces with four outputs.
 #[cfg(windows)]
-fn open_shared(device: &Device, format: PcmFormat) -> Result<Stream> {
+const SUB_LAYOUTS: [(u16, u32); 4] = [(6, 0x3F), (8, 0x63F), (3, 0xB), (4, 0x33)];
+
+#[cfg(windows)]
+fn open_shared(
+    device: &Device,
+    format: PcmFormat,
+    sub: Option<(speakers::Layout, u32)>,
+) -> Result<Stream> {
     let mut client = device.get_iaudioclient()?;
+    let channels = sub.map_or(format.channels, |(layout, _)| layout.channels as u16);
     let wave = WaveFormat::new(
         32,
         32,
         SampleType::Float,
         format.rate as usize,
-        format.channels as usize,
-        None,
+        channels.into(),
+        sub.map(|(_, mask)| mask),
     );
     let mode = StreamMode::EventsShared {
         autoconvert: true,
         buffer_duration_hns: 1_000_000,
     };
     client.initialize_client(&wave, Direction::Render, mode, None)?;
-    finish(client, format, Layout::Float32, false, format.channels)
+    let mut stream = finish(client, format, Layout::Float32, false, channels)?;
+    stream.place(sub.map(|(layout, _)| layout));
+    Ok(stream)
 }
 
 #[cfg(windows)]
@@ -1142,7 +1308,7 @@ pub fn run(control: Control, chunks: Receiver<Chunk>) {
     let _ = wasapi::initialize_mta();
     go_first();
     let _watching = watch(&control.shared);
-    let mut engine = Engine::new(control, chunks, Box::new(Windows));
+    let mut engine = Engine::new(control, chunks, Box::new(Windows::default()));
     while !engine.shared.quit.load(Relaxed) {
         engine.turn();
     }
@@ -1181,6 +1347,7 @@ struct Engine {
     /// The device changes seen, and when to look at them: they come in bursts.
     seen: u64,
     look_at: Option<Instant>,
+    shaping: Shaping,
     settle: Duration,
     /// Generation and queue entry last sent to the device.
     fed: (u64, u64),
@@ -1212,6 +1379,7 @@ impl Engine {
             mixed: false,
             seen: 0,
             look_at: None,
+            shaping: Shaping::default(),
             settle: Duration::from_millis(400),
             fed: (u64::MAX, 0),
             failures: 0,
@@ -1280,6 +1448,9 @@ impl Engine {
             self.generation = generation;
             self.level = Level::default();
             self.equalizer.forget();
+            if let Some(stream) = &mut self.stream {
+                stream.converter.aligner.forget();
+            }
         }
         loop {
             if let Some(c) = &self.current {
@@ -1454,6 +1625,8 @@ impl Engine {
         // Before the first sample goes out.
         self.shared.plays_on(&wanted);
         self.devices.ready(&wanted);
+        self.shaping = self.shared.shaping();
+        self.devices.want_sub(self.shaping.speakers.sub);
         let chosen = self.shared.out_rate();
         let rates = rates(format, chosen);
         let wide = self.wide(format);
@@ -1480,11 +1653,13 @@ impl Engine {
             self.learned.push((format.rate, stream.rate));
             // With a chosen rate even a file at that rate gets one, for the next file's sake.
             if chosen.is_some() || stream.rate != format.rate {
-                let channels = format.channels as usize;
-                let resampler = Resampler::new(format.rate, stream.rate, channels);
+                let (cut, channels) = (self.shaping.cut, format.channels as usize);
+                let resampler = Resampler::with(cut, format.rate, stream.rate, channels);
                 stream.resampler = Some(resampler.ok_or_else(|| anyhow!("taxa sem suporte"))?);
             }
         }
+        stream.converter.tune(&self.shaping);
+        stream.converter.aligner.forget();
         stream.wide = self.wide(format);
         self.stream = Some(stream);
         self.shared.set_path(Some(path.clone()));
@@ -1510,7 +1685,8 @@ impl Engine {
             shared.leveled(),
             resampled,
         );
-        widens(format, changed || shared.room().is_some())
+        let moved = shared.shaping().speakers != Default::default();
+        widens(format, changed || moved || shared.room().is_some())
     }
 
     /// True when `stream` plays `format` as it is, without opening the device again: the same
@@ -1557,7 +1733,7 @@ impl Engine {
         if stream.format.is_raw() {
             return;
         }
-        let mut left = self.equalizer.tail();
+        let mut left = self.equalizer.tail() + stream.converter.aligner.tail();
         let channels = stream.format.channels as usize;
         // Something else may be asked for while this is heard.
         while left > 0
@@ -1678,7 +1854,12 @@ impl Engine {
             self.equalizer_version = version;
             self.equalizer.set(&self.shared.equalizer());
             self.equalizer.set_room(self.shared.room());
+            self.shaping = self.shared.shaping();
+            stream.converter.tune(&self.shaping);
         }
+        let direct = self.used.as_ref().is_some_and(|id| id.starts_with(USB));
+        let volume = self.shared.heard_volume(direct);
+        (self.equalizer).set_loudness(self.shaping.loudness.gains(volume));
         self.equalizer
             .prepare(stream.rate, stream.channels() as u16);
         // The sleep timer moves in steps of one fill, which the level glides over.
@@ -1846,6 +2027,11 @@ mod tests {
             source_bits,
             equalized: false,
             rng: 1,
+            dither: Dither::default(),
+            errors: Vec::new(),
+            channels: 1,
+            makeup: 1.0,
+            aligner: Aligner::default(),
             copies: 1,
             fold: None,
             probe: Probe::default(),
@@ -2166,6 +2352,7 @@ mod tests {
             cast: None,
             wireless: None,
             extras: Vec::new(),
+            shaping: Shaping::default(),
         }
     }
 
@@ -2889,6 +3076,146 @@ mod tests {
         assert!(e.stream.as_ref().unwrap().resampler.is_none());
     }
 
+    /// A 1 kHz tone in 24 bits, turned into 16 bits with this dither, at 48 kHz.
+    fn to_16_bits(dither: Dither) -> (Vec<f64>, Vec<f64>) {
+        let layout = Layout::Int {
+            store: 16,
+            valid: 16,
+        };
+        let mut converter = converter(layout, 24);
+        converter.dither = dither;
+        converter.equalized = true;
+        converter.channels = 2;
+        let tone: Vec<f64> = (0..48_000)
+            .map(|i| (f64::from(i) / 48.0 * std::f64::consts::TAU).sin() * 0.001)
+            .collect();
+        let samples: Vec<i32> = (tone.iter())
+            .flat_map(|s| [(s * 2f64.powi(31)) as i32, 0])
+            .collect();
+        let mut out = Vec::new();
+        converter.push(&samples, 1.0, &mut out);
+        let left = (out.chunks(4)).map(|b| f64::from(i16::from_le_bytes([b[0], b[1]])));
+        (tone, left.collect())
+    }
+
+    /// How loud the error is from `low` to `high` Hz, in decibels.
+    fn error_at(dither: Dither, low: usize, high: usize) -> f64 {
+        use rustfft::num_complex::Complex;
+        let (tone, heard) = to_16_bits(dither);
+        let mut error: Vec<Complex<f64>> = (tone.iter().zip(&heard))
+            .map(|(t, h)| Complex::new(h - t * 32_768.0, 0.0))
+            .collect();
+        let size = error.len();
+        (rustfft::FftPlanner::new().plan_fft_forward(size)).process(&mut error);
+        let power: f64 = error[low..high].iter().map(|c| c.norm_sqr()).sum();
+        10.0 * (power / (high - low) as f64).log10()
+    }
+
+    #[test]
+    fn each_dither_puts_its_noise_where_it_says() {
+        // The ear hears best around 4 kHz.
+        let [plain, high, shaped] =
+            [Dither::Tpdf, Dither::High, Dither::Shaped].map(|d| error_at(d, 2000, 5000));
+        assert!(high < plain - 3.0, "{high} {plain}");
+        assert!(shaped < plain - 15.0, "{shaped} {plain}");
+        let top = |d| error_at(d, 18_000, 23_000);
+        assert!(top(Dither::Shaped) > top(Dither::Tpdf) + 10.0);
+        // Without any, the error follows the music as harmonics; with it, none stands out.
+        let harmonics = |d| error_at(d, 2999, 3002) - error_at(d, 3100, 3900);
+        assert!(
+            harmonics(Dither::None) > 20.0,
+            "{}",
+            harmonics(Dither::None)
+        );
+        assert!(
+            harmonics(Dither::Tpdf) < 10.0,
+            "{}",
+            harmonics(Dither::Tpdf)
+        );
+    }
+
+    #[test]
+    fn the_delay_and_the_loudness_reach_the_device_and_leave_again() {
+        let sound = Fake::with(&["a"], "a");
+        let (mut e, tx, _commands) = engine(&sound);
+        let mut shaping = Shaping::default();
+        shaping.speakers.delay[1] = 10.0;
+        e.shared.last_steps(shaping, 1.0);
+        tx.send(chunk(0, 1, 44_100)).unwrap();
+        let heard = play_until(&mut e, &sound, 2 * 22_050);
+        let first = |side: usize| (heard.iter().skip(side).step_by(2)).position(|&s| s != 0);
+        let (left, right) = (first(0).unwrap(), first(1).unwrap());
+        assert!((440..=442).contains(&(right - left)), "{left} {right}");
+
+        // At a low volume the bass grows, and the sum stays under what full volume gives.
+        let mut shaping = Shaping::default();
+        shaping.loudness.on = true;
+        e.shared.last_steps(shaping, 0.001);
+        let next = e.shared.generation.fetch_add(1, AcqRel) + 1;
+        let start = sound.heard().len();
+        tx.send(chunk(next, 2, 4 * 44_100)).unwrap();
+        let heard = play_until(&mut e, &sound, start + 2 * 4 * 44_000);
+        let last = f64::from(heard[heard.len() - 2]) / f64::from(LOUD);
+        let [bass, _] = e.shaping.loudness.gains(0.1);
+        assert!(bass > 5.0, "{bass}");
+        let want = 0.001 * 10f64.powf(f64::from(bass) / 20.0);
+        assert!((last / want - 1.0).abs() < 0.05, "{last} {want}");
+    }
+
+    #[test]
+    fn a_subwoofer_gets_its_own_channel_and_the_others_stay_silent() {
+        let layout = Layout::Int {
+            store: 32,
+            valid: 32,
+        };
+        let mut converter = converter(layout, 32);
+        let place = speakers::Layout::of(6, 0x3F);
+        converter.aligner = Aligner::new(48_000, 2, place);
+        let mut shaping = Shaping::default();
+        shaping.speakers.sub = true;
+        converter.tune(&shaping);
+        converter.aligner.forget();
+        assert_eq!(converter.frame_bytes(2), 24);
+        let bass: Vec<i32> = (0..48_000)
+            .flat_map(|i| {
+                let s = (f64::from(i) / 48_000.0 * 30.0 * std::f64::consts::TAU).sin();
+                [(s * 5e8) as i32; 2]
+            })
+            .collect();
+        let mut equalizer = crate::eq::Processor::default();
+        equalizer.prepare(48_000, 2);
+        let mut out = Vec::new();
+        let mut level = Level {
+            target: 1.0,
+            now: 1.0,
+            ..Level::default()
+        };
+        render(
+            &mut equalizer,
+            &mut converter,
+            false,
+            &bass,
+            2,
+            &mut level,
+            &mut out,
+        );
+        assert_eq!(out.len(), 48_000 * 24);
+        let samples: Vec<i32> = (out.chunks(4))
+            .map(|b| i32::from_le_bytes(b.try_into().unwrap()))
+            .collect();
+        let loudest = |c: usize| {
+            let all = samples[6 * 24_000..].iter().skip(c).step_by(6);
+            all.map(|s| s.unsigned_abs()).max().unwrap()
+        };
+        assert!(
+            loudest(3) > 10 * loudest(0),
+            "{} {}",
+            loudest(3),
+            loudest(0)
+        );
+        assert_eq!([loudest(2), loudest(4), loudest(5)], [0; 3]);
+    }
+
     #[test]
     fn a_device_that_refuses_44_1_gets_88_2_and_resampled_sound() {
         let sound = Fake::with(&["a"], "a");
@@ -2905,7 +3232,7 @@ mod tests {
         );
         let all = stages(Some(&path), &plain_chain());
         assert_eq!(all[1].name, "Reamostragem");
-        assert_eq!(all[1].text, "44,1 → 88,2 kHz");
+        assert_eq!(all[1].text, "44,1 → 88,2 kHz, fase linear");
         assert_eq!(all[1].tone, Tone::Changed);
         assert_ne!(summary(Some(&path), &plain_chain(), &all), "Bit-perfect");
 

@@ -1,5 +1,29 @@
 # Novidades
 
+## 0.13.0
+
+Tudo no modo avançado, menos tocar os álbuns em arquivo único, que vale também no básico.
+
+Nos dois:
+
+- Análise do arquivo: diz quando um FLAC parece ser um MP3 convertido e quando um arquivo de 24 bits só tem 16. A primeira é uma estimativa pelo espectro; a segunda é exata.
+- Espectrograma: o gráfico de frequências de cada faixa.
+- AccurateRip: confere se um álbum ripado ficou igual ao CD original. Só usa a internet quando você aperta o botão.
+- Álbuns em um arquivo só: CUE com FLAC, WAV ou outro, e ISO de SACD. Arquivos DFF com compressão DST também tocam.
+- Filtro de reamostragem: fase linear, fase mínima ou corte suave. No PC, vale no modo exclusivo.
+- Dither: TPDF, TPDF agudo, noise shaping ou nenhum.
+- Compensação de loudness: mais graves e agudos conforme o volume baixa.
+- Um equalizador para cada saída, que troca sozinho quando você muda de fone, caixa ou DAC.
+
+PC:
+
+- Atraso por caixa, em milissegundos, e inversão de polaridade.
+- Corte para subwoofer, em dispositivos com saída separada para ele.
+
+Android:
+
+- No Android 11 ou mais novo, os álbuns em CUE e ISO pedem um acesso a mais aos arquivos, nos Ajustes do modo avançado. Sem ele, o resto funciona igual.
+
 ## 0.12.0
 
 Nos dois, no modo avançado:

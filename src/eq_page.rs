@@ -124,14 +124,20 @@ impl App {
                          limite, o volume geral baixa o necessário para o som não distorcer."
                     }
                 };
+                ui.add_space(8.0);
+                ui.add(Label::new(RichText::new(text).color(theme().muted)).wrap());
                 ui.add_space(14.0);
                 balance(ui, &mut e);
                 ui.add_space(14.0);
                 crossfeed(ui, &mut e);
                 ui.add_space(14.0);
+                self.loudness_part(ui);
+                ui.add_space(14.0);
+                self.own_equalizer_part(ui);
+                ui.add_space(14.0);
                 self.room_part(ui);
                 ui.add_space(14.0);
-                ui.add(Label::new(RichText::new(text).color(theme().muted)).wrap());
+                self.speakers_part(ui);
                 ui.add_space(20.0);
             });
         if import {

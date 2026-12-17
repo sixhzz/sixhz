@@ -2,6 +2,7 @@
 //! as they are to a DAC that takes DSD, either hidden in PCM samples (DoP) or plain (native).
 
 use crate::decode::PcmFormat;
+use crate::dst;
 use anyhow::{Result, anyhow, bail};
 use lofty::config::ParseOptions;
 
@@ -94,6 +95,8 @@ pub struct Head {
     blocks: bool,
     /// Where an ID3 tag is, and its size.
     tag: Option<(u64, u64)>,
+    /// The sound is in DST, until this place in the file.
+    packed: Option<u64>,
 }
 
 /// True for the first bytes of a file in DSD.
@@ -163,6 +166,7 @@ impl Head {
             bytes: bits.div_ceil(8).min(end / u64::from(channels.max(1))),
             blocks: true,
             tag: (tag > 0 && tag < size).then(|| (tag, size - tag)),
+            packed: None,
         })
     }
 
@@ -172,6 +176,7 @@ impl Head {
             bail!("não é um arquivo DSD");
         }
         let (mut rate, mut channels, mut data, mut tag) = (0, 0, None, None);
+        let mut frames = None;
         // Chunks one after the other, those of the properties inside one of them.
         let mut at = 16;
         while at + 12 <= size {
@@ -188,10 +193,18 @@ impl Head {
                 }
                 b"FS  " => rate = u32::from_be_bytes(exact(stream)?),
                 b"CHNL" => channels = u16::from_be_bytes(exact(stream)?),
-                b"CMPR" if &exact::<4>(stream)? != b"DSD " => {
-                    bail!("o arquivo DFF está comprimido em DST, que o sixhz não toca");
+                b"CMPR" if !matches!(&exact::<4>(stream)?, b"DSD " | b"DST ") => {
+                    bail!("o arquivo DFF está comprimido de um jeito desconhecido");
                 }
-                b"DST " => bail!("o arquivo DFF está comprimido em DST, que o sixhz não toca"),
+                b"DST " => {
+                    // First of all it says how many frames there are.
+                    let about = exact::<16>(stream)?;
+                    if &about[..4] != b"FRTE" {
+                        bail!("o arquivo DFF está danificado");
+                    }
+                    frames = Some(u32::from_be_bytes(about[12..].try_into()?));
+                    data = Some((begin, inside));
+                }
                 b"DSD " => data = Some((begin, inside)),
                 b"ID3 " => tag = Some((begin, inside)),
                 _ => {}
@@ -200,14 +213,47 @@ impl Head {
             at = begin.saturating_add(long).saturating_add(long % 2);
         }
         let (start, bytes) = data.ok_or_else(|| anyhow!("o arquivo DFF não tem som"))?;
+        let packed = frames.map(|_| start + bytes);
+        let bytes = match frames {
+            Some(n) => u64::from(n) * u64::from(rate / 8 / dst::FRAMES),
+            None => bytes / u64::from(channels.max(1)),
+        };
         Ok(Head {
             rate,
             channels,
             start,
-            bytes: bytes / u64::from(channels.max(1)),
+            bytes,
             blocks: false,
             tag,
+            packed,
         })
+    }
+
+    /// The sound of a file or of the image of a disc, and its head: what is in DST comes plain.
+    fn open(mut stream: Box<dyn MediaSource>) -> Result<(Head, Box<dyn MediaSource>)> {
+        if crate::sacd::is_disc(&mut *stream)? {
+            let disc = crate::sacd::open(stream)?;
+            let head = Head {
+                rate: disc.rate,
+                channels: disc.channels,
+                start: 0,
+                bytes: disc.bytes,
+                blocks: false,
+                tag: None,
+                packed: None,
+            };
+            return Ok((head, disc.stream));
+        }
+        let mut head = Head::read(&mut *stream)?;
+        let Some(end) = head.packed.take() else {
+            return Ok((head, stream));
+        };
+        let frames = dst::Dff::open(stream, head.start, end)?;
+        let count = frames.count();
+        head.start = 0;
+        head.bytes = count * u64::from(head.rate / 8 / dst::FRAMES);
+        let plain = dst::Plain::new(frames, head.channels.into(), head.rate, count);
+        Ok((head, Box::new(plain)))
     }
 
     pub fn seconds(&self) -> f64 {
@@ -342,8 +388,8 @@ pub struct Reader {
 
 impl Reader {
     /// `stream` must be seekable.
-    pub fn open(mut stream: Box<dyn MediaSource>, seconds: f64, way: Way) -> Result<Reader> {
-        let head = Head::read(&mut *stream)?;
+    pub fn open(stream: Box<dyn MediaSource>, seconds: f64, way: Way) -> Result<Reader> {
+        let (head, stream) = Head::open(stream)?;
         let base = if head.rate.is_multiple_of(44_100) {
             88_200
         } else {
@@ -384,6 +430,15 @@ impl Reader {
 
     pub fn position(&self) -> u64 {
         self.frame
+    }
+
+    pub fn rate(&self) -> u32 {
+        self.format.rate
+    }
+
+    pub fn seek(&mut self, frame: u64) -> Result<()> {
+        self.frame = frame.min(self.frames);
+        self.go()
     }
 
     /// Goes to the bytes that the next frame needs. Before the first one there is silence.
@@ -708,8 +763,8 @@ pub mod tests {
         }
         let mut whole = std::fs::read(&dff).unwrap();
         let at = whole.windows(4).position(|w| w == b"CMPR").unwrap() + 12;
-        whole[at..at + 4].copy_from_slice(b"DST ");
+        whole[at..at + 4].copy_from_slice(b"ZIP ");
         let error = Head::read(&mut Cursor::new(&whole)).unwrap_err();
-        assert!(error.to_string().contains("DST"));
+        assert!(error.to_string().contains("comprimido"));
     }
 }

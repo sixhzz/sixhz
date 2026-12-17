@@ -40,6 +40,8 @@ pub struct Known {
     /// Measured, or from the tags, by the loudness job.
     pub gains: Gains,
     pub dr: String,
+    /// Whether it is what it says, see `origin.rs`.
+    pub origin: String,
 }
 
 pub struct Details {
@@ -52,7 +54,7 @@ pub struct Details {
 impl Details {
     pub fn open(ctx: &Context, track: Arc<Track>, known: Known) -> Details {
         let (tx, reading) = mpsc::channel();
-        if let Some(path) = track.id.path().map(Path::to_path_buf) {
+        if let Some(path) = track.id.file().map(Path::to_path_buf) {
             let ctx = ctx.clone();
             std::thread::spawn(move || {
                 // A file that makes the reader panic still gets its window.
@@ -192,6 +194,7 @@ fn rows(track: &Track, facts: Option<&Facts>, known: &Known) -> Vec<(&'static st
     };
     rows.extend(replay_gain(gains).map(|g| ("ReplayGain", g)));
     rows.push(("Faixa dinâmica", known.dr.clone()));
+    rows.push(("Origem do som", known.origin.clone()));
     rows
 }
 
@@ -240,10 +243,12 @@ fn replay_gain(gains: Gains) -> Option<String> {
 impl App {
     pub fn open_details(&mut self, ctx: &Context, track: Arc<Track>) {
         self.dynamics.hurry(&track.id);
+        self.origins.hurry(&track.id);
         let known = Known {
             verdict: self.verifier.verdict(&track),
             gains: self.levels.gains(&self.lib, &track),
             dr: String::new(),
+            origin: String::new(),
         };
         self.details = Some(Details::open(ctx, track, known));
     }
@@ -255,6 +260,7 @@ impl App {
         };
         shown.poll();
         shown.known.dr = self.dynamics.describe(&shown.track);
+        shown.known.origin = self.origins.describe(&shown.track);
         let width = (ctx.content_rect().width() - 96.0).clamp(280.0, 460.0);
         let mut close = false;
         let modal = egui::Modal::new(Id::unique("file-details")).show(ctx, |ui| {
@@ -266,7 +272,7 @@ impl App {
             for (name, value) in shown.rows() {
                 row(ui, name, value);
             }
-            if let Some(path) = shown.track.id.path() {
+            if let Some(path) = shown.track.id.file() {
                 row(ui, "Arquivo", path.display().to_string());
             }
             if shown.facts.is_none() {
@@ -274,17 +280,90 @@ impl App {
             }
             ui.add_space(12.0);
             ui.horizontal(|ui| {
-                let path = shown.track.id.path();
+                let path = shown.track.id.file();
                 if let Some(path) = path
                     && secondary_button(ui, icon::FOLDER, "Abrir pasta").clicked()
                 {
                     crate::pages::show_in_explorer(path);
+                }
+                if secondary_button(ui, icon::CHART, "Espectrograma").clicked() {
+                    (self.actions).push(crate::app::Action::Spectrum(shown.track.clone()));
+                    close = true;
+                }
+                if close {
+                    return;
                 }
                 close = secondary_button(ui, "", "Fechar").clicked();
             });
         });
         if !close && !modal.should_close() {
             self.details = Some(shown);
+        }
+    }
+}
+
+impl App {
+    /// The spectrogram, while it is open.
+    pub fn spectrum_window(&mut self, ctx: &Context) {
+        let Some(mut look) = self.spectrum.take() else {
+            return;
+        };
+        let screen = ctx.content_rect().size();
+        let size = vec2(
+            (screen.x - 120.0).clamp(300.0, 980.0),
+            (screen.y - 260.0).clamp(180.0, 520.0),
+        );
+        let mut close = false;
+        let modal = egui::Modal::new(Id::unique("spectrum")).show(ctx, |ui| {
+            ui.set_width(size.x);
+            ui.label(RichText::new("Espectrograma").font(serif(22.0)));
+            let name = format!("{} · {}", look.track.title, look.track.artist);
+            ui.add(Label::new(RichText::new(name).color(theme().muted)).truncate());
+            ui.add_space(8.0);
+            look.show(ui, size);
+            ui.add_space(4.0);
+            let under = match look.verdict() {
+                Some(text) => text,
+                None if look.is_ready() => String::new(),
+                None => "Lendo o arquivo inteiro…".into(),
+            };
+            ui.add(Label::new(under).wrap());
+            note(
+                ui,
+                "Quanto mais claro, mais forte o som. Num MP3 convertido, tudo acima de uma linha \
+                 fica escuro do começo ao fim.",
+            );
+            ui.add_space(8.0);
+            close = secondary_button(ui, "", "Fechar").clicked();
+        });
+        if !close && !modal.should_close() {
+            self.spectrum = Some(look);
+        }
+    }
+}
+
+impl App {
+    /// The comparison of an album with the rips of others, while it is open.
+    pub fn rip_window(&mut self, ctx: &Context) {
+        let Some(mut check) = self.rip.take() else {
+            return;
+        };
+        let screen = ctx.content_rect().size();
+        let mut close = false;
+        let modal = egui::Modal::new(Id::unique("rip")).show(ctx, |ui| {
+            ui.set_width((screen.x - 96.0).clamp(280.0, 480.0));
+            ui.label(RichText::new("AccurateRip").font(serif(22.0)));
+            ui.add(Label::new(RichText::new(&check.title).color(theme().muted)).truncate());
+            ui.add_space(8.0);
+            egui::ScrollArea::vertical()
+                .max_height((screen.y - 260.0).max(120.0))
+                .auto_shrink([false, true])
+                .show(ui, |ui| check.show(ui));
+            ui.add_space(8.0);
+            close = secondary_button(ui, "", "Fechar").clicked();
+        });
+        if !close && !modal.should_close() {
+            self.rip = Some(check);
         }
     }
 }
@@ -337,6 +416,7 @@ mod tests {
             verdict: Some(Verdict::Intact),
             gains: Gains::default(),
             dr: "DR 9".into(),
+            origin: "Nada suspeito".into(),
         };
         let rows = rows(&song(), Some(&facts), &known);
         let wanted = [
@@ -351,6 +431,7 @@ mod tests {
             ("Verificação", "Áudio íntegro, confere com a assinatura"),
             ("ReplayGain", "Faixa -6,5 dB, álbum -7,1 dB"),
             ("Faixa dinâmica", "DR 9"),
+            ("Origem do som", "Nada suspeito"),
         ];
         let rows: Vec<(&str, &str)> = rows.iter().map(|(n, v)| (*n, v.as_str())).collect();
         assert_eq!(rows, wanted);
@@ -375,6 +456,7 @@ mod tests {
                 }),
             },
             dr: "Ainda não medida".into(),
+            origin: "Formato com perda".into(),
         };
         let facts = Facts {
             md5: None,
@@ -392,7 +474,8 @@ mod tests {
                 "Tamanho",
                 "Verificação",
                 "ReplayGain",
-                "Faixa dinâmica"
+                "Faixa dinâmica",
+                "Origem do som"
             ]
         );
         assert_eq!(rows[1].1, "44,1 kHz");

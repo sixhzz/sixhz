@@ -117,7 +117,7 @@ impl Covers {
                     )
                 }
                 // Not a file: the network may have failed, and work again soon.
-                Loaded::Nothing if id.path().is_none() => {
+                Loaded::Nothing if id.file().is_none() => {
                     ctx.request_repaint_after(AGAIN);
                     Slot::Missing(Some(Instant::now() + AGAIN))
                 }

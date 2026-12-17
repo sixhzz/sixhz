@@ -158,6 +158,11 @@ pub fn find(roots: &[PathBuf], known: Vec<Arc<Track>>) -> Plan {
             let Some(meta) = meta.ok().filter(|m| m.is_file() && is_music(&path)) else {
                 continue;
             };
+            // The sheet of an album kept in one file would be left behind.
+            let album = |t: &Arc<Track>| t.id.part().is_some() && t.id.file() == Some(&path);
+            if known.iter().any(album) {
+                continue;
+            }
             match library::guarded(|| library::read(&path)) {
                 Ok(mut t) => {
                     t.size = meta.len();
@@ -169,7 +174,7 @@ pub fn find(roots: &[PathBuf], known: Vec<Arc<Track>>) -> Plan {
         }
     }
     let is_loose = |t: &Track| {
-        let parent = t.id.path().and_then(Path::parent);
+        let parent = t.id.file().and_then(Path::parent);
         roots.iter().any(|r| parent == Some(&r.path))
     };
     let known = (known.iter())
@@ -256,7 +261,7 @@ pub fn make_plan(
     let album_key = |n: &New| (n.root, artist_key(&artist(n)), fold(&clean(&n.track.album)));
     let albums = spellings(&new, album_key, |n| clean(&n.track.album));
     let mut same: HashMap<(String, String), Vec<&Arc<Track>>> = HashMap::new();
-    for t in &known {
+    for t in known.iter().filter(|t| t.id.path().is_some()) {
         same.entry((fold(&t.album), fold(&t.title)))
             .or_default()
             .push(t);

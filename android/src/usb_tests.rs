@@ -474,6 +474,11 @@ impl Devices for Outputs {
             rate: format.rate,
             resampler: None,
             converter: Converter {
+                dither: Default::default(),
+                errors: Vec::new(),
+                channels: 2,
+                makeup: 1.0,
+                aligner: Default::default(),
                 layout: Layout::Float32,
                 source_bits: 16,
                 equalized: false,
@@ -684,6 +689,7 @@ fn plain(source: &str) -> Chain {
         cast: None,
         wireless: None,
         extras: Vec::new(),
+        shaping: Default::default(),
     }
 }
 

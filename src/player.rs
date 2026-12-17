@@ -13,6 +13,7 @@ use crate::onward::Onward;
 use crate::output::{self, SignalPath};
 use crate::queue::{Entry, Queue, Repeat, SavedQueue};
 use crate::room::Impulse;
+use crate::shape::Shaping;
 use crate::source::{Sources, TrackId};
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed, Release};
@@ -86,6 +87,11 @@ struct State {
     equalizer: Equalizer,
     /// The correction of the room or the headphones.
     room: Option<Arc<Impulse>>,
+    shaping: Shaping,
+    /// The equalizer of each output that has its own, by a name of the output, while that is
+    /// wanted, and the output that plays.
+    own: Option<HashMap<String, Equalizer>>,
+    heard_on: String,
     leveling: Leveling,
     gains: Table,
     /// The gain in dB given to the latest queue entries the decoder opened.
@@ -110,6 +116,8 @@ pub struct Shared {
     direct_gain: AtomicU64,
     /// The most the listener lets the volume be on each output of Windows, by its id.
     limits: Mutex<HashMap<String, f32>>,
+    /// The position of the volume of the system, where that is the one the listener uses.
+    system: AtomicU32,
     /// The output that plays, or would, and its limit: a position of the volume, as an `f32`.
     plays_on: Mutex<String>,
     limit: AtomicU32,
@@ -148,6 +156,7 @@ impl Shared {
             gain: AtomicU64::new(1f64.to_bits()),
             direct_gain: AtomicU64::new(0.2f64.powi(3).to_bits()),
             limits: Mutex::default(),
+            system: AtomicU32::new(1f32.to_bits()),
             plays_on: Mutex::default(),
             limit: AtomicU32::new(1f32.to_bits()),
             fade_end: Mutex::new(None),
@@ -260,6 +269,13 @@ impl Shared {
         self.direct_gain.store(gain.to_bits(), Relaxed);
     }
 
+    #[cfg(test)]
+    pub fn last_steps(&self, shaping: Shaping, gain: f64) {
+        self.state().shaping = shaping;
+        self.gain.store(gain.to_bits(), Relaxed);
+        self.equalizer_version.fetch_add(1, AcqRel);
+    }
+
     /// What the sleep timer leaves of the volume at `now`, 1.0 when it is not turning it down.
     pub fn fade(&self, now: Instant) -> f64 {
         let fade = *self.fade_end.lock().unwrap_or_else(|e| e.into_inner());
@@ -278,6 +294,19 @@ impl Shared {
 
     pub fn room(&self) -> Option<Arc<Impulse>> {
         self.state().room.clone()
+    }
+
+    pub fn shaping(&self) -> Shaping {
+        self.state().shaping.clone()
+    }
+
+    /// The position of the volume that is heard, with that of the system when the sound goes
+    /// through it.
+    pub fn heard_volume(&self, direct: bool) -> f32 {
+        if direct {
+            return self.direct_gain().cbrt() as f32;
+        }
+        self.gain().cbrt() as f32 * f32::from_bits(self.system.load(Relaxed))
     }
 
     /// True when the loudness of tracks is evened out, which changes the samples.
@@ -342,6 +371,7 @@ impl Shared {
             && !s.equalizer.changes_sound()
             && s.leveling == Leveling::Off
             && s.room.is_none()
+            && !s.shaping.speakers.acts(true)
             && self.crossfade() == 0.0;
         if !untouched || !(direct || s.exclusive) {
             return Way::Pcm;
@@ -905,6 +935,23 @@ impl Player {
         if let Some(room) = &s.room {
             all.push(("Correção de sala", room.name.clone()));
         }
+        let direct = (s.path.as_ref()).is_some_and(|p| p.exclusive && cfg!(target_os = "android"));
+        let [bass, treble] = (s.shaping.loudness).gains(self.shared.heard_volume(direct));
+        if bass >= 0.05 {
+            let [bass, treble] = [bass, treble].map(|db| crate::eq::decimal(db.into(), 1));
+            let text = format!("+{bass} dB no grave e +{treble} dB no agudo, pelo volume baixo");
+            all.push(("Loudness", text));
+        }
+        let speakers = s.shaping.speakers;
+        let wide = s.path.as_ref().is_some_and(|p| p.out_channels > 2);
+        let surround = s.path.as_ref().is_some_and(|p| p.source.channels > 2);
+        if speakers.aligns() && !surround {
+            all.push(("Alinhamento", speakers.describe()));
+        }
+        if speakers.sub && wide && !surround {
+            let text = format!("Os graves abaixo de {:.0} Hz vão para ele", speakers.hz);
+            all.push(("Subwoofer", text));
+        }
         let converted = s
             .path
             .as_ref()
@@ -935,6 +982,59 @@ impl Player {
         if plays {
             self.reopen();
         }
+    }
+
+    pub fn shaping(&self) -> Shaping {
+        self.shared.shaping()
+    }
+
+    /// The last steps of the sound. Only what needs another stream opens the device again.
+    pub fn set_shaping(&self, shaping: Shaping) {
+        let mut s = self.shared.state();
+        let resampled = s.path.as_ref().is_some_and(SignalPath::resampled);
+        let again = shaping.speakers.sub != s.shaping.speakers.sub
+            || (shaping.cut != s.shaping.cut && resampled);
+        s.shaping = shaping;
+        drop(s);
+        self.shared.equalizer_version.fetch_add(1, AcqRel);
+        if again {
+            self.reopen();
+        }
+    }
+
+    /// The position of the volume of the system, where the sound goes through that one.
+    #[cfg_attr(windows, allow(dead_code))]
+    pub fn set_system_volume(&self, position: f32) {
+        self.shared
+            .system
+            .store(position.clamp(0.0, 1.0).to_bits(), Relaxed);
+    }
+
+    /// The equalizer of each output, by its name, or none when they all have the same.
+    pub fn set_own_equalizers(&self, own: Option<HashMap<String, Equalizer>>) {
+        self.shared.state().own = own;
+    }
+
+    /// The sound goes to the output of this name: its equalizer acts from now on, if it has one.
+    pub fn heard_on(&self, output: &str) {
+        let mut s = self.shared.state();
+        if s.heard_on == output {
+            return;
+        }
+        s.heard_on = output.into();
+        let own = s.own.as_ref().and_then(|own| own.get(output)).cloned();
+        if let Some(own) = own
+            && own != s.equalizer
+        {
+            s.equalizer = own;
+            drop(s);
+            self.shared.equalizer_version.fetch_add(1, AcqRel);
+        }
+    }
+
+    /// The name of the output that plays, or would, empty until it is known.
+    pub fn heard_at(&self) -> String {
+        self.shared.state().heard_on.clone()
     }
 
     /// Corrects the room with this impulse, or with none.
@@ -2012,6 +2112,25 @@ mod tests {
         assert!(!stale());
         shared.queue().end_after = Some(a);
         assert!(stale(), "the next track would still be heard");
+    }
+
+    #[test]
+    fn each_output_brings_its_own_equalizer() {
+        let (player, _plays) = test_player();
+        let with = |balance| Equalizer {
+            balance,
+            ..Equalizer::default()
+        };
+        player.set_equalizer(with(0.1));
+        player.heard_on("fone");
+        assert_eq!(player.shared.state().equalizer, with(0.1));
+        player.set_own_equalizers(Some([("caixa".to_string(), with(-0.6))].into()));
+        player.heard_on("caixa");
+        assert_eq!(player.shared.state().equalizer, with(-0.6));
+        // One that was not seen before goes on with the sound of now.
+        player.heard_on("outra");
+        assert_eq!(player.shared.state().equalizer, with(-0.6));
+        assert_eq!(player.heard_at(), "outra");
     }
 
     #[test]

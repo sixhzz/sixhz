@@ -120,6 +120,9 @@ pub enum Sheet {
     LastFm,
     /// The shared queue.
     Party,
+    Spectrum,
+    /// The comparison of an album with the rips of others.
+    Rip,
 }
 
 /// Which field the keypad of the PC page types into.
@@ -162,6 +165,8 @@ pub struct Outputs {
 pub struct App {
     pub player: Arc<Player>,
     pub sleep: Sleep,
+    /// The output whose equalizer is shown. See [`Player::heard_on`].
+    heard_at: String,
     pub settings: Settings,
     store: Store,
     pub lib: Arc<Library>,
@@ -178,6 +183,9 @@ pub struct App {
     covers: Covers,
     sources: Sources,
     pub social: crate::social::Social,
+    /// The spectrogram, while its sheet is open.
+    pub spectrum: Option<crate::spectrum::Look>,
+    pub rip: Option<crate::rip::Check>,
     levels: Levels,
     levels_sent: u64,
     scan: Option<Receiver<ScanEvent>>,
@@ -297,6 +305,7 @@ impl App {
         if fresh {
             if !settings.basic {
                 player.set_equalizer(settings.equalizer.clone());
+                player.set_shaping(settings.shaping.clone());
             }
             player.readout().turn_off(settings.basic);
         }
@@ -341,6 +350,8 @@ impl App {
             covers: Covers::new(ctx, sources.clone()),
             sources,
             social: Default::default(),
+            spectrum: None,
+            rip: None,
             levels: Levels::new((work, measures.loudness)),
             levels_sent: 0,
             scan: None,
@@ -363,11 +374,13 @@ impl App {
             toast: None,
             dirty: None,
             answers: bridge::answers(),
+            heard_at: String::new(),
             insets: ([0.0; 4], None),
             held,
             settings,
         };
         app.apply_crossfade();
+        app.share_equalizers();
         app.apply_dsd();
         app.apply_room();
         app.follow_levels();
@@ -482,8 +495,64 @@ impl App {
         }
     }
 
+    /// Gives the player the equalizer of each output, when they have their own.
+    fn share_equalizers(&self) {
+        let own = self.settings.own_equalizers && !self.settings.basic;
+        let all = || self.settings.equalizers.clone().into_iter().collect();
+        self.player.set_own_equalizers(own.then(all));
+    }
+
+    /// Shows the equalizer of the output that plays now, which the player changed by itself. One
+    /// that is new starts with that of now.
+    fn follow_own_equalizer(&mut self) {
+        let at = self.player.heard_at();
+        if at == self.heard_at {
+            return;
+        }
+        self.heard_at = at;
+        if !self.settings.own_equalizers || self.settings.basic {
+            return;
+        }
+        match self.settings.equalizers.get(&self.heard_at) {
+            Some(own) => self.settings.equalizer = own.clone(),
+            None => self.keep_own_equalizer(),
+        }
+        self.player.set_equalizer(self.equalizer());
+        self.changed();
+    }
+
+    /// What the equalizer is now belongs to the output of now.
+    fn keep_own_equalizer(&mut self) {
+        if self.settings.own_equalizers && !self.settings.basic && !self.heard_at.is_empty() {
+            let (at, own) = (self.heard_at.clone(), self.settings.equalizer.clone());
+            self.settings.equalizers.insert(at, own);
+            self.share_equalizers();
+        }
+    }
+
+    pub fn set_own_equalizers(&mut self, own: bool) {
+        self.settings.own_equalizers = own;
+        self.keep_own_equalizer();
+        self.share_equalizers();
+        self.changed();
+    }
+
+    pub fn set_shaping(&mut self, shaping: crate::shape::Shaping) {
+        self.settings.shaping = shaping;
+        self.apply_shaping();
+        self.changed();
+    }
+
+    fn apply_shaping(&self) {
+        self.player.set_shaping(match self.settings.basic {
+            true => Default::default(),
+            false => self.settings.shaping.clone(),
+        });
+    }
+
     pub fn set_equalizer(&mut self, equalizer: Equalizer) {
         self.settings.equalizer = equalizer;
+        self.keep_own_equalizer();
         self.player.set_equalizer(self.equalizer());
         self.changed();
         if self.settings.sync_sound {
@@ -553,6 +622,8 @@ impl App {
         self.player.readout().turn_off(basic);
         self.player.set_equalizer(self.equalizer());
         self.apply_crossfade();
+        self.apply_shaping();
+        self.share_equalizers();
         self.apply_dsd();
         self.apply_room();
         if basic {
@@ -714,6 +785,12 @@ impl App {
         } else {
             self.player.enqueue(tracks);
         }
+    }
+
+    pub fn open_spectrum(&mut self, ctx: &Context, track: &Arc<Track>) {
+        let look = crate::spectrum::Look::open(ctx, self.sources(), track.clone());
+        self.spectrum = Some(look);
+        self.open(Sheet::Spectrum);
     }
 
     pub fn open(&mut self, sheet: Sheet) {
@@ -1028,6 +1105,7 @@ impl App {
         self.follow_link(ctx);
         self.follow_outputs();
         self.follow_profile();
+        self.follow_own_equalizer();
         self.tick_pc(ctx);
         self.tick_lists(ctx);
         self.tick_downloads(ctx);

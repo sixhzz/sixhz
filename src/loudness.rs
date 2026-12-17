@@ -462,6 +462,10 @@ impl Entry for Loudness {
 /// What the file's tags say. `None` for a streamed track: it would have to be fetched whole, so it
 /// stays at 0 dB.
 pub fn read_tags(track: &Track) -> Option<Tagged> {
+    // The tags of a file with a whole album say nothing of each track: they are measured.
+    if track.id.file().is_some() && track.id.part().is_some() {
+        return Some(Tagged::default());
+    }
     let path = track.id.path()?;
     let read = catch_unwind(AssertUnwindSafe(|| Tagged::from_file(path)));
     Some(read.unwrap_or_default())

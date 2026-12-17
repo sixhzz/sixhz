@@ -199,7 +199,7 @@ pub struct Dynamics {
 impl Dynamics {
     /// Streamed tracks would have to be fetched whole: they are left out.
     pub fn new(analysis: (Arc<Work>, Receiver<News<Measured>>)) -> Dynamics {
-        let local = |t: &Track| t.id.path().is_some();
+        let local = |t: &Track| t.id.file().is_some();
         Dynamics {
             kept: Kept::new(DR, analysis, local, 50),
         }

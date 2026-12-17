@@ -324,9 +324,36 @@ fn the_screens_fit_every_phone() {
         usb::plug(vec![dac], false);
         p.show(&[Sheet::Output]);
         p.look("13-output");
+
         p.show(&[Sheet::Sleep]);
         p.look("14-sleep");
     }
+}
+
+#[test]
+fn the_last_steps_of_the_sound_are_chosen_and_the_basic_mode_leaves_them_out() {
+    use sixhz_screens::{resample::Cut, shape::Dither};
+    let mut p = open("steps", [380.0, 2600.0], 12, tuned());
+    p.show(&[Sheet::Output]);
+    p.tap("Fase mínima");
+    p.tap("Noise shaping");
+    p.look_whole("output-steps", "Noise shaping");
+    p.show(&[Sheet::Sound]);
+    p.tap("Reforçar baixinho");
+    p.tap("80%");
+    p.tap("Um para cada saída");
+    p.look_whole("sound-steps", "Um para cada saída");
+    let chosen = p.app().settings.shaping.clone();
+    assert_eq!((chosen.cut, chosen.dither), (Cut::Minimum, Dither::Shaped));
+    assert!(chosen.loudness.on && chosen.loudness.from == 80);
+    assert_eq!(p.app().player.shaping(), chosen);
+    assert!(p.app().settings.own_equalizers);
+    let ctx = p.h.ctx.clone();
+    p.app().set_basic(&ctx, true);
+    assert_eq!(p.app().player.shaping(), Default::default());
+    assert_eq!(p.app().settings.shaping, chosen);
+    p.app().set_basic(&ctx, false);
+    assert_eq!(p.app().player.shaping(), chosen);
 }
 
 #[test]
@@ -1281,5 +1308,24 @@ fn lastfm_the_shared_queue_and_the_card() {
         }
         let cards = bridge::SHARED.lock().unwrap();
         assert!(cards[before].starts_with(b"\x89PNG"));
+    }
+}
+
+#[test]
+fn the_spectrogram_of_a_track() {
+    for (name, size) in [
+        ("spectrum-small", [320.0, 568.0]),
+        ("spectrum", [360.0, 740.0]),
+    ] {
+        let mut p = open(name, size, 60, Settings::default());
+        p.show(&[Sheet::Player, Sheet::Path]);
+        p.tap("Espectrograma e origem");
+        let start = Instant::now();
+        while !p.app().spectrum.as_ref().is_some_and(|s| s.is_ready()) {
+            assert!(start.elapsed() < Duration::from_secs(60), "no picture");
+            std::thread::sleep(Duration::from_millis(50));
+            p.h.step();
+        }
+        p.look("1-spectrum");
     }
 }

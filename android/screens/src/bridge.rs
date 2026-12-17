@@ -19,6 +19,7 @@ pub enum Permission {
     Music,
     Notifications,
     Bluetooth,
+    Files,
 }
 
 pub struct Profile {

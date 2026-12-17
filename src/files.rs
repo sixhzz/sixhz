@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 /// The measures, which their own thread reads.
 pub const SOUNDS_FILE: &str = "sounds.json";
 pub const DYNAMICS_FILE: &str = "dr.json";
+pub const ORIGIN_FILE: &str = "origin.json";
 pub const LOUDNESS_FILE: &str = "loudness.json";
 pub const LISTENS_FILE: &str = "listens.jsonl";
 

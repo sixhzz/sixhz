@@ -41,6 +41,11 @@ pub struct Settings {
     pub dsd_level: bool,
     pub volume: f32,
     pub equalizer: Equalizer,
+    /// Each output keeps an equalizer of its own, by its id.
+    pub own_equalizers: bool,
+    pub equalizers: BTreeMap<String, Equalizer>,
+    /// The filter for other rates, the dither, the loudness and the speakers.
+    pub shaping: crate::shape::Shaping,
     /// The impulse that corrects the room or the headphones.
     pub room: crate::room::Choice,
     /// The equalizers with a name, made here or on the phone.
@@ -147,6 +152,9 @@ impl Default for Settings {
             dsd_level: true,
             volume: 1.0,
             equalizer: Equalizer::default(),
+            own_equalizers: false,
+            equalizers: BTreeMap::new(),
+            shaping: Default::default(),
             room: Default::default(),
             presets: Vec::new(),
             leveling: Default::default(),
@@ -411,6 +419,10 @@ impl Store {
 
     pub fn save_dynamics(&self, saved: &crate::dr::Saved) -> anyhow::Result<()> {
         self.save(DYNAMICS_FILE, saved)
+    }
+
+    pub fn save_origins(&self, saved: &crate::origin::Saved) -> anyhow::Result<()> {
+        self.save(crate::files::ORIGIN_FILE, saved)
     }
 
     pub fn verified(&mut self) -> crate::verify::Saved {

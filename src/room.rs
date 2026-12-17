@@ -92,6 +92,7 @@ impl Impulse {
         let media = Media {
             stream: Box::new(std::io::Cursor::new(bytes)),
             extension: (Path::new(name).extension()).map(|e| e.to_string_lossy().into_owned()),
+            part: None,
         };
         let mut all: Vec<f64> = Vec::new();
         let mut shape = None;

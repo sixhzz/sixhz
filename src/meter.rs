@@ -112,6 +112,8 @@ pub struct Probe {
     window: usize,
     /// Channel of the next sample.
     at: usize,
+    /// Only the first ones are measured: the others are no part of the music.
+    heard: usize,
     frames: usize,
     peak: [f32; 2],
     squares: [f64; 2],
@@ -136,6 +138,7 @@ impl Probe {
             channels: usize::from(channels.max(1)),
             window: ((f64::from(rate) * WINDOW_SECONDS) as usize).max(1),
             at: 0,
+            heard: usize::from(channels.max(1)),
             frames: 0,
             peak: [0.0; 2],
             squares: [0.0; 2],
@@ -147,6 +150,11 @@ impl Probe {
         }
     }
 
+    /// How many channels the next frames have, and how many of them are measured.
+    pub fn hear(&mut self, channels: usize, heard: usize) {
+        (self.channels, self.heard) = (channels.max(1), heard.max(1));
+    }
+
     /// One sample, 1.0 at full scale, in the order of the frames.
     #[inline]
     pub fn add(&mut self, value: f32, clipped: bool) {
@@ -155,10 +163,12 @@ impl Probe {
         }
         // Odd channels count as the right side, so that surround folds into two bars.
         let side = self.at & 1;
-        self.peak[side] = self.peak[side].max(value.abs());
-        self.squares[side] += f64::from(value) * f64::from(value);
-        self.clipped[side] |= clipped;
-        self.clips += u64::from(clipped);
+        if self.at < self.heard {
+            self.peak[side] = self.peak[side].max(value.abs());
+            self.squares[side] += f64::from(value) * f64::from(value);
+            self.clipped[side] |= clipped;
+            self.clips += u64::from(clipped);
+        }
         self.at += 1;
         if self.at == self.channels {
             self.at = 0;
@@ -170,7 +180,8 @@ impl Probe {
     }
 
     fn finish(&mut self) {
-        let per_frame = [self.channels.div_ceil(2), self.channels / 2];
+        let heard = self.channels.min(self.heard);
+        let per_frame = [heard.div_ceil(2), heard / 2];
         let mut r = Reading::default();
         for s in 0..2 {
             // A mono file shows the same on both sides.

@@ -22,6 +22,8 @@ pub mod codec;
 pub mod covers;
 #[path = "../../../src/crossfeed.rs"]
 pub mod crossfeed;
+#[path = "../../../src/cue.rs"]
+pub mod cue;
 #[path = "../../../src/decode.rs"]
 pub mod decode;
 #[path = "../../src/downloads.rs"]
@@ -32,6 +34,8 @@ pub mod downloads_page;
 pub mod dr;
 #[path = "../../../src/dsd.rs"]
 pub mod dsd;
+#[path = "../../../src/dst.rs"]
+pub mod dst;
 #[path = "../../src/edit.rs"]
 pub mod edit;
 #[path = "../../../src/eq.rs"]
@@ -66,6 +70,8 @@ pub mod lyrics;
 pub mod meter;
 #[path = "../../../src/onward.rs"]
 pub mod onward;
+#[path = "../../../src/origin.rs"]
+pub mod origin;
 #[path = "../../../src/output.rs"]
 pub mod output;
 #[path = "../../src/outs.rs"]
@@ -86,8 +92,14 @@ pub mod queue;
 pub mod recap;
 #[path = "../../../src/resample.rs"]
 pub mod resample;
+#[path = "../../../src/rip.rs"]
+pub mod rip;
 #[path = "../../../src/room.rs"]
 pub mod room;
+#[path = "../../../src/sacd.rs"]
+pub mod sacd;
+#[path = "../../../src/shape.rs"]
+pub mod shape;
 #[path = "../../../src/signal.rs"]
 pub mod signal;
 #[path = "../../../src/sleep.rs"]
@@ -102,6 +114,10 @@ pub mod som;
 pub mod sound;
 #[path = "../../../src/source.rs"]
 pub mod source;
+#[path = "../../../src/speakers.rs"]
+pub mod speakers;
+#[path = "../../../src/spectrum.rs"]
+pub mod spectrum;
 #[path = "../../src/store.rs"]
 pub mod store;
 #[path = "../../../src/sync.rs"]
