@@ -213,6 +213,8 @@ pub fn own_folder() -> Option<PathBuf> {
 
 pub fn downloading(_: Option<(&str, usize, usize)>) {}
 
+pub fn converting(_: Option<(&str, usize, usize)>) {}
+
 pub fn repaint() {}
 
 /// What was copied on the phone.

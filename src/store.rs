@@ -69,6 +69,9 @@ pub struct Settings {
     pub online_lyrics: bool,
     /// The internet may be asked about the artist or the album that is open.
     pub online_about: bool,
+    /// How files were converted the last time, and the folder they went to.
+    pub convert: crate::convert::Choice,
+    pub convert_to: Option<PathBuf>,
     /// Control from a phone on the local network.
     pub remote: crate::remote::Saved,
     /// Show what is playing on the user's Discord profile.
@@ -181,6 +184,8 @@ impl Default for Settings {
             meter: false,
             online_lyrics: false,
             online_about: false,
+            convert: Default::default(),
+            convert_to: None,
             remote: Default::default(),
             discord: Default::default(),
             theme: String::new(),

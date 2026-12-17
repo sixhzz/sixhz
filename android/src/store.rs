@@ -60,6 +60,8 @@ pub struct Settings {
     pub online_lyrics: bool,
     /// The internet may be asked about the artist or the album that is open.
     pub online_about: bool,
+    /// How files were converted the last time.
+    pub convert: crate::convert::Choice,
     /// The id of one in `theme.rs`.
     pub theme: String,
     /// The PC the phone paired with.

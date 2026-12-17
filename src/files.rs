@@ -14,6 +14,36 @@ pub const ORIGIN_FILE: &str = "origin.json";
 pub const LOUDNESS_FILE: &str = "loudness.json";
 pub const LISTENS_FILE: &str = "listens.jsonl";
 
+/// A file or folder name Windows accepts, close to the original: "?" and ":" become their
+/// full-width forms, which look almost the same.
+pub fn clean(name: &str) -> String {
+    let swapped: String = (name.chars())
+        .map(|c| match c {
+            '?' => '？',
+            ':' => '：',
+            '<' | '>' | '"' | '/' | '\\' | '|' | '*' => '_',
+            c if c.is_control() => '_',
+            c => c,
+        })
+        .collect();
+    let spaced = swapped.split_whitespace().collect::<Vec<_>>().join(" ");
+    let name = spaced.trim_end_matches(['.', ' ']);
+    match name {
+        "" => "_".into(),
+        n if reserved(n) => format!("_{n}"),
+        n => n.into(),
+    }
+}
+
+/// CON, NUL, COM1 and the like are devices to Windows, also with an extension.
+fn reserved(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or_default();
+    let stem = stem.trim_end().to_ascii_uppercase();
+    let numbered =
+        |prefix| stem.len() == 4 && stem.starts_with(prefix) && stem.as_bytes()[3].is_ascii_digit();
+    matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL") || numbered("COM") || numbered("LPT")
+}
+
 /// Where a damaged file goes, next to earlier ones, so that nothing is ever lost.
 pub fn aside(dir: &Path, name: &str) -> Option<PathBuf> {
     (0..100)

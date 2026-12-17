@@ -29,6 +29,8 @@ image = { version = "0.25.10", default-features = false, features = ["jpeg", "pn
 lofty = "0.26.0"
 md5 = "0.8.1"
 sha2 = "0.11"
+flacenc = { version = "0.5.1", default-features = false }
+mp3lame-encoder = "0.3.0"
 qrcode = { version = "0.15.0", default-features = false }
 rustfft = "6.4.1"
 serde = { version = "1.0.229", features = ["derive"] }

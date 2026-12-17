@@ -4,6 +4,7 @@
 //! music folders, and the last run can be undone.
 
 use crate::app::App;
+use crate::files::clean;
 use crate::library::{self, Library, Track, artist_key, fold};
 use crate::pages::note;
 use crate::theme::theme;
@@ -26,36 +27,6 @@ const SAME_LENGTH: f64 = 2.0;
 const NO_TAGS: &str = "Sem nome de artista ou de álbum nas etiquetas";
 const UNREADABLE: &str = "O sixhz não conseguiu ler o arquivo";
 const LINK: &str = "A pasta do artista é um atalho para outro lugar";
-
-/// A file or folder name Windows accepts, close to the original: "?" and ":" become their
-/// full-width forms, which look almost the same.
-pub fn clean(name: &str) -> String {
-    let swapped: String = (name.chars())
-        .map(|c| match c {
-            '?' => '？',
-            ':' => '：',
-            '<' | '>' | '"' | '/' | '\\' | '|' | '*' => '_',
-            c if c.is_control() => '_',
-            c => c,
-        })
-        .collect();
-    let spaced = swapped.split_whitespace().collect::<Vec<_>>().join(" ");
-    let name = spaced.trim_end_matches(['.', ' ']);
-    match name {
-        "" => "_".into(),
-        n if reserved(n) => format!("_{n}"),
-        n => n.into(),
-    }
-}
-
-/// CON, NUL, COM1 and the like are devices to Windows, also with an extension.
-fn reserved(name: &str) -> bool {
-    let stem = name.split('.').next().unwrap_or_default();
-    let stem = stem.trim_end().to_ascii_uppercase();
-    let numbered =
-        |prefix| stem.len() == 4 && stem.starts_with(prefix) && stem.as_bytes()[3].is_ascii_digit();
-    matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL") || numbered("COM") || numbered("LPT")
-}
 
 /// One file to move.
 #[derive(Clone, Debug, PartialEq)]

@@ -457,6 +457,11 @@ pub fn track_menu(
             && ui.button(crate::edit::label(&all)).clicked()
         {
             app.edit_tags(all);
+        } else if !app.settings.basic
+            && crate::convert::fits(&all)
+            && ui.button("Converter para outro formato").clicked()
+        {
+            app.open_converter(all);
         }
         if let Some(track) = only.as_ref().filter(|_| !app.settings.basic)
             && ui.button("Espectrograma e origem").clicked()
@@ -1169,6 +1174,7 @@ pub fn sheet(app: &mut App, ctx: &egui::Context, sheet: Sheet, insets: [f32; 4])
                     Sheet::Rating => fixed(ui, &mut |ui| crate::lists_page::rating(app, ui)),
                     Sheet::Lyrics => crate::lyrics::page(app, ui),
                     Sheet::Edit => fixed(ui, &mut |ui| crate::edit::page(app, ui)),
+                    Sheet::Convert => fixed(ui, &mut |ui| crate::convert_page::page(app, ui)),
                     Sheet::Spectrum => fixed(ui, &mut |ui| spectrum(app, ui)),
                     Sheet::Rip => fixed(ui, &mut |ui| rip(app, ui)),
                     Sheet::LastFm => fixed(ui, &mut |ui| crate::social::lastfm_page(app, ui)),

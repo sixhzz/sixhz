@@ -815,14 +815,25 @@ pub fn own_folder() -> Option<PathBuf> {
 /// Shows how far the copies of music of the PC are, and keeps the app running meanwhile: the title
 /// of the one being copied, how many were, and of how many. None when there are no more.
 pub fn downloading(now: Option<(&str, usize, usize)>) {
+    working(0, now);
+}
+
+/// The same for files that are converted.
+pub fn converting(now: Option<(&str, usize, usize)>) {
+    working(1, now);
+}
+
+/// `what` is how `DownloadService.java` numbers the two.
+fn working(what: jint, now: Option<(&str, usize, usize)>) {
     java(|env, class| {
         let title: JObject = match now {
             Some((title, ..)) => env.new_string(title)?.into(),
             None => JObject::null(),
         };
         let (done, all) = now.map_or((0, 0), |n| (n.1 as jint, n.2 as jint));
-        let args = [(&title).into(), JValue::Int(done), JValue::Int(all)];
-        let signature = jni_sig!("(Ljava/lang/String;II)V");
+        let (what, done) = (JValue::Int(what), JValue::Int(done));
+        let args = [what, (&title).into(), done, JValue::Int(all)];
+        let signature = jni_sig!("(ILjava/lang/String;II)V");
         env.call_static_method(class, jni_str!("downloading"), signature, &args)
             .map(drop)
     });

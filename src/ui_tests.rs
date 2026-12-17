@@ -2427,6 +2427,40 @@ fn sharing_the_queue_a_card_and_lastfm() {
 
 #[test]
 #[ignore = "needs a sound device and SIXHZ_DEMO"]
+fn an_album_is_converted() {
+    let mut h = open("convert", false);
+    let to = temp("convert-page");
+    let _ = std::fs::remove_dir_all(&to);
+    h.state_mut().settings.convert_to = Some(to.clone());
+    let tracks = h.state().lib.albums[0].tracks.clone();
+    act(&mut h, Action::Convert(tracks.clone()));
+    shot(&mut h, "110-convert");
+    click(&mut h, "FLAC");
+    click(&mut h, "De CD (16 bits)");
+    shot(&mut h, "111-convert-flac");
+    click(&mut h, "MP3");
+    let songs = crate::widgets::count(tracks.len(), "música", "músicas");
+    click(&mut h, &format!("Converter {songs}"));
+    shot(&mut h, "112-convert-going");
+    wait(&mut h, "the conversion", |a| a.converter.job.is_none());
+    shot(&mut h, "113-convert-done");
+    click(&mut h, "Fechar");
+    // `<artist>\<album>\<track>`.
+    let inside = |dir: &std::path::Path| -> Vec<std::path::PathBuf> {
+        let all = std::fs::read_dir(dir).unwrap();
+        all.map(|e| e.unwrap().path()).collect()
+    };
+    let albums = inside(&to)
+        .iter()
+        .flat_map(|a| inside(a))
+        .collect::<Vec<_>>();
+    let files = albums.iter().flat_map(|a| inside(a)).collect::<Vec<_>>();
+    assert_eq!(files.len(), tracks.len());
+    assert!(files.iter().all(|f| f.extension().unwrap() == "mp3"));
+}
+
+#[test]
+#[ignore = "needs a sound device and SIXHZ_DEMO"]
 fn the_origin_and_the_spectrogram_of_a_file() {
     let mut h = open("spectrum", false);
     let tracks = h.state().lib.albums[0].tracks.clone();

@@ -1310,6 +1310,7 @@ impl App {
                 chosen = Some(Action::Card(track.clone()));
             }
         }
+        chosen = self.converter_menu(ui, tracks).or(chosen);
         if let Some((playlist, shown)) = place {
             ui.separator();
             // The list on screen leaves out missing files, so these are the real positions.

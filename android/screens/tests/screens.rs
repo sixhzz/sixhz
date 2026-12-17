@@ -1225,7 +1225,43 @@ fn music(path: &std::path::Path, title: &str, rate: u32) {
 }
 
 #[test]
+fn songs_are_converted_on_the_phone() {
+    let _alone = world();
+    for (name, size) in [
+        ("convert-small", [320.0, 568.0]),
+        ("convert", [360.0, 740.0]),
+    ] {
+        let music_dir = std::env::temp_dir().join(format!("sixhz-screens-music-{name}"));
+        let _ = std::fs::remove_dir_all(&music_dir);
+        music(&music_dir.join("a.wav"), "Sol", 44_100);
+        music(&music_dir.join("c.wav"), "Lua", 96_000);
+        let mut p = open(name, size, 0, Settings::default());
+        *bridge::MUSIC.lock().unwrap() = vec![music_dir.clone()];
+        p.app().start_scan();
+        p.until("the music", |a| !a.scanning());
+        let tracks = p.app().lib.tracks.clone();
+        p.app().open_converter(tracks);
+        p.settle();
+        p.look("1-choices");
+        p.tap("FLAC");
+        p.look("2-flac");
+        p.tap("Converter 2 músicas");
+        p.until("the new files", |a| a.lib.files().len() == 4);
+        assert!(p.app().sheets.is_empty());
+        p.look("3-done");
+        let new = music_dir.join("Convertidas");
+        let files = p.app().lib.files();
+        let made = files
+            .iter()
+            .filter(|t| t.id.path().unwrap().starts_with(&new));
+        assert_eq!(made.filter(|t| t.codec == "FLAC").count(), 2);
+        bridge::MUSIC.lock().unwrap().clear();
+    }
+}
+
+#[test]
 fn tags_are_corrected_and_repeated_songs_go_to_the_trash() {
+    let _alone = world();
     for (name, size) in SIZES {
         let music_dir = std::env::temp_dir().join(format!("sixhz-screens-music-{name}"));
         let _ = std::fs::remove_dir_all(&music_dir);

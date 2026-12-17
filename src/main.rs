@@ -17,6 +17,8 @@ mod client;
 #[cfg(test)]
 #[path = "../android/src/codec.rs"]
 mod codec;
+mod convert;
+mod convert_page;
 mod cover_url;
 mod covers;
 mod crossfeed;

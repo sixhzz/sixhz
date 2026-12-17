@@ -368,10 +368,10 @@ public final class Bridge {
     }
 
     /** See DownloadService. */
-    static void downloading(String title, int done, int all) {
+    static void downloading(int what, String title, int done, int all) {
         Context context = app;
         if (context != null) {
-            MAIN.post(() -> DownloadService.show(context, title, done, all));
+            MAIN.post(() -> DownloadService.show(context, what, title, done, all));
         }
     }
 

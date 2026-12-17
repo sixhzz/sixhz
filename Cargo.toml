@@ -17,6 +17,8 @@ keyring = "4.2.0"
 lofty = "0.26.0"
 md5 = "0.8.1"
 sha2 = "0.11"
+flacenc = { version = "0.5.1", default-features = false }
+mp3lame-encoder = "0.3.0"
 # Cast speakers speak TLS; ureq already brings this crate.
 native-tls = "0.2.18"
 qrcode = { version = "0.15.0", default-features = false }

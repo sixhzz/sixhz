@@ -26,6 +26,10 @@ pub mod cast_media;
 pub mod client;
 #[path = "../../src/codec.rs"]
 pub mod codec;
+#[path = "../../../src/convert.rs"]
+pub mod convert;
+#[path = "../../src/convert_page.rs"]
+pub mod convert_page;
 #[path = "../../../src/covers.rs"]
 pub mod covers;
 #[path = "../../../src/crossfeed.rs"]

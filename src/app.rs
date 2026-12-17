@@ -114,6 +114,8 @@ pub enum Action {
     /// Opens the window with the picture to share of the track.
     Card(Arc<Track>),
     Spectrum(Arc<Track>),
+    /// Opens the window that makes copies in another format.
+    Convert(Vec<Arc<Track>>),
     /// Compares an album with the rips of others: its title and its tracks.
     Rip(String, Vec<Arc<Track>>),
     Play(Vec<Arc<Track>>, usize),
@@ -332,6 +334,7 @@ pub struct App {
     pub origins: crate::origin::Origins,
     pub spectrum: Option<crate::spectrum::Look>,
     pub rip: Option<crate::rip::Check>,
+    pub converter: crate::convert_page::Converter,
     pub verifier: crate::verify::Verifier,
     pub organizer: crate::organize::Organizer,
     /// The window "Detalhes do arquivo", while it is open.
@@ -542,6 +545,7 @@ impl App {
             rip: None,
             verifier: crate::verify::Verifier::new(store.verified()),
             organizer: Default::default(),
+            converter: Default::default(),
             details: None,
             vibe: VibePage::default(),
             lyrics: crate::lyrics::Panel::new(store.dir()),
@@ -1358,6 +1362,7 @@ impl App {
         self.save_verified();
         crate::organize::tick(self, ctx);
         self.follow_twins(ctx);
+        self.follow_converter(ctx);
         if let Some(text) = crate::sleep::tick(self, ctx) {
             self.notify(text);
         }
@@ -1710,6 +1715,7 @@ impl App {
                 Action::Spectrum(track) => {
                     self.spectrum = Some(crate::spectrum::Look::open(ctx, self.sources(), track));
                 }
+                Action::Convert(tracks) => self.open_converter(tracks),
                 Action::Back => self.go_back(),
                 Action::Play(tracks, start) => self.play(tracks, start),
                 Action::PlayInOrder(tracks, start) => {
@@ -3250,6 +3256,7 @@ impl eframe::App for App {
         self.card_window(&ctx);
         self.spectrum_window(&ctx);
         self.rip_window(&ctx);
+        self.converter_window(&ctx);
         crate::organize::window(self, &ctx);
         self.toast(&ctx);
         open::overlay(&ctx);
@@ -3259,6 +3266,9 @@ impl eframe::App for App {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         // One last try for everything, also what failed a moment ago.
         self.failing.clear();
+        if let Some(job) = &self.converter.job {
+            job.end();
+        }
         self.player.finish_listen();
         self.save_listens();
         self.sounds.update();

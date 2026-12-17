@@ -121,6 +121,8 @@ pub enum Sheet {
     Lyrics,
     /// The tags of a track or of an album.
     Edit,
+    /// Copies in another format.
+    Convert,
     LastFm,
     Servers,
     /// The shared queue.
@@ -226,6 +228,7 @@ pub struct App {
     folders: [Arc<Folders>; 2],
     pub lists: Lists,
     pub edit: Edit,
+    pub converter: crate::convert_page::Converter,
     pub twins: Twins,
     pub words: LyricsPage,
     pub about: crate::about::Lookup,
@@ -364,6 +367,7 @@ impl App {
         let mut app = App {
             lists,
             edit: Edit::open(store.dir()),
+            converter: Default::default(),
             twins: Twins::default(),
             words: LyricsPage::default(),
             about: Default::default(),
@@ -1209,6 +1213,7 @@ impl App {
         self.tick_car();
         self.tick_social();
         self.tick_edit(ctx);
+        self.tick_converter(ctx);
         self.tick_twins();
         if self.link.finding.is_some() || self.link.pairing.is_some() || self.link.loading.is_some()
         {
