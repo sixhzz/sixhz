@@ -37,10 +37,12 @@ foreach ($from in $remaps.Keys) {
     $flags += "--remap-path-prefix=$([IO.Path]::GetFullPath($from))=$($remaps[$from])"
 }
 $env:CARGO_ENCODED_RUSTFLAGS = $flags -join [char]0x1f
+# The checks that LAME makes of itself, in C, would name the folder too.
+$env:CFLAGS_x86_64_pc_windows_msvc = '/DNDEBUG'
 try {
     Invoke-Native 'release build' { cargo build --release --offline --locked }
 } finally {
-    Remove-Item Env:CARGO_ENCODED_RUSTFLAGS
+    Remove-Item Env:CARGO_ENCODED_RUSTFLAGS, Env:CFLAGS_x86_64_pc_windows_msvc
 }
 $exe = Join-Path $target 'release\sixhz.exe'
 
