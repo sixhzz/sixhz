@@ -2,7 +2,7 @@
 
 use crate::source::TrackId;
 use lofty::config::{GlobalOptions, ParseOptions, apply_global_options};
-use lofty::file::FileType;
+use lofty::file::{FileType, TaggedFile};
 use lofty::prelude::*;
 
 use serde::{Deserialize, Serialize};
@@ -391,14 +391,22 @@ impl Library {
         self.people.get(&artist_key(&artist.name)).copied()
     }
 
-    /// Every file that was read, for the index on disk and the next scan.
+    /// Every file that was read, for the index on disk and the next scan. What servers have is
+    /// not here.
     pub fn files(&self) -> Vec<Arc<Track>> {
+        let mut all = self.everything();
+        all.retain(|t| !t.id.is_server());
+        all
+    }
+
+    /// The files and what servers have, the copies too.
+    pub fn everything(&self) -> Vec<Arc<Track>> {
         self.tracks.iter().chain(&self.copies).cloned().collect()
     }
 
     /// Whether a scan found exactly what is already here.
     pub fn is_made_of(&self, tracks: &[Track]) -> bool {
-        tracks.len() == self.by_id.len()
+        tracks.len() == self.by_id.keys().filter(|id| !id.is_server()).count()
             && tracks
                 .iter()
                 .all(|t| self.track(&t.id).is_some_and(|known| **known == *t))
@@ -440,10 +448,14 @@ impl Library {
 }
 
 /// Separates files that were saved twice, such as "Song.flac" and "Song (1).flac". The one with the
-/// shortest name is kept. All the tracks must be from the same album.
+/// shortest name is kept, and a file of this device before one of a server. All the tracks must be
+/// from the same album.
 fn split_copies(tracks: Vec<Arc<Track>>) -> (Vec<Arc<Track>>, Vec<Arc<Track>>) {
     let key = |t: &Track| (t.disc, t.number, fold(&t.title), t.size);
-    let rank = |t: &Track| (t.id.path().map_or(0, |p| p.as_os_str().len()), t.id.clone());
+    let rank = |t: &Track| {
+        let length = t.id.path().map_or(0, |p| p.as_os_str().len());
+        (t.id.is_server(), length, t.id.clone())
+    };
     let mut best = HashMap::new();
     for t in &tracks {
         let rank = rank(t);
@@ -454,7 +466,7 @@ fn split_copies(tracks: Vec<Arc<Track>>) -> (Vec<Arc<Track>>, Vec<Arc<Track>>) {
     }
     tracks
         .into_iter()
-        .partition(|t| t.size == 0 || best[&key(t)].1 == t.id)
+        .partition(|t| t.size == 0 || best[&key(t)].2 == t.id)
 }
 
 /// Finds whose album each track is on. Many files list every guest as the album's artist, which
@@ -941,6 +953,19 @@ pub fn read(path: &Path) -> Result<Track, Unread> {
             .find_map(|e| e.downcast_ref::<std::io::Error>())
             .map_or(DAMAGED, Unread::of)
     })?;
+    let stem = path.file_stem().unwrap_or_default();
+    let mut track = describe(&file, &stem.to_string_lossy());
+    track.id = TrackId::local(path);
+    if let Some(head) = dsd {
+        (track.rate, track.bits) = (head.rate, Some(1));
+        (track.seconds, track.kbps) = (head.seconds(), head.kbps());
+        track.codec = crate::dsd::name(head.rate);
+    }
+    Ok(track)
+}
+
+/// What the tags of a file say. `stem` is its name, for when they say nothing.
+pub fn describe(file: &TaggedFile, stem: &str) -> Track {
     let props = file.properties();
     let tag = file.primary_tag().or_else(|| file.first_tag());
     let text = |key: ItemKey| {
@@ -948,8 +973,6 @@ pub fn read(path: &Path) -> Result<Track, Unread> {
             .map(|s| s.trim().to_string())
             .unwrap_or_default()
     };
-    let stem = path.file_stem().unwrap_or_default();
-    let stem = stem.to_string_lossy().into_owned();
     let or = |value: String, other: &str| {
         if value.is_empty() {
             other.to_string()
@@ -975,9 +998,8 @@ pub fn read(path: &Path) -> Result<Track, Unread> {
     let year = [ItemKey::RecordingDate, ItemKey::Year, ItemKey::ReleaseDate]
         .into_iter()
         .find_map(|k| text(k).get(..4)?.parse().ok());
-    let mut track = Track {
-        id: TrackId::local(path),
-        title: or(text(ItemKey::TrackTitle), &stem),
+    Track {
+        title: or(text(ItemKey::TrackTitle), stem),
         album: text(ItemKey::AlbumTitle),
         album_artist: or(text(ItemKey::AlbumArtist), &artist),
         artist,
@@ -991,13 +1013,7 @@ pub fn read(path: &Path) -> Result<Track, Unread> {
         kbps: props.audio_bitrate().unwrap_or(0),
         codec: codec.into(),
         ..Default::default()
-    };
-    if let Some(head) = dsd {
-        (track.rate, track.bits) = (head.rate, Some(1));
-        (track.seconds, track.kbps) = (head.seconds(), head.kbps());
-        track.codec = crate::dsd::name(head.rate);
     }
-    Ok(track)
 }
 
 #[cfg(test)]

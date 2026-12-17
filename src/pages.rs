@@ -1672,6 +1672,7 @@ impl App {
                     }
                 });
                 self.unreadable_files(ui);
+                crate::servers_page::settings(self, ui);
                 if !basic {
                     self.verify_files(ui);
                     crate::organize::settings(self, ui);

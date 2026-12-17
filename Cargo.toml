@@ -33,6 +33,10 @@ windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_Grap
 
 [dev-dependencies]
 egui_kittest = { version = "0.38.0", features = ["eframe", "wgpu"] }
+# The network folders of the phone, tested here against a server in the same process.
+gfeh-smb-emulator = "0.2"
+smb2 = "0.44"
+tokio = { version = "1", features = ["rt-multi-thread", "time"] }
 
 # Decoding and scaling images without optimisation is too slow to develop with.
 [profile.dev.package."*"]

@@ -6,6 +6,8 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
+import java.util.Arrays;
+import java.util.List;
 
 /**
  * Requests to the internet for Rust, over the TLS and the certificates of Android. Called on
@@ -13,6 +15,7 @@ import java.net.URL;
  */
 final class Http {
     private static final int LARGEST = 64 << 20;
+    private static final List<String> KNOWN = Arrays.asList("GET", "POST", "HEAD", "PUT", "DELETE");
 
     private Http() {}
 
@@ -23,7 +26,11 @@ final class Http {
     static byte[] send(String method, String address, String[] headers, byte[] body, int seconds) {
         HttpURLConnection http = null;
         try {
-            http = (HttpURLConnection) new URL(address).openConnection();
+            URL url = new URL(address);
+            if (!KNOWN.contains(method)) {
+                return Plain.send(method, url, headers, body, seconds, LARGEST);
+            }
+            http = (HttpURLConnection) url.openConnection();
             http.setRequestMethod(method);
             http.setConnectTimeout(10_000);
             http.setReadTimeout(seconds * 1000);
@@ -48,13 +55,13 @@ final class Http {
                     answer.write(all, 0, all.length);
                 }
             }
+            // Not disconnected: a file of a server comes in many requests over one connection.
             return answer.toByteArray();
         } catch (IOException | RuntimeException unreachable) {
-            return null;
-        } finally {
             if (http != null) {
                 http.disconnect();
             }
+            return null;
         }
     }
 

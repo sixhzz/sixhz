@@ -23,6 +23,7 @@ use crate::outs::{self, Chosen, Out, Rate};
 use crate::pc::Remote;
 use crate::player::Player;
 use crate::recap::RecapPage;
+use crate::servers::Servers;
 use crate::sleep::Sleep;
 use crate::som::Som;
 use crate::source::{LocalFiles, Sources, TrackId};
@@ -118,6 +119,7 @@ pub enum Sheet {
     /// The tags of a track or of an album.
     Edit,
     LastFm,
+    Servers,
     /// The shared queue.
     Party,
     Spectrum,
@@ -170,6 +172,10 @@ pub struct App {
     pub settings: Settings,
     store: Store,
     pub lib: Arc<Library>,
+    pub servers: Servers,
+    /// The version of the servers that is in the library.
+    served: u64,
+    pub server_form: crate::servers_page::Form,
     pub pc_lib: Arc<Library>,
     /// Says what plays after the queue.
     guide: crate::onward::Guide,
@@ -284,12 +290,18 @@ impl App {
             player,
             sources,
             pc_files,
+            servers,
             downloads,
             sleep,
         } = kept.unwrap_or_else(|| {
             usb::start(store.dir());
             let pc_files = PcFiles::default();
-            let sources = Sources::new(vec![Box::new(LocalFiles), Box::new(pc_files.clone())]);
+            let servers = Servers::open(store.dir(), bridge::repaint);
+            let sources = Sources::new(vec![
+                Box::new(LocalFiles),
+                Box::new(pc_files.clone()),
+                Box::new(servers.clone()),
+            ]);
             *pc_files.0.write().unwrap_or_else(|e| e.into_inner()) = settings.pc.clone();
             let own = bridge::own_folder().unwrap_or_else(|| store.dir().join("music"));
             Kept {
@@ -297,6 +309,7 @@ impl App {
                 player: Arc::new(Player::new(sources.clone())),
                 sources,
                 pc_files,
+                servers,
                 sleep: Sleep::default(),
             }
         });
@@ -311,7 +324,10 @@ impl App {
         }
         let data = store.dir().to_path_buf();
         let (work, measures) = crate::analysis::start(ctx, sources.clone(), data.clone());
-        let lib = Arc::new(Library::new(store.tracks()));
+        let mut tracks = store.tracks();
+        let served = servers.version();
+        tracks.extend(servers.tracks());
+        let lib = Arc::new(Library::new(tracks));
         let pc_lib = Arc::new(Library::new(store.pc_tracks()));
         let saved = store.queue();
         if fresh {
@@ -320,7 +336,12 @@ impl App {
             });
         }
         let held = player.entries().is_empty() && !saved.tracks.is_empty();
-        let files = (sources.clone(), pc_files.clone(), downloads.clone());
+        let files = (
+            sources.clone(),
+            pc_files.clone(),
+            servers.clone(),
+            downloads.clone(),
+        );
         bridge::keep(player.clone(), files, data, saved, ctx);
         let out = Outputs {
             // Telling the player again would make it start over.
@@ -341,6 +362,9 @@ impl App {
             store,
             lib,
             pc_lib,
+            servers,
+            served,
+            server_form: Default::default(),
             guide: Default::default(),
             impulse: None,
             pc_files,
@@ -387,6 +411,7 @@ impl App {
         app.follow_outputs();
         app.follow_pc(ctx);
         app.start_scan();
+        app.servers.freshen();
         crate::social::start(&app.data_dir(), !app.settings.basic);
         // Not before: the sound must go where the listener chose, as loud as they chose.
         bridge::begun();
@@ -422,7 +447,7 @@ impl App {
         let mut folders = vec![self.downloads.dir().to_path_buf()];
         if bridge::has(Permission::Music) {
             folders.extend(bridge::music_folders());
-        } else if !self.lib.tracks.iter().all(|t| downloads::is_copy(t)) {
+        } else if !self.lib.files().iter().all(|t| downloads::is_copy(t)) {
             // Without the permission the others would be taken for deleted.
             return;
         }
@@ -435,19 +460,26 @@ impl App {
         std::thread::spawn(move || library::scan(&folders, known, now(), &tx));
     }
 
+    /// The library with these files and what the servers have now.
+    fn new_library(&mut self, mut tracks: Vec<Track>, moved: &HashMap<TrackId, TrackId>) {
+        self.served = self.servers.version();
+        tracks.extend(self.servers.tracks());
+        self.lib = Arc::new(Library::new(tracks));
+        self.follow_moved(moved);
+        // What the queue says of them may have been corrected.
+        let lib = self.lib.clone();
+        self.player.relink(|id| lib.track(id).cloned());
+        self.covers.clear();
+        self.pages.retain(|p| !p.is_of(Shelf::Phone));
+        self.follow_levels();
+    }
+
     fn finish_scan(&mut self, tracks: Vec<Track>) {
         self.scan = None;
         if !self.lib.is_made_of(&tracks) {
             let moved = library::relink(&self.lib.files(), &tracks);
-            self.lib = Arc::new(Library::new(tracks));
-            self.follow_moved(&moved);
-            // What the queue says of them may have been corrected.
-            let lib = self.lib.clone();
-            self.player.relink(|id| lib.track(id).cloned());
-            self.covers.clear();
+            self.new_library(tracks, &moved);
             self.library_unsaved = true;
-            self.pages.retain(|p| !p.is_of(Shelf::Phone));
-            self.follow_levels();
         }
         if self.held && !self.lib.tracks.is_empty() {
             self.held = false;
@@ -799,8 +831,9 @@ impl App {
 
     /// Closes the sheet in front.
     pub fn close(&mut self) {
-        if let Some(Sheet::Name | Sheet::ListName(_) | Sheet::Edit | Sheet::LastFm) =
-            self.sheets.pop()
+        if let Some(
+            Sheet::Name | Sheet::ListName(_) | Sheet::Edit | Sheet::LastFm | Sheet::Servers,
+        ) = self.sheets.pop()
         {
             bridge::keyboard(false);
         }
@@ -1093,6 +1126,11 @@ impl App {
                 }
                 None => ctx.request_repaint_after(Duration::from_millis(200)),
             }
+        }
+        if self.served != self.servers.version() {
+            let files = self.lib.files();
+            let tracks = files.iter().map(|t| Track::clone(t)).collect();
+            self.new_library(tracks, &HashMap::new());
         }
         // A permission was answered: there may be music to read now.
         if bridge::answers() != self.answers {

@@ -47,6 +47,7 @@
         android:allowBackup="false"
         android:extractNativeLibs="true"
         android:requestLegacyExternalStorage="true"
+        android:usesCleartextTraffic="true"
         android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
 
         <activity

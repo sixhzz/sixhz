@@ -57,7 +57,15 @@ impl TrackId {
     pub fn part(&self) -> Option<Part> {
         self.cut().1
     }
+
+    /// On a music server of the listener: see `servers.rs`.
+    pub fn is_server(&self) -> bool {
+        self.0.starts_with(SERVER)
+    }
 }
+
+/// Ids of tracks of servers start with this, then the server and the name it gives the track.
+pub const SERVER: &str = "server:";
 
 /// Where a track is in a file with a whole album, in frames of a CD: 75 a second.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

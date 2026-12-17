@@ -281,9 +281,17 @@ pub fn tags(path: &Path, options: ParseOptions) -> Result<TaggedFile> {
     let Some(Ok(head)) = head_of(path) else {
         return Ok(Probe::open(path)?.options(options).read()?);
     };
+    tags_in(&head, &mut std::fs::File::open(path)?, options)
+}
+
+/// The same for a file that is already open.
+pub fn tags_in<S: Read + Seek>(
+    head: &Head,
+    file: &mut S,
+    options: ParseOptions,
+) -> Result<TaggedFile> {
     let mut tag = Vec::new();
     if let Some((at, size)) = head.tag {
-        let mut file = std::fs::File::open(path)?;
         file.seek(SeekFrom::Start(at))?;
         file.take(size.min(64 << 20)).read_to_end(&mut tag)?;
     }

@@ -395,6 +395,11 @@ pub(crate) fn give_way() {
     }
 }
 
+/// Measuring reads all of a file: a whole server is not brought over the network for that.
+fn measures(track: &Track) -> bool {
+    !track.id.is_server()
+}
+
 /// What one measure keeps of a file.
 pub trait Entry: Clone {
     fn id(&self) -> &TrackId;
@@ -477,7 +482,7 @@ impl<T: Entry> Kept<T> {
         self.known.retain(|id, _| lib.track(id).is_some());
         let wanted = self.wanted;
         let todo: Vec<Arc<Track>> = (lib.tracks.iter())
-            .filter(|t| wanted(t) && self.get(t).is_none())
+            .filter(|t| measures(t) && wanted(t) && self.get(t).is_none())
             .cloned()
             .collect();
         self.missing = todo.iter().map(|t| t.id.clone()).collect();
@@ -493,7 +498,9 @@ impl<T: Entry> Kept<T> {
     /// How many tracks are still to be measured, all of them while the saved measures are read.
     pub fn missing(&self) -> usize {
         match (&self.loaded, &self.later) {
-            (None, Some(lib)) => lib.tracks.iter().filter(|t| (self.wanted)(t)).count(),
+            (None, Some(lib)) => (lib.tracks.iter())
+                .filter(|t| measures(t) && (self.wanted)(t))
+                .count(),
             _ => self.missing.len(),
         }
     }

@@ -4,6 +4,7 @@
 mod analysis;
 mod app;
 mod blend;
+mod blocks;
 mod card;
 mod cast;
 mod cast_media;
@@ -53,6 +54,7 @@ mod player;
 mod qobuz;
 mod qr;
 mod queue;
+mod reach;
 mod recap;
 mod remote;
 mod resample;
@@ -60,12 +62,17 @@ mod rip;
 mod room;
 mod room_page;
 mod sacd;
+mod servers;
+mod servers_page;
 mod shape;
 mod shape_page;
 mod signal;
 mod sleep;
 mod smart;
 mod smart_page;
+#[cfg(test)]
+#[path = "../android/src/smb.rs"]
+mod smb;
 mod social;
 mod sound;
 mod source;
@@ -86,6 +93,7 @@ mod twins;
 mod twins_page;
 #[cfg(test)]
 mod ui_tests;
+mod vault;
 mod verify;
 mod vibe;
 mod web;

@@ -13,6 +13,7 @@ use crate::downloads::Downloads;
 use crate::outs::{self, Out};
 use crate::player::Player;
 use crate::queue::SavedQueue;
+use crate::servers::Servers;
 use crate::sleep::Sleep;
 use crate::source::Sources;
 use eframe::egui::Context;
@@ -36,7 +37,7 @@ static JAVA: OnceLock<Java> = OnceLock::new();
 static PLAYER: OnceLock<Arc<Player>> = OnceLock::new();
 /// The screens of now; none while the app is out of the recent apps.
 static SCREEN: Mutex<Option<Context>> = Mutex::new(None);
-static FILES: OnceLock<(Sources, PcFiles, Arc<Downloads>)> = OnceLock::new();
+static FILES: OnceLock<(Sources, PcFiles, Servers, Arc<Downloads>)> = OnceLock::new();
 /// The sleep timer, which must not be forgotten with the screens.
 static SLEEP: Mutex<Sleep> = Mutex::new(Sleep::new());
 /// The keeper stopped the music for the sleep timer, and no screen knows yet.
@@ -667,6 +668,40 @@ pub fn http(
     Some((status, answer.split_off(4)))
 }
 
+/// What `vault.rs` kept with a name.
+pub fn secret(name: &str) -> Option<String> {
+    let text = java(|env, class| {
+        let name = env.new_string(name)?;
+        let signature = jni_sig!("(Ljava/lang/String;)Ljava/lang/String;");
+        let text = env.call_static_method(class, jni_str!("secret"), signature, &[(&name).into()]);
+        JString::cast_local(env, text?.l()?)?.try_to_string(env)
+    });
+    // A mark before it tells an empty one from none.
+    text.strip_prefix('=').map(String::from)
+}
+
+fn keep_or_forget(name: &str, text: Option<&str>) -> bool {
+    java(|env, class| {
+        let name = env.new_string(name)?;
+        let text: JObject = match text {
+            Some(text) => env.new_string(format!("={text}"))?.into(),
+            None => JObject::null(),
+        };
+        let args = [(&name).into(), (&text).into()];
+        let signature = jni_sig!("(Ljava/lang/String;Ljava/lang/String;)Z");
+        env.call_static_method(class, jni_str!("keepSecret"), signature, &args)?
+            .z()
+    })
+}
+
+pub fn keep_secret(name: &str, text: &str) -> bool {
+    keep_or_forget(name, Some(text))
+}
+
+pub fn forget_secret(name: &str) -> bool {
+    keep_or_forget(name, None)
+}
+
 /// Calls `tell` when the app comes on screen or leaves it, and once now. Replaces the one before.
 pub fn on_shown(tell: impl Fn(bool) + Send + 'static) {
     tell(VISIBLE.load(SeqCst));
@@ -795,19 +830,21 @@ pub struct Kept {
     pub player: Arc<Player>,
     pub sources: Sources,
     pub pc_files: PcFiles,
+    pub servers: Servers,
     pub downloads: Arc<Downloads>,
     pub sleep: Sleep,
 }
 
 /// None on the first screens of the process.
 pub fn kept(ctx: &Context) -> Option<Kept> {
-    let (sources, pc_files, downloads) = FILES.get()?.clone();
+    let (sources, pc_files, servers, downloads) = FILES.get()?.clone();
     let player = PLAYER.get()?.clone();
     *lock(&SCREEN) = Some(ctx.clone());
     Some(Kept {
         player,
         sources,
         pc_files,
+        servers,
         downloads,
         sleep: *lock(&SLEEP),
     })
@@ -832,13 +869,13 @@ pub fn take_stopped() -> bool {
 /// Starts the keeper thread, once. `saved` is the queue as it is on disk.
 pub fn keep(
     player: Arc<Player>,
-    (sources, pc_files, downloads): (Sources, PcFiles, Arc<Downloads>),
+    (sources, pc_files, servers, downloads): (Sources, PcFiles, Servers, Arc<Downloads>),
     dir: PathBuf,
     saved: SavedQueue,
     ctx: &Context,
 ) {
     *lock(&SCREEN) = Some(ctx.clone());
-    let _ = FILES.set((sources.clone(), pc_files, downloads));
+    let _ = FILES.set((sources.clone(), pc_files, servers, downloads));
     if PLAYER.set(player.clone()).is_err() {
         return;
     }

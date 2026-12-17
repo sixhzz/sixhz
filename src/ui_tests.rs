@@ -375,6 +375,39 @@ fn the_last_steps_of_the_sound() {
     assert_eq!(h.state().player.shaping(), chosen);
 }
 
+/// The form of the servers, and what it says when nobody answers. Nothing leaves this computer.
+#[test]
+#[ignore = "needs a sound device and SIXHZ_DEMO"]
+fn a_server_that_does_not_answer() {
+    let mut h = open("servers", false);
+    h.set_size([1240.0, 2400.0].into());
+    settle(&mut h);
+    open_settings(&mut h);
+    click(&mut h, "Adicionar servidor");
+    for (label, text) in [
+        ("Endereço do servidor", "127.0.0.1:9"),
+        ("Usuário do servidor", "ana"),
+        ("Senha do servidor", "segredo"),
+    ] {
+        h.get_by_label(label).focus();
+        settle(&mut h);
+        h.get_by_label(label).type_text(text);
+        settle(&mut h);
+    }
+    shot(&mut h, "100-server-form");
+    click(&mut h, "Conectar");
+    let start = Instant::now();
+    while !matches!(h.state().servers.adding(), Some(Err(_))) {
+        assert!(start.elapsed() < Duration::from_secs(60));
+        std::thread::sleep(Duration::from_millis(50));
+        h.step();
+    }
+    settle(&mut h);
+    h.get_by_label_contains("O servidor não respondeu");
+    shot(&mut h, "101-server-silent");
+    assert!(h.state().servers.list().is_empty());
+}
+
 /// An AutoEQ profile comes in through the import button, and the filters can be changed.
 #[test]
 #[ignore = "needs a sound device and SIXHZ_DEMO"]

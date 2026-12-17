@@ -19,10 +19,12 @@ use crate::library::{Library, Track};
 use crate::link;
 use crate::onward::AtEnd;
 use crate::pages::note;
-use crate::qobuz::QobuzCovers;
+
 use crate::qr::Qr;
 use crate::queue::{Entry, Repeat, SavedQueue};
-use crate::source::{LocalFiles, Sources, TrackId};
+#[cfg(test)]
+use crate::source::LocalFiles;
+use crate::source::{Sources, TrackId};
 use crate::sync::Ask;
 use crate::sync_pc::Reply;
 use crate::widgets::*;
@@ -142,7 +144,7 @@ fn start(app: &mut App, ctx: &Context) {
         return;
     };
     app.remote.dirty |= made;
-    let sources = Sources::new(vec![Box::new(LocalFiles), Box::new(QobuzCovers)]);
+    let sources = app.sources.clone();
     let ports: Vec<u16> = (PORT..PORT + 20).collect();
     let config = Config {
         address: OPEN_TO,
@@ -676,7 +678,11 @@ impl Catalog {
         };
         link::Listing {
             name: pc_name(),
-            tracks: self.lib.tracks.iter().map(named).collect(),
+            // The phone has its own way to the servers.
+            tracks: (self.lib.tracks.iter())
+                .filter(|t| !t.id.is_server())
+                .map(named)
+                .collect(),
         }
     }
 }
@@ -939,8 +945,8 @@ fn play_on_page(
     events: &Sender<Event>,
     wake: &dyn Fn(),
 ) -> Result<(), String> {
-    let sources = Sources::new(vec![Box::new(LocalFiles)]);
-    let shelf = Arc::new(Shelf::new(sources, std::env::temp_dir().join(SHELF)));
+    let folder = std::env::temp_dir().join(SHELF);
+    let shelf = Arc::new(Shelf::new(shared.sources.clone(), folder));
     *lock(&shared.listener) = Some(Listener {
         tab: page.tab.clone(),
         name: page.name.clone(),

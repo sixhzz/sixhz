@@ -283,6 +283,23 @@ public final class Bridge {
         return Http.send(method, address, headers, body, seconds);
     }
 
+    /** See Vault. Empty without one. */
+    static String secret(String name) {
+        Context context = app;
+        String text = context == null ? null : Vault.load(context, name);
+        return text == null ? "" : text;
+    }
+
+    /** Keeps a secret, or forgets it when text is null. */
+    static boolean keepSecret(String name, String text) {
+        Context context = app;
+        if (context == null) {
+            return false;
+        }
+        return text == null
+            ? Vault.clear(context, name)
+            : Vault.save(context, name, text);
+    }
 
     /** Dark icons on the bars for a light theme, light ones for a dark theme. */
     @SuppressWarnings("deprecation")

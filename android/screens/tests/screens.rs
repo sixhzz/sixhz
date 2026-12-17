@@ -1089,6 +1089,7 @@ fn tags_are_corrected_and_repeated_songs_go_to_the_trash() {
 
 #[test]
 fn the_words_follow_the_music_and_the_internet_is_only_asked_when_allowed() {
+    let _alone = world();
     let folder = std::env::temp_dir().join("sixhz-screens-words");
     let _ = std::fs::remove_dir_all(&folder);
     let mut lines = String::new();
@@ -1272,8 +1273,100 @@ fn the_codec_is_shown_only_for_bluetooth_and_asked_for_on_a_tap() {
     bridge::ROUTED.store(2, SeqCst);
 }
 
+/// What is copied and the internet are the same for all the tests: only one at a time.
+static WORLD: Mutex<()> = Mutex::new(());
+
+fn world() -> std::sync::MutexGuard<'static, ()> {
+    WORLD.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A Navidrome with one album of three tracks.
+fn navidrome(_: &str, address: &str) -> Option<(u16, Vec<u8>)> {
+    let first = !address.contains("ffset=500");
+    let answer = match address {
+        a if a.contains("u=errado") => {
+            r#""status":"failed","error":{"code":40,"message":"no"}"#.to_string()
+        }
+        a if a.contains("/getAlbumList2.view") && first => {
+            r#""status":"ok","albumList2":{"album":[{"id":"a","artist":"Lia"}]}"#.to_string()
+        }
+        a if a.contains("/search3.view") && first => {
+            let song = |i: u32| {
+                format!(
+                    r#"{{"id":"{i}","title":"Onda {i}","album":"Do servidor","albumId":"a",
+                    "artist":"Lia","track":{i},"duration":200,"size":9000000,"suffix":"flac",
+                    "samplingRate":96000,"bitDepth":24,"bitRate":2800}}"#
+                )
+            };
+            let songs = [1, 2, 3].map(song).join(",");
+            format!(r#""status":"ok","searchResult3":{{"song":[{songs}]}}"#)
+        }
+        a if a.contains(".view") => r#""status":"ok""#.to_string(),
+        _ => return None,
+    };
+    let all = format!(r#"{{"subsonic-response":{{{answer}}}}}"#);
+    Some((200, all.into_bytes()))
+}
+
+#[test]
+fn the_music_of_a_server_joins_that_of_the_phone() {
+    let _alone = world();
+    *bridge::WEB.lock().unwrap() = Some(navidrome);
+    for (name, size) in [
+        ("servers-small", [320.0, 568.0]),
+        ("servers", [360.0, 740.0]),
+    ] {
+        let basic = Settings {
+            basic: true,
+            ..Default::default()
+        };
+        let mut p = open(name, size, 60, basic);
+        p.app().tab = Tab::Settings;
+        p.settle();
+        // Not at the very bottom, where the small player would be over it.
+        p.h.get_by_label("Tema").scroll_to_me();
+        p.settle();
+        p.tap("Meus servidores");
+        p.look("0-empty");
+        p.tap("Adicionar servidor");
+        for user in ["errado", "lia"] {
+            for (label, text) in [
+                ("Endereço do servidor", "192.168.0.10:4533"),
+                ("Usuário do servidor", user),
+                ("Senha do servidor", "segredo"),
+            ] {
+                *bridge::COPIED.lock().unwrap() = Some(text.into());
+                p.tap(&format!("Colar {label}"));
+            }
+            p.look(&format!("1-form-{user}"));
+            p.tap("Conectar");
+            p.until("the server answers", |a| {
+                !matches!(a.servers.adding(), Some(Ok(())))
+            });
+            p.settle();
+            p.look(&format!("2-after-{user}"));
+        }
+        assert_eq!(p.app().lib.tracks.len(), 63);
+        assert_eq!(
+            p.app().lib.files().len(),
+            60,
+            "the index of the phone is the same"
+        );
+        p.app().sheets.clear();
+        p.app().tab = Tab::Search;
+        p.app().search = "onda".into();
+        p.settle();
+        p.look("3-search");
+        let id = p.app().servers.list()[0].0.id.clone();
+        p.app().servers.remove(&id);
+        p.until("the tracks are gone", |a| a.lib.tracks.len() == 60);
+    }
+    *bridge::WEB.lock().unwrap() = None;
+}
+
 #[test]
 fn lastfm_the_shared_queue_and_the_card() {
+    let _alone = world();
     for (name, size) in [("social-small", [320.0, 568.0]), ("social", [360.0, 740.0])] {
         let mut p = open(name, size, 60, Settings::default());
         p.app().tab = Tab::Settings;

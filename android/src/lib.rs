@@ -13,6 +13,8 @@ pub mod app;
 pub mod behind;
 #[path = "../../src/blend.rs"]
 pub mod blend;
+#[path = "../../src/blocks.rs"]
+pub mod blocks;
 pub mod bridge;
 pub mod car;
 #[path = "../../src/card.rs"]
@@ -79,6 +81,8 @@ pub mod player;
 pub mod qr;
 #[path = "../../src/queue.rs"]
 pub mod queue;
+#[path = "../../src/reach.rs"]
+pub mod reach;
 pub mod recap;
 #[path = "../../src/resample.rs"]
 pub mod resample;
@@ -88,6 +92,9 @@ pub mod rip;
 pub mod room;
 #[path = "../../src/sacd.rs"]
 pub mod sacd;
+#[path = "../../src/servers.rs"]
+pub mod servers;
+pub mod servers_page;
 #[path = "../../src/shape.rs"]
 pub mod shape;
 #[path = "../../src/signal.rs"]
@@ -96,6 +103,7 @@ pub mod signal;
 pub mod sleep;
 #[path = "../../src/smart.rs"]
 pub mod smart;
+pub mod smb;
 pub mod social;
 pub mod som;
 #[path = "../../src/sound.rs"]
@@ -118,6 +126,7 @@ pub mod tuning;
 pub mod twins;
 pub mod twins_page;
 pub mod usb;
+pub mod vault;
 pub mod web;
 #[path = "../../src/widgets.rs"]
 pub mod widgets;

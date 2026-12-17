@@ -6,6 +6,7 @@ use crate::downloads::Downloads;
 use crate::outs::{self, Out};
 use crate::player::Player;
 use crate::queue::SavedQueue;
+use crate::servers::Servers;
 use crate::sleep::Sleep;
 use crate::source::Sources;
 use eframe::egui::Context;
@@ -221,6 +222,7 @@ pub struct Kept {
     pub player: Arc<Player>,
     pub sources: Sources,
     pub pc_files: PcFiles,
+    pub servers: Servers,
     pub downloads: Arc<Downloads>,
     pub sleep: Sleep,
 }
@@ -238,6 +240,25 @@ pub fn take_stopped() -> bool {
     false
 }
 
-type Read = (Sources, PcFiles, Arc<Downloads>);
+/// The secrets of the test, instead of the key store of Android.
+static SECRETS: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+
+pub fn secret(name: &str) -> Option<String> {
+    let all = SECRETS.lock().unwrap();
+    all.iter().find(|s| s.0 == name).map(|s| s.1.clone())
+}
+
+pub fn keep_secret(name: &str, text: &str) -> bool {
+    forget_secret(name);
+    SECRETS.lock().unwrap().push((name.into(), text.into()));
+    true
+}
+
+pub fn forget_secret(name: &str) -> bool {
+    SECRETS.lock().unwrap().retain(|s| s.0 != name);
+    true
+}
+
+type Read = (Sources, PcFiles, Servers, Arc<Downloads>);
 
 pub fn keep(_: Arc<Player>, _: Read, _: PathBuf, _: SavedQueue, _: &Context) {}

@@ -74,7 +74,7 @@ impl Folders {
     pub fn new(lib: Arc<Library>) -> Folders {
         let mut all = vec![Folder::default()];
         let mut known: HashMap<(usize, String), usize> = HashMap::new();
-        for track in lib.files() {
+        for track in lib.everything() {
             let mut at = 0;
             all[0].count += 1;
             for name in path(&track) {

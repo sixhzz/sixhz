@@ -209,13 +209,13 @@ pub fn settings(app: &mut App, ui: &mut Ui) {
 
 /// A field with its name over it and a button to paste, as the keyboard cannot do it here.
 /// Returns whether the keyboard should come or go.
-fn field(ui: &mut Ui, label: &str, text: &mut String, secret: bool) -> Option<bool> {
+pub fn field(ui: &mut Ui, label: &str, text: &mut String, secret: bool) -> Option<bool> {
     ui.add_space(6.0);
     let name = ui.label(RichText::new(label).font(bold(15.0)));
     ui.horizontal(|ui| {
         let edit = egui::TextEdit::singleline(text)
             .password(secret)
-            .char_limit(64)
+            .char_limit(200)
             .font(body(17.0))
             .margin(vec2(14.0, 12.0))
             .desired_width(ui.available_width() - 58.0);
@@ -224,7 +224,7 @@ fn field(ui: &mut Ui, label: &str, text: &mut String, secret: bool) -> Option<bo
         if icon_button(ui, Icon::Paste, 20.0, theme().text, &paste).clicked()
             && let Some(copied) = bridge::clipboard()
         {
-            *text = copied.trim().chars().take(64).collect();
+            *text = copied.trim().chars().take(200).collect();
         }
         match (response.gained_focus(), response.lost_focus()) {
             (true, _) => Some(true),

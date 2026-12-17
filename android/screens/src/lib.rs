@@ -7,6 +7,8 @@ pub mod analysis;
 pub mod app;
 #[path = "../../../src/blend.rs"]
 pub mod blend;
+#[path = "../../../src/blocks.rs"]
+pub mod blocks;
 pub mod bridge;
 #[path = "../../src/car.rs"]
 pub mod car;
@@ -88,6 +90,8 @@ pub mod player;
 pub mod qr;
 #[path = "../../../src/queue.rs"]
 pub mod queue;
+#[path = "../../../src/reach.rs"]
+pub mod reach;
 #[path = "../../src/recap.rs"]
 pub mod recap;
 #[path = "../../../src/resample.rs"]
@@ -98,6 +102,10 @@ pub mod rip;
 pub mod room;
 #[path = "../../../src/sacd.rs"]
 pub mod sacd;
+#[path = "../../../src/servers.rs"]
+pub mod servers;
+#[path = "../../src/servers_page.rs"]
+pub mod servers_page;
 #[path = "../../../src/shape.rs"]
 pub mod shape;
 #[path = "../../../src/signal.rs"]
@@ -135,6 +143,8 @@ pub mod twins;
 #[path = "../../src/twins_page.rs"]
 pub mod twins_page;
 pub mod usb;
+#[path = "../../src/vault.rs"]
+pub mod vault;
 #[path = "../../src/web.rs"]
 pub mod web;
 #[path = "../../../src/widgets.rs"]

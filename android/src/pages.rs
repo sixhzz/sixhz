@@ -889,7 +889,8 @@ fn settings(app: &mut App, ui: &mut Ui) {
             permissions(ui);
             mode(app, ui);
             heading(ui, "Músicas do celular");
-            let tracks = count(app.lib.tracks.len(), "música", "músicas");
+            let here = app.lib.tracks.iter().filter(|t| !t.id.is_server());
+            let tracks = count(here.count(), "música", "músicas");
             note(ui, &format!("{tracks} nas pastas Música e Download."));
             ui.add_space(8.0);
             if app.scanning() {
@@ -906,6 +907,7 @@ fn settings(app: &mut App, ui: &mut Ui) {
                     bridge::ask(Permission::Files);
                 }
             }
+            crate::servers_page::settings(app, ui);
             crate::downloads_page::settings(app, ui);
             let about = "A mesma música em formatos ou pastas diferentes";
             if !app.settings.basic
@@ -1134,6 +1136,7 @@ pub fn sheet(app: &mut App, ctx: &egui::Context, sheet: Sheet, insets: [f32; 4])
                     Sheet::Spectrum => fixed(ui, &mut |ui| spectrum(app, ui)),
                     Sheet::Rip => fixed(ui, &mut |ui| rip(app, ui)),
                     Sheet::LastFm => fixed(ui, &mut |ui| crate::social::lastfm_page(app, ui)),
+                    Sheet::Servers => fixed(ui, &mut |ui| crate::servers_page::page(app, ui)),
                     Sheet::Party => fixed(ui, &mut |ui| crate::social::party_page(app, ui)),
                 }
             });

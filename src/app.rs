@@ -14,6 +14,7 @@ use crate::player::Player;
 use crate::qobuz::{Account, QobuzCovers};
 use crate::queue::{Entry, Repeat, SavedQueue};
 use crate::recap::RecapPage;
+use crate::servers::Servers;
 use crate::signal::{signal_chain, source_text};
 use crate::sound::{self, Sounds};
 use crate::source::{LocalFiles, Sources, TrackId};
@@ -294,6 +295,10 @@ pub struct App {
     pub store: Store,
     pub settings: Settings,
     pub lib: Arc<Library>,
+    pub servers: Servers,
+    /// The version of the servers that is in the library.
+    served: u64,
+    pub server_form: crate::servers_page::Form,
     /// Says what plays after the queue.
     guide: crate::onward::Guide,
     /// The impulse of the room correction, once it was needed.
@@ -376,7 +381,7 @@ pub struct App {
     pub remote: crate::remote::Remote,
     pub discord: crate::discord::Discord,
     pub social: crate::social::Social,
-    sources: Sources,
+    pub sources: Sources,
     pub speakers: crate::cast::Finder,
     /// Serves the music to the speaker, from the first time one is chosen.
     cast_media: Option<Arc<crate::cast_media::MediaServer>>,
@@ -473,7 +478,13 @@ impl App {
         install_fonts(&cc.egui_ctx);
         install_theme(&cc.egui_ctx);
         restore_window(cc, &settings);
-        let sources = Sources::new(vec![Box::new(LocalFiles), Box::new(QobuzCovers)]);
+        let wake = cc.egui_ctx.clone();
+        let servers = Servers::open(store.dir(), move || wake.request_repaint());
+        let sources = Sources::new(vec![
+            Box::new(LocalFiles),
+            Box::new(QobuzCovers),
+            Box::new(servers.clone()),
+        ]);
         let mut player = Player::new(sources.clone());
         player.set_volume(settings.volume);
         player.set_limits(limits_of(&settings));
@@ -491,9 +502,17 @@ impl App {
         player.readout().turn_off(settings.basic);
         let dir = store.dir().to_path_buf();
         let (work, measures) = crate::analysis::start(&cc.egui_ctx, sources.clone(), dir);
+        let mut tracks = store.tracks();
+        // Without the library, the queue and the measures would be thrown away as unknown.
+        let held = tracks.is_empty() && !settings.folders.is_empty();
+        let served = servers.version();
+        tracks.extend(servers.tracks());
         let mut app = App {
             player,
-            lib: Arc::new(Library::new(store.tracks())),
+            lib: Arc::new(Library::new(tracks)),
+            servers,
+            served,
+            server_form: Default::default(),
             guide: Default::default(),
             room: None,
             room_file: Default::default(),
@@ -537,7 +556,7 @@ impl App {
             unreadable: Vec::new(),
             asked: None,
             gone: Vec::new(),
-            held: false,
+            held,
             rescan_after: false,
             picked: None,
             profile: Default::default(),
@@ -571,8 +590,6 @@ impl App {
         app.expect_output();
         app.apply_room();
         app.saved_queue = app.store.queue();
-        // Without the library, the queue and the measures would be thrown away as unknown.
-        app.held = app.lib.tracks.is_empty() && !app.settings.folders.is_empty();
         if !app.held {
             app.restore_queue();
         }
@@ -587,6 +604,7 @@ impl App {
         if !app.settings.folders.is_empty() {
             app.start_scan();
         }
+        app.servers.freshen();
         app
     }
 
@@ -769,9 +787,8 @@ impl App {
 
     /// Lets go of everything measured, which is on disk, and of the thread that measures.
     fn measure_anew(&mut self, ctx: &Context) {
-        let sources = Sources::new(vec![Box::new(LocalFiles), Box::new(QobuzCovers)]);
         let dir = self.store.dir().to_path_buf();
-        let (work, measures) = crate::analysis::start(ctx, sources, dir);
+        let (work, measures) = crate::analysis::start(ctx, self.sources.clone(), dir);
         self.sounds = Sounds::new((work.clone(), measures.sounds));
         self.levels = Levels::new((work.clone(), measures.loudness));
         self.dynamics = crate::dr::Dynamics::new((work.clone(), measures.dr));
@@ -803,6 +820,7 @@ impl App {
             old.extend(self.gone.iter().cloned());
             let moved = library::relink(&old, &tracks);
             keep_dates(&mut tracks, &old, &moved);
+            self.add_served(&mut tracks);
             let lib = Arc::new(Library::new(tracks));
             let places: HashSet<&TrackId> = moved.values().collect();
             let is_new = |t: &&Arc<Track>| self.lib.track(&t.id).is_none();
@@ -821,7 +839,7 @@ impl App {
             }
             self.library_unsaved = true;
         }
-        if self.held && !self.lib.tracks.is_empty() {
+        if self.held && !self.lib.files().is_empty() {
             self.held = false;
             // Unless something was opened meanwhile.
             if self.player.entries().is_empty() {
@@ -855,6 +873,25 @@ impl App {
         // After the message: a failure to save must be seen.
         if self.library_unsaved {
             self.save_library();
+        }
+    }
+
+    /// What the servers have goes with the files, from now on as it is now.
+    fn add_served(&mut self, tracks: &mut Vec<Track>) {
+        self.served = self.servers.version();
+        tracks.extend(self.servers.tracks());
+    }
+
+    /// The library again, after a server came, went or was read.
+    fn join_servers(&mut self) {
+        let mut tracks: Vec<Track> = self.lib.files().iter().map(|t| Track::clone(t)).collect();
+        self.add_served(&mut tracks);
+        self.lib = Arc::new(Library::new(tracks));
+        self.covers.clear();
+        let lib = self.lib.clone();
+        self.player.relink(|id| lib.track(id).cloned());
+        if !self.held {
+            self.follow_measures();
         }
     }
 
@@ -1238,6 +1275,9 @@ impl App {
             }
             ctx.request_repaint_after(Duration::from_millis(150));
         }
+        if self.served != self.servers.version() {
+            self.join_servers();
+        }
         if let Some(rx) = &self.picked {
             match rx.try_recv() {
                 Ok(folder) => {
@@ -1580,9 +1620,8 @@ impl App {
             return;
         }
         if self.cast_media.is_none() {
-            let sources = Sources::new(vec![Box::new(LocalFiles), Box::new(QobuzCovers)]);
             let folder = std::env::temp_dir().join("sixhz-cast");
-            match crate::cast_media::MediaServer::start(sources, folder) {
+            match crate::cast_media::MediaServer::start(self.sources.clone(), folder) {
                 Ok(server) => self.cast_media = Some(server),
                 Err(e) => {
                     crate::log::write(&format!("could not serve music to speakers: {e}"));
