@@ -1045,8 +1045,7 @@ fn review_list(ui: &mut Ui, plan: &Plan) {
 
 /// The section of the settings page.
 pub fn settings(app: &mut App, ui: &mut Ui) {
-    ui.add_space(24.0);
-    ui.label(RichText::new("Organizar músicas novas").font(bold(16.0)));
+    topic(ui, "Organizar músicas novas");
     note(
         ui,
         "Músicas soltas direto numa pasta de música vão para Artista\\Álbum\\Artista - Título. \

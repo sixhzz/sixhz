@@ -278,8 +278,7 @@ fn folder_of(path: &Path) -> String {
 
 /// The section of Last.fm on the settings page.
 pub fn lastfm_settings(app: &mut App, ui: &mut Ui) {
-    ui.add_space(24.0);
-    ui.label(RichText::new("Last.fm").font(bold(16.0)));
+    topic(ui, "Last.fm");
     note(
         ui,
         "Registra no seu perfil o que você ouve aqui. Sem internet, guarda e envia depois.",
@@ -364,8 +363,7 @@ pub fn lastfm_settings(app: &mut App, ui: &mut Ui) {
 
 /// The section of the shared queue on the settings page.
 pub fn party_settings(app: &mut App, ui: &mut Ui) {
-    ui.add_space(24.0);
-    ui.label(RichText::new("Fila compartilhada").font(bold(16.0)));
+    topic(ui, "Fila compartilhada");
     let mut on = app.social.party.is_some();
     let text = "Deixar os amigos adicionarem músicas à fila";
     if ui.checkbox(&mut on, text).clicked() {

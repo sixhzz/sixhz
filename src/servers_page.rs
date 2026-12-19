@@ -19,8 +19,7 @@ pub struct Form {
 }
 
 pub fn settings(app: &mut App, ui: &mut Ui) {
-    ui.add_space(24.0);
-    ui.label(RichText::new("Meus servidores").font(bold(16.0)));
+    topic(ui, "Meus servidores");
     note(
         ui,
         "Toca as músicas do seu Navidrome, Subsonic, Jellyfin ou WebDAV junto com as deste \

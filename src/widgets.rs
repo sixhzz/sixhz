@@ -744,6 +744,31 @@ pub fn count(n: usize, one: &str, many: &str) -> String {
     format!("{n} {}", if n == 1 { one } else { many })
 }
 
+/// A heading inside a part of the settings, with room above it unless it comes first.
+pub fn topic(ui: &mut Ui, text: impl Into<String>) {
+    if ui.min_rect().height() > 1.0 {
+        ui.add_space(16.0);
+    }
+    ui.label(egui::RichText::new(text).font(bold(15.0)));
+    ui.add_space(2.0);
+}
+
+/// A part of the settings: a panel with its name on top. Gives where it was drawn.
+pub fn card(ui: &mut Ui, name: &str, add: impl FnOnce(&mut Ui)) -> egui::Rect {
+    let frame = egui::Frame::new()
+        .fill(theme().surface)
+        .stroke(egui::Stroke::new(1.0, theme().line))
+        .corner_radius(12)
+        .inner_margin(egui::Margin::symmetric(22, 18));
+    let shown = frame.show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.label(egui::RichText::new(name).font(serif(22.0)));
+        ui.add_space(6.0);
+        ui.scope(add);
+    });
+    ui.add_space(14.0);
+    shown.response.rect
+}
 #[cfg(test)]
 mod tests {
     use super::*;

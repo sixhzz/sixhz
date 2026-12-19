@@ -54,7 +54,7 @@ Player de música em alta resolução para Windows e Android, leve e escrito em 
 - Last.fm: registra o que você ouve, com uma chave sua. Vem desligado.
 - Fila compartilhada: amigos no mesmo Wi-Fi adicionam músicas à fila pelo navegador do celular deles, e só isso.
 - Card para compartilhar: uma imagem com a capa e o nome da música, no tamanho dos stories.
-- Discord: mostra no perfil “Ouvindo” com música, artista, capa e tempo restante. Vem desligado.
+- Discord: mostra no perfil “Ouvindo sixhz” com música, artista, capa e tempo restante. É só ligar, sem cadastro. Vem desligado.
 
 O que mudou em cada versão está em [CHANGELOG.md](CHANGELOG.md).
 

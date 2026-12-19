@@ -99,6 +99,14 @@ fn click(h: &mut Harness<'static, App>, label: &str) {
     settle(h);
 }
 
+/// The name on top of the settings that goes to a part, which has the same name.
+fn go_to(h: &mut Harness<'static, App>, part: &str) {
+    h.get_by_role_and_label(eframe::egui::accesskit::Role::Button, part)
+        .click();
+    settle(h);
+    settle(h);
+}
+
 /// The page opens with a search for speakers. What it finds, or the note that it found none,
 /// moves everything below, so a click aimed before it ends could land on something else.
 fn open_settings(h: &mut Harness<'static, App>) {
@@ -573,8 +581,9 @@ fn the_music_goes_on() {
     let mut h = open("radio", false);
     measured(&mut h);
     click(&mut h, "Ajustes");
-    click(&mut h, "Continuar com músicas parecidas");
-    h.state_mut().settings.at_end = Some(crate::onward::AtEnd::Similar);
+    go_to(&mut h, "Reprodução");
+    click(&mut h, "Músicas parecidas");
+    assert_eq!(h.state().settings.ending(), crate::onward::AtEnd::Similar);
     shot(&mut h, "25-radio-settings");
     h.state_mut().search = "neblina".into();
     settle(&mut h);
@@ -1056,16 +1065,13 @@ fn the_artist_page_and_the_settings() {
 
 #[test]
 #[ignore = "needs a sound device and SIXHZ_DEMO"]
-fn the_discord_settings_keep_only_digits_and_say_what_is_wrong() {
+fn the_settings_are_in_parts_and_discord_needs_no_id() {
     let mut h = open("discord", false);
     open_settings(&mut h);
-    h.get_by_label("Mostrar no Discord o que estou ouvindo")
-        .scroll_to_me();
-    settle(&mut h);
-    assert!(
-        h.query_by_label("Application ID").is_none(),
-        "hidden while off"
-    );
+    shot(&mut h, "61-settings-top");
+    // The names on top go to each part.
+    go_to(&mut h, "Internet e conexões");
+    shot(&mut h, "61-settings-internet");
     click(&mut h, "Mostrar no Discord o que estou ouvindo");
     assert!(h.state().settings.discord.on);
     let cover = "Mostrar a capa (busca a capa no Deezer ou Apple Music)";
@@ -1073,22 +1079,32 @@ fn the_discord_settings_keep_only_digits_and_say_what_is_wrong() {
     click(&mut h, cover);
     assert!(!h.state().settings.discord.cover);
     click(&mut h, cover);
-    // An id this short is never sent to Discord, so no test talks to the real one.
-    h.get_by_label("Application ID").click();
-    h.get_by_label("Application ID").type_text("12 ab-3");
-    settle(&mut h);
-    assert_eq!(h.state().settings.discord.app_id, "123");
-    h.get_by_label("Application ID inválido");
-    h.get_by_label("Abrir o site do Discord para desenvolvedores")
-        .scroll_to_me();
-    shot(&mut h, "60-discord-settings");
+    assert!(
+        h.query_by_label("Application ID").is_none(),
+        "nothing to type"
+    );
+    // The tests never reach the Discord of this computer.
+    h.get_by_label("Procurando o Discord…");
+    shot(&mut h, "61-settings-discord");
+    go_to(&mut h, "Saída de áudio");
+    shot(&mut h, "61-settings-output");
+    go_to(&mut h, "Qualidade do som");
+    shot(&mut h, "61-settings-sound");
+    go_to(&mut h, "Sobre");
+    shot(&mut h, "61-settings-about");
+    go_to(&mut h, "Geral");
     h.get_by_label("Tema Papel").scroll_to_me();
     settle(&mut h);
     click(&mut h, "Tema Papel");
     assert_eq!(crate::theme::theme().id, "paper");
-    h.get_by_label("Abrir o site do Discord para desenvolvedores")
-        .scroll_to_me();
-    shot(&mut h, "60-discord-settings-paper");
+    shot(&mut h, "61-settings-paper");
+    click(&mut h, "Básico");
+    settle(&mut h);
+    assert!(
+        h.query_by_label("Qualidade do som").is_none(),
+        "only in advanced"
+    );
+    shot(&mut h, "61-settings-basic");
 }
 
 /// A short sound file with the tags given.

@@ -25,6 +25,17 @@ const ROUND: f32 = 112.0;
 const GAP: f32 = 20.0;
 const ROW: f32 = 52.0;
 const ZOOMS: [f32; 5] = [0.9, 1.0, 1.1, 1.25, 1.5];
+/// The parts of the settings, in order, and whether the basic mode has them.
+const PARTS: [(&str, bool); 8] = [
+    ("Geral", true),
+    ("Reprodução", true),
+    ("Biblioteca", true),
+    ("Saída de áudio", true),
+    ("Qualidade do som", false),
+    ("Internet e conexões", true),
+    ("Atalhos", true),
+    ("Sobre", true),
+];
 const LICENSES: &str = include_str!("../THIRD-PARTY-NOTICES.txt");
 
 /// Where a track list is shown, which decides its columns, numbers and menu.
@@ -87,6 +98,10 @@ pub struct PageState {
     found: Option<Found>,
     top: Option<Top>,
     focus: Option<Id>,
+    /// Each part of the settings shown, and how far below the top of the view it began.
+    parts: Vec<(usize, f32)>,
+    /// The settings are scrolled to the bottom.
+    parts_end: bool,
     all_unreadable: bool,
     all_problems: bool,
     all_doubtful: bool,
@@ -1362,15 +1377,58 @@ impl App {
 
     fn settings_page(&mut self, ui: &mut Ui) {
         title(ui, "Ajustes", "");
-        ScrollArea::vertical()
+        let basic = self.settings.basic;
+        let parts: Vec<usize> = (0..PARTS.len()).filter(|&i| PARTS[i].1 || !basic).collect();
+        let jump = self.settings_index(ui, &parts);
+        ui.add_space(10.0);
+        let shown = ScrollArea::vertical()
             .id_salt("settings")
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                ui.set_max_width(ui.available_width().min(640.0));
-                let basic = self.settings.basic;
+                ui.set_max_width(ui.available_width().min(700.0));
+                let top = ui.clip_rect().top();
+                let mut seen = Vec::new();
+                for &i in &parts {
+                    let rect = card(ui, PARTS[i].0, |ui| self.settings_part(i, ui));
+                    if jump == Some(i) {
+                        ui.scroll_to_rect(rect, Some(Align::TOP));
+                    }
+                    seen.push((i, rect.top() - top));
+                }
+                self.pages.parts = seen;
+                ui.add_space(12.0);
+                self.follow_focus(ui);
+            });
+        // At the bottom, the last parts cannot reach the top: the last one is lit.
+        let room = shown.content_size.y - shown.inner_rect.height();
+        self.pages.parts_end = room > 0.0 && shown.state.clamped_offset().y >= room - 2.0;
+        self.licenses(ui.ctx());
+    }
+
+    /// The names of the parts, to go to one. The one in view is lit.
+    fn settings_index(&mut self, ui: &mut Ui, parts: &[usize]) -> Option<usize> {
+        let near = |&&(_, top): &&(usize, f32)| top <= 90.0;
+        let last = self.pages.parts.last().filter(|_| self.pages.parts_end);
+        let here = last.or_else(|| self.pages.parts.iter().rev().find(near));
+        let here = here.map_or(0, |p| p.0);
+        let mut jump = None;
+        ui.horizontal_wrapped(|ui| {
+            ui.set_max_width(ui.available_width().min(700.0));
+            for &i in parts {
+                if chip(ui, here == i, PARTS[i].0).clicked() {
+                    jump = Some(i);
+                }
+            }
+        });
+        jump
+    }
+
+    fn settings_part(&mut self, part: usize, ui: &mut Ui) {
+        let basic = self.settings.basic;
+        match part {
+            0 => {
                 self.mode_choice(ui);
-                ui.add_space(24.0);
-                ui.label(RichText::new("Tema").font(bold(16.0)));
+                topic(ui, "Tema");
                 ui.horizontal_wrapped(|ui| {
                     for t in &THEMES {
                         if theme_tile(ui, t, t.id == theme().id).clicked() {
@@ -1378,106 +1436,133 @@ impl App {
                         }
                     }
                 });
-
-                ui.add_space(24.0);
-                ui.label(RichText::new("Tamanho da interface").font(bold(16.0)));
+                topic(ui, "Tamanho da interface");
                 self.zoom_choices(ui);
-
-                self.playback_choices(ui);
-
-                ui.add_space(24.0);
-                ui.label(RichText::new("Pastas de música").font(bold(16.0)));
-                for (i, folder) in self.settings.folders.iter().enumerate() {
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(icon::FOLDER).font(glyph(15.0)).color(theme().muted));
-                        let room = ui.available_width() - 40.0;
-                        ui.scope(|ui| {
-                            ui.set_max_width(room);
-                            let path = folder.display().to_string();
-                            ui.add(Label::new(path).selectable(true).truncate());
-                        });
-                        if icon_button(ui, icon::CLOSE, 11.0, theme().muted, "Tirar da biblioteca").clicked() {
-                            self.actions.push(Action::RemoveFolder(i));
-                        }
-                    });
-                }
-                ui.horizontal(|ui| {
-                    if secondary_button(ui, icon::ADD, "Adicionar pasta").clicked() {
-                        self.actions.push(Action::PickFolder);
-                    }
-                    if !self.settings.folders.is_empty()
-                        && secondary_button(ui, icon::REFRESH, "Procurar músicas novas").clicked()
-                    {
-                        self.actions.push(Action::Rescan);
-                    }
-                });
-                self.unreadable_files(ui);
-                crate::servers_page::settings(self, ui);
+            }
+            1 => self.playback_choices(ui),
+            2 => self.library_settings(ui),
+            3 => self.output_settings(ui),
+            4 => self.advanced_output(ui),
+            5 => {
                 if !basic {
-                    self.verify_files(ui);
-                    crate::organize::settings(self, ui);
-                    crate::twins_page::settings(self, ui);
-                }
-
-                ui.add_space(24.0);
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Saída de áudio").font(bold(16.0)));
-                    if icon_button(ui, icon::REFRESH, 12.0, theme().muted, "Atualizar a lista").clicked() {
-                        self.actions.push(Action::RefreshDevices);
-                    }
-                });
-                let exclusive = self.settings.exclusive;
-                let chosen = self.settings.device.clone();
-                let here = self.player.casting().is_none();
-                if ui.radio(here && chosen.is_none(), "Padrão do Windows").clicked() {
-                    self.actions.push(Action::SetOutput(None, exclusive));
-                }
-                let asio = |id: &str| id.starts_with(crate::output::ASIO);
-                for d in self.devices.iter().filter(|d| !(basic && asio(&d.id))) {
-                    if ui.radio(here && chosen.as_ref() == Some(&d.id), &d.name).clicked() {
-                        self.actions.push(Action::SetOutput(Some(d.id.clone()), exclusive));
-                    }
-                }
-                if let Some(id) = &chosen
-                    && !(basic && asio(id))
-                    && !self.devices.iter().any(|d| d.id == *id)
-                {
-                    let text = "O dispositivo escolhido não está conectado. O som sai pelo padrão do Windows.";
-                    ui.label(RichText::new(text).color(theme().accent));
-                }
-                self.limit_choice(ui);
-                if !basic {
-                    self.asio_notes(ui);
-                    self.speakers_choice(ui);
-                    self.advanced_output(ui);
-                }
-
-                ui.add_space(24.0);
-                ui.label(RichText::new("Atalhos").font(bold(16.0)));
-                egui::Grid::new("shortcuts").spacing([24.0, 6.0]).show(ui, |ui| {
-                    for (keys, what) in crate::app::SHORTCUTS {
-                        ui.label(keys);
-                        ui.label(RichText::new(what).color(theme().muted));
-                        ui.end_row();
-                    }
-                });
-                if !basic {
+                    crate::lyrics::settings(self, ui);
+                    self.online_about(ui);
                     crate::discord::settings(self, ui);
                     crate::social::lastfm_settings(self, ui);
                     crate::social::party_settings(self, ui);
                 }
                 crate::remote::settings(self, ui);
+            }
+            6 => {
+                egui::Grid::new("shortcuts")
+                    .spacing([24.0, 8.0])
+                    .show(ui, |ui| {
+                        for (keys, what) in crate::app::SHORTCUTS {
+                            ui.label(RichText::new(keys).font(bold(13.5)));
+                            ui.label(RichText::new(what).color(theme().muted));
+                            ui.end_row();
+                        }
+                    });
+            }
+            _ => self.about(ui),
+        }
+    }
 
-                self.about(ui);
-                ui.add_space(24.0);
-                self.follow_focus(ui);
+    fn library_settings(&mut self, ui: &mut Ui) {
+        topic(ui, "Pastas de música");
+        for (i, folder) in self.settings.folders.iter().enumerate() {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(icon::FOLDER)
+                        .font(glyph(15.0))
+                        .color(theme().muted),
+                );
+                let room = ui.available_width() - 40.0;
+                ui.scope(|ui| {
+                    ui.set_max_width(room);
+                    let path = folder.display().to_string();
+                    ui.add(Label::new(path).selectable(true).truncate());
+                });
+                if icon_button(ui, icon::CLOSE, 11.0, theme().muted, "Tirar da biblioteca")
+                    .clicked()
+                {
+                    self.actions.push(Action::RemoveFolder(i));
+                }
             });
-        self.licenses(ui.ctx());
+        }
+        if self.settings.folders.is_empty() {
+            note(
+                ui,
+                "Nenhuma pasta ainda. Adicione a pasta onde ficam as suas músicas.",
+            );
+        }
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            if secondary_button(ui, icon::ADD, "Adicionar pasta").clicked() {
+                self.actions.push(Action::PickFolder);
+            }
+            if !self.settings.folders.is_empty()
+                && secondary_button(ui, icon::REFRESH, "Procurar músicas novas").clicked()
+            {
+                self.actions.push(Action::Rescan);
+            }
+        });
+        self.unreadable_files(ui);
+        crate::servers_page::settings(self, ui);
+        if !self.settings.basic {
+            self.verify_files(ui);
+            crate::organize::settings(self, ui);
+            crate::twins_page::settings(self, ui);
+        }
+    }
+
+    fn output_settings(&mut self, ui: &mut Ui) {
+        let basic = self.settings.basic;
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Dispositivo").font(bold(15.0)));
+            if icon_button(ui, icon::REFRESH, 12.0, theme().muted, "Atualizar a lista").clicked() {
+                self.actions.push(Action::RefreshDevices);
+            }
+        });
+        let exclusive = self.settings.exclusive;
+        let chosen = self.settings.device.clone();
+        let here = self.player.casting().is_none();
+        if ui
+            .radio(here && chosen.is_none(), "Padrão do Windows")
+            .clicked()
+        {
+            self.actions.push(Action::SetOutput(None, exclusive));
+        }
+        let asio = |id: &str| id.starts_with(crate::output::ASIO);
+        for d in self.devices.iter().filter(|d| !(basic && asio(&d.id))) {
+            if ui
+                .radio(here && chosen.as_ref() == Some(&d.id), &d.name)
+                .clicked()
+            {
+                self.actions
+                    .push(Action::SetOutput(Some(d.id.clone()), exclusive));
+            }
+        }
+        if let Some(id) = &chosen
+            && !(basic && asio(id))
+            && !self.devices.iter().any(|d| d.id == *id)
+        {
+            let text =
+                "O dispositivo escolhido não está conectado. O som sai pelo padrão do Windows.";
+            ui.label(RichText::new(text).color(theme().accent));
+        }
+        if !basic {
+            self.asio_notes(ui);
+        }
+        self.limit_choice(ui);
+        if !basic {
+            self.speakers_choice(ui);
+        }
     }
 
     /// Basic or advanced: what the app shows and runs.
     fn mode_choice(&mut self, ui: &mut Ui) {
-        ui.label(RichText::new("Modo do app").font(bold(16.0)));
+        topic(ui, "Modo do app");
         ui.horizontal_wrapped(|ui| {
             for (basic, name) in [(true, "Básico"), (false, "Avançado")] {
                 let chosen = self.settings.basic == basic;
@@ -1498,9 +1583,7 @@ impl App {
     }
 
     fn playback_choices(&mut self, ui: &mut Ui) {
-        ui.add_space(24.0);
-        ui.label(RichText::new("Reprodução").font(bold(16.0)));
-        ui.label("Quando a fila acabar");
+        topic(ui, "Quando a fila acabar");
         let ending = self.settings.ending();
         ui.horizontal_wrapped(|ui| {
             for (which, name) in [
@@ -1531,8 +1614,7 @@ impl App {
         if self.settings.basic {
             return;
         }
-        ui.add_space(12.0);
-        ui.label("Transição entre as músicas (crossfade)");
+        topic(ui, "Transição entre as músicas (crossfade)");
         let now = self.settings.crossfade;
         ui.horizontal_wrapped(|ui| {
             for seconds in (0..=crate::blend::MOST).step_by(2) {
@@ -1561,8 +1643,7 @@ impl App {
         };
         let name = self.devices.iter().find(|d| d.id == id);
         let name = name.map_or("esta saída", |d| d.name.as_str());
-        ui.add_space(12.0);
-        ui.label(RichText::new(format!("Volume máximo: {name}")).font(bold(14.0)));
+        topic(ui, format!("Volume máximo: {name}"));
         let now = self.settings.limits.get(&id).copied().unwrap_or(100);
         ui.horizontal_wrapped(|ui| {
             for percent in [100, 90, 80, 70, 60, 50, 40, 30] {
@@ -1609,7 +1690,7 @@ impl App {
 
     /// What shapes the sound on its way out, for the advanced mode.
     fn advanced_output(&mut self, ui: &mut Ui) {
-        ui.add_space(12.0);
+        topic(ui, "Bit-perfect");
         let mut on = self.settings.exclusive;
         if ui.checkbox(&mut on, "Modo exclusivo").clicked() {
             let chosen = self.settings.device.clone();
@@ -1631,23 +1712,23 @@ impl App {
                     passa do máximo.";
         ui.add(Label::new(RichText::new(text).color(theme().muted)).wrap());
         self.leveling_choice(ui);
-        crate::lyrics::settings(self, ui);
-        if !self.settings.basic {
-            ui.add_space(12.0);
-            let mut on = self.settings.online_about;
-            let name = "Buscar biografias, créditos e resenhas na internet";
-            if ui.checkbox(&mut on, name).clicked() {
-                self.actions.push(Action::SetOnlineAbout(on));
-            }
-            let text = RichText::new(crate::about::PRIVACY).color(theme().muted);
-            ui.add(Label::new(text).wrap());
+    }
+
+    /// What the app may look for on the internet about the music.
+    fn online_about(&mut self, ui: &mut Ui) {
+        ui.add_space(8.0);
+        let mut on = self.settings.online_about;
+        let name = "Buscar biografias, créditos e resenhas na internet";
+        if ui.checkbox(&mut on, name).clicked() {
+            self.actions.push(Action::SetOnlineAbout(on));
         }
+        let text = RichText::new(crate::about::PRIVACY).color(theme().muted);
+        ui.add(Label::new(text).wrap());
     }
 
     /// The rate exclusive mode plays at: each file's own, or always one.
     fn rate_choice(&mut self, ui: &mut Ui) {
-        ui.add_space(12.0);
-        ui.label(RichText::new("Taxa de saída").font(bold(14.0)));
+        topic(ui, "Taxa de saída");
         let always = crate::output::RATES
             .map(|r| (Some(r), format!("Sempre {} kHz", crate::output::khz(r))));
         let choices = [(None, "Original (recomendado)".to_string())]
@@ -1664,8 +1745,7 @@ impl App {
         });
         let text = "No modo exclusivo e com ASIO, Original mantém a taxa de cada arquivo e é bit-perfect sempre que o dispositivo aceita.";
         ui.add(egui::Label::new(RichText::new(text).color(theme().muted)).wrap());
-        ui.add_space(12.0);
-        ui.label(RichText::new("Upsampling").font(bold(14.0)));
+        topic(ui, "Upsampling");
         let now = self.settings.upsampling;
         ui.horizontal_wrapped(|ui| {
             if chip(ui, now.is_none(), "Sem upsampling").clicked() && now.is_some() {
@@ -1688,8 +1768,7 @@ impl App {
     /// How DSD files reach the DAC.
     fn dsd_choice(&mut self, ui: &mut Ui) {
         use crate::dsd::Way;
-        ui.add_space(12.0);
-        ui.label(RichText::new("Arquivos DSD").font(bold(14.0)));
+        topic(ui, "Arquivos DSD");
         let (now, mut level) = (self.settings.dsd, self.settings.dsd_level);
         ui.horizontal_wrapped(|ui| {
             // The way of Windows takes it only inside DoP; an ASIO driver may take it plain.
@@ -1718,8 +1797,7 @@ impl App {
     }
 
     fn leveling_choice(&mut self, ui: &mut Ui) {
-        ui.add_space(12.0);
-        ui.label(RichText::new("Volume igual entre faixas").font(bold(14.0)));
+        topic(ui, "Volume igual entre faixas");
         ui.horizontal_wrapped(|ui| {
             for (mode, name) in crate::loudness::Leveling::CHOICES {
                 let chosen = self.settings.leveling == mode;
@@ -1751,9 +1829,9 @@ impl App {
         {
             found.insert(0, d.clone());
         }
-        ui.add_space(10.0);
+        ui.add_space(16.0);
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Aparelhos na rede").font(bold(14.0)));
+            ui.label(RichText::new("Aparelhos na rede").font(bold(15.0)));
             if self.speakers.searching() {
                 ui.add(egui::Spinner::new().size(12.0).color(theme().muted));
             }
@@ -1796,13 +1874,12 @@ impl App {
         if all == 0 {
             return;
         }
-        ui.add_space(24.0);
         let text = count(
             all,
             "arquivo não pôde ser lido",
             "arquivos não puderam ser lidos",
         );
-        ui.label(RichText::new(text).font(bold(16.0)));
+        topic(ui, text);
         note(
             ui,
             "Eles ficam fora da biblioteca até que possam ser lidos.",
@@ -1812,8 +1889,7 @@ impl App {
     }
 
     fn verify_files(&mut self, ui: &mut Ui) {
-        ui.add_space(24.0);
-        ui.label(RichText::new("Verificar arquivos").font(bold(16.0)));
+        topic(ui, "Verificar arquivos");
         note(
             ui,
             "Lê cada música até o fim para achar arquivos danificados, sem atrapalhar o que está tocando.",
@@ -1838,8 +1914,7 @@ impl App {
             ui.add_space(4.0);
             file_list(ui, &self.verifier.problems, &mut self.pages.all_problems);
         }
-        ui.add_space(24.0);
-        ui.label(RichText::new("Falso hi-res").font(bold(16.0)));
+        topic(ui, "Falso hi-res");
         note(
             ui,
             "Procura arquivos de 24 bits que só têm 16, e FLACs que parecem feitos de um MP3 ou de \
@@ -1905,8 +1980,6 @@ fn file_list(ui: &mut Ui, files: &[(PathBuf, String)], show_all: &mut bool) {
 
 impl App {
     fn about(&mut self, ui: &mut Ui) {
-        ui.add_space(24.0);
-        ui.label(RichText::new("Sobre").font(bold(16.0)));
         ui.horizontal(|ui| {
             let (_, rect) = ui.allocate_space(Vec2::splat(48.0));
             logo(ui.painter(), rect.center(), 44.0);

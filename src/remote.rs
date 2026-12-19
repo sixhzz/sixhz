@@ -2359,8 +2359,7 @@ fn renew(app: &mut App) {
 
 /// The section of the settings page.
 pub fn settings(app: &mut App, ui: &mut Ui) {
-    ui.add_space(24.0);
-    ui.label(RichText::new("Controle pelo celular").font(bold(16.0)));
+    topic(ui, "Controle pelo celular");
     let mut on = app.settings.remote.on;
     if ui
         .checkbox(&mut on, "Controlar o sixhz pelo celular")

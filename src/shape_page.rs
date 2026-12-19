@@ -25,8 +25,7 @@ impl App {
 
     pub fn filter_choice(&mut self, ui: &mut Ui) {
         let mut new = self.settings.shaping.clone();
-        ui.add_space(12.0);
-        ui.label(RichText::new("Filtro de reamostragem").font(bold(14.0)));
+        topic(ui, "Filtro de reamostragem");
         ui.horizontal_wrapped(|ui| {
             for (cut, name, _) in Cut::ALL {
                 if chip(ui, new.cut == cut, name).clicked() {
@@ -41,8 +40,7 @@ impl App {
                 "{text}. Vale quando o sixhz converte a taxa no modo exclusivo. Fora dele, quem converte é o Windows."
             ),
         );
-        ui.add_space(12.0);
-        ui.label(RichText::new("Dither").font(bold(14.0)));
+        topic(ui, "Dither");
         ui.horizontal_wrapped(|ui| {
             for (dither, name, _) in Dither::ALL {
                 if chip(ui, new.dither == dither, name).clicked() {

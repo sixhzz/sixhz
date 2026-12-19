@@ -2,14 +2,14 @@
 //!
 //! The Discord app on this PC is spoken to over its named pipe. Only the album cover, when the user
 //! wants it, is looked for on the internet: Discord shows no image from this computer.
-//! The user brings their own application, so no id is bundled.
+//! The application is the one of sixhz, made in Discord's developer portal: its id is no secret.
 
 use crate::app::App;
 use crate::cover_url::{Finder, Query};
 use crate::library::{Library, Track};
 use crate::pages::note;
 use crate::widgets::*;
-use eframe::egui::{self, Color32, Context, RichText, Ui};
+use eframe::egui::{Color32, Context, RichText, Ui};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::hash::{BuildHasher, RandomState};
@@ -37,7 +37,7 @@ const IDLE: Duration = Duration::from_secs(3600);
 const SETTLE: Duration = Duration::from_secs(1);
 /// A jump in the start of the track bigger than this is a seek, not the clock moving on.
 const SEEK_MS: u64 = 1500;
-/// The image the user may upload to their application.
+/// The image uploaded to the application, under Rich Presence › Art Assets.
 const ART: &str = "sixhz";
 const BIGGEST_FRAME: usize = 1 << 20;
 /// Discord refuses texts shorter or longer than these, in characters.
@@ -45,15 +45,22 @@ const SHORTEST: usize = 2;
 const LONGEST: usize = 128;
 /// Discord's reason for closing a handshake with an unknown application.
 const UNKNOWN_APPLICATION: i64 = 4000;
-const PORTAL: &str = "https://discord.com/developers/applications";
+
+/// The application of sixhz, whose name the profile shows: "Ouvindo sixhz".
+const APP_ID: &str = "1580585014532247634";
+
+/// The application to use. The tests never reach the Discord of this computer.
+fn app_id() -> Option<String> {
+    let id = if cfg!(test) { "" } else { APP_ID };
+    valid_id(id).then(|| id.to_string())
+}
 
 /// What is kept in the settings.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Saved {
     pub on: bool,
-    /// Of the application the user created in Discord's developer portal.
-    pub app_id: String,
+
     /// The album cover, found on the internet.
     pub cover: bool,
 }
@@ -62,7 +69,6 @@ impl Default for Saved {
     fn default() -> Saved {
         Saved {
             on: false,
-            app_id: String::new(),
             cover: true,
         }
     }
@@ -534,7 +540,7 @@ fn cover(me: &mut Discord, query: Option<Query>, dir: &Path, ctx: &Context) -> O
 pub fn tick(app: &mut App, ctx: &Context) -> (bool, Option<String>) {
     let saved = &app.settings.discord;
     let on = saved.on && !app.settings.basic;
-    let id = (on && valid_id(&saved.app_id)).then(|| saved.app_id.clone());
+    let id = on.then(app_id).flatten();
     let me = &mut app.discord;
     let save = std::mem::take(&mut me.dirty);
     if id != me.id {
@@ -590,7 +596,7 @@ pub fn tick(app: &mut App, ctx: &Context) -> (bool, Option<String>) {
     }
     if me.status() == Status::Refused && !me.warned {
         me.warned = true;
-        let text = "O Discord não reconheceu o Application ID. Confira o número em Ajustes.";
+        let text = "O Discord recusou o aplicativo do sixhz. Tente de novo mais tarde.";
         return (save, Some(text.into()));
     }
     (save, None)
@@ -619,17 +625,8 @@ pub fn finish(discord: &mut Discord) {
     discord.to_thread = None;
 }
 
-const STEPS: [&str; 4] = [
-    "No site do Discord para desenvolvedores, crie um aplicativo com o nome sixhz. \
-     É esse nome que aparece no seu perfil: “Ouvindo sixhz”.",
-    "Na página do aplicativo, copie o Application ID.",
-    "Cole o número aqui, com o Discord aberto neste computador.",
-    "Se quiser o logo no perfil, envie uma imagem em Rich Presence › Art Assets com o nome sixhz.",
-];
-
 pub fn settings(app: &mut App, ui: &mut Ui) {
-    ui.add_space(24.0);
-    ui.label(RichText::new("Discord").font(bold(16.0)));
+    topic(ui, "Discord");
     let mut on = app.settings.discord.on;
     if ui
         .checkbox(&mut on, "Mostrar no Discord o que estou ouvindo")
@@ -640,13 +637,13 @@ pub fn settings(app: &mut App, ui: &mut Ui) {
     }
     note(
         ui,
-        "Seu perfil mostra a música, o artista e o tempo que falta, pelo app do Discord neste \
-         computador.",
+        "Seu perfil mostra “Ouvindo sixhz”, com a música, o artista e o tempo que falta, pelo \
+         app do Discord neste computador.",
     );
     if !on {
         return;
     }
-    ui.add_space(8.0);
+    ui.add_space(6.0);
     let mut cover = app.settings.discord.cover;
     if ui
         .checkbox(
@@ -666,46 +663,19 @@ pub fn settings(app: &mut App, ui: &mut Ui) {
     );
     // The status changes on its own as Discord opens and closes.
     ui.ctx().request_repaint_after(Duration::from_secs(1));
-    ui.add_space(12.0);
-    let name = ui.label(RichText::new("Application ID").font(bold(13.0)));
-    let mut id = app.settings.discord.app_id.clone();
-    let edit = egui::TextEdit::singleline(&mut id)
-        .hint_text("1234567890123456789")
-        .char_limit(20)
-        .margin(egui::Margin::symmetric(10, 7))
-        .desired_width(260.0);
-    if ui.add(edit).labelled_by(name.id).changed() {
-        id.retain(|c| c.is_ascii_digit());
-        app.settings.discord.app_id = id;
-        app.discord.dirty = true;
-    }
-    ui.add_space(4.0);
+    ui.add_space(6.0);
     let (text, color) = status_line(app);
     ui.label(RichText::new(text).color(color));
-    ui.add_space(12.0);
-    for (n, step) in STEPS.iter().enumerate() {
-        let text = RichText::new(format!("{}. {step}", n + 1)).color(theme().muted);
-        ui.add(egui::Label::new(text).wrap());
-    }
-    ui.add_space(4.0);
-    ui.hyperlink_to("Abrir o site do Discord para desenvolvedores", PORTAL);
 }
 
 fn status_line(app: &App) -> (&'static str, Color32) {
-    let id = &app.settings.discord.app_id;
-    if id.is_empty() {
-        return ("Cole o Application ID do seu aplicativo.", theme().muted);
-    }
-    if !valid_id(id) {
-        return ("Application ID inválido", theme().accent);
-    }
-    if app.discord.id.as_ref() != Some(id) {
+    if app.discord.id.is_none() {
         return ("Procurando o Discord…", theme().muted);
     }
     match app.discord.status() {
         Status::Connected => ("Conectado ao Discord", theme().text),
-        Status::Closed => ("Discord não está aberto", theme().muted),
-        Status::Refused => ("Application ID inválido", theme().accent),
+        Status::Closed => ("O Discord não está aberto neste computador", theme().muted),
+        Status::Refused => ("O Discord recusou o aplicativo do sixhz", theme().accent),
         Status::Off | Status::Looking => ("Procurando o Discord…", theme().muted),
     }
 }

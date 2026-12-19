@@ -207,8 +207,7 @@ fn show(ui: &mut Ui, group: &mut Group, playing: Option<&TrackId>) {
 }
 
 pub fn settings(app: &mut App, ui: &mut Ui) {
-    ui.add_space(24.0);
-    ui.label(RichText::new("Músicas repetidas").font(bold(16.0)));
+    topic(ui, "Músicas repetidas");
     let text = "Acha a mesma música em formatos ou pastas diferentes. Você escolhe qual fica.";
     ui.label(RichText::new(text).color(theme().muted));
     ui.add_space(4.0);

@@ -149,7 +149,7 @@ pub fn button(app: &mut App, ui: &mut Ui, rect: Rect) {
 }
 
 pub fn settings(app: &mut App, ui: &mut Ui) {
-    ui.add_space(12.0);
+    topic(ui, "Letras e informações");
     let mut on = app.settings.online_lyrics;
     if ui
         .checkbox(&mut on, "Buscar letras na internet (LRCLIB)")
