@@ -918,51 +918,69 @@ fn type_key(app: &mut App, key: &str) {
     app.link.error = None;
 }
 
+/// The parts of the settings, in order. The basic mode has them all, with less in some.
+const PARTS: [&str; 6] = [
+    "Geral",
+    "Reprodução",
+    "Som e saída",
+    "Biblioteca",
+    "Internet e conexões",
+    "Sobre",
+];
+
 fn settings(app: &mut App, ui: &mut Ui) {
     touch::title(ui, "Ajustes");
     egui::ScrollArea::vertical()
+        .id_salt("settings")
         .auto_shrink(false)
         .show(ui, |ui| {
+            // The names of the parts, to go straight to one.
+            let mut jump = None;
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(6.0, 0.0);
+                for (i, name) in PARTS.iter().enumerate() {
+                    if touch::chip(ui, name, false).clicked() {
+                        jump = Some(i);
+                    }
+                }
+            });
             permissions(ui);
-            mode(app, ui);
-            heading(ui, "Músicas do celular");
-            let here = app.lib.tracks.iter().filter(|t| !t.id.is_server());
-            let tracks = count(here.count(), "música", "músicas");
-            note(ui, &format!("{tracks} nas pastas Música e Download."));
-            ui.add_space(8.0);
-            if app.scanning() {
-                spinner(ui, &format!("Procurando músicas… {}", app.scanned));
-            } else if pill(ui, "Procurar músicas de novo", false).clicked() {
-                app.start_scan();
-            }
-            if !app.settings.basic && !bridge::has(Permission::Files) {
-                ui.add_space(8.0);
-                let about = "O Android esconde esses arquivos dos tocadores. Permita o acesso e \
-                             procure as músicas de novo";
-                let title = "Ver álbuns em CUE e ISO de SACD";
-                if choice(ui, Icon::Folder, title, about, false).clicked() {
-                    bridge::ask(Permission::Files);
+            for (i, name) in PARTS.iter().enumerate() {
+                let rect = part(ui, name, |ui| settings_part(app, i, ui));
+                if jump == Some(i) {
+                    ui.scroll_to_rect(rect, Some(egui::Align::TOP));
                 }
             }
-            crate::servers_page::settings(app, ui);
-            if !app.settings.basic {
-                crate::streaming_page::settings(app, ui);
-            }
-            crate::downloads_page::settings(app, ui);
-            let about = "A mesma música em formatos ou pastas diferentes";
-            if !app.settings.basic
-                && choice(ui, Icon::Copies, "Músicas repetidas", about, false).clicked()
-            {
-                app.pages.push(Page::Twins);
-            }
-            if !app.settings.basic {
-                heading(ui, "Letras");
-                crate::lyrics::setting(app, ui);
-                about_setting(app, ui);
-                crate::social::settings(app, ui);
-            }
-            crate::lists_page::settings(app, ui);
-            playback(app, ui);
+            ui.add_space(24.0);
+        });
+}
+/// A part of the settings: a panel with its name on top. Gives where it was drawn.
+fn part(ui: &mut Ui, name: &str, add: impl FnOnce(&mut Ui)) -> Rect {
+    ui.add_space(14.0);
+    let frame = egui::Frame::new()
+        .fill(theme().surface)
+        .corner_radius(16)
+        .inner_margin(egui::Margin {
+            left: 14,
+            right: 14,
+            top: 14,
+            bottom: 10,
+        });
+    let shown = frame.show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.label(RichText::new(name).font(serif(22.0)).color(theme().text));
+        // The first heading of a part sits close to its name.
+        ui.add_space(-12.0);
+        ui.scope(add);
+    });
+    shown.response.rect
+}
+
+fn settings_part(app: &mut App, part: usize, ui: &mut Ui) {
+    let basic = app.settings.basic;
+    match part {
+        0 => {
+            mode(app, ui);
             heading(ui, "Tema");
             ui.horizontal_wrapped(|ui| {
                 for shown in &crate::theme::THEMES {
@@ -972,13 +990,15 @@ fn settings(app: &mut App, ui: &mut Ui) {
                     }
                 }
             });
-            heading(ui, "Som");
+        }
+        1 => playback(app, ui),
+        2 => {
+            ui.add_space(16.0);
             let state = if app.settings.equalizer.changes_sound() {
                 "Equalizador, crossfeed e volume igual · ligado"
             } else {
                 "Equalizador, crossfeed e volume igual"
             };
-            let basic = app.settings.basic;
             if !basic && choice(ui, Icon::Equalizer, "Som", state, false).clicked() {
                 app.open(Sheet::Sound);
             }
@@ -990,12 +1010,27 @@ fn settings(app: &mut App, ui: &mut Ui) {
             if choice(ui, Icon::Speaker, "Saída", &state, false).clicked() {
                 app.open(Sheet::Output);
             }
-            heading(ui, "Sobre");
+        }
+        3 => library_settings(app, ui),
+        4 => {
+            if !basic {
+                ui.add_space(16.0);
+                crate::streaming_page::settings(app, ui);
+                heading(ui, "Letras e informações");
+                crate::lyrics::setting(app, ui);
+                about_setting(app, ui);
+                crate::social::settings(app, ui);
+            }
+            crate::lists_page::settings(app, ui);
+        }
+        _ => {
+            ui.add_space(16.0);
             let version = env!("CARGO_PKG_VERSION");
             note(
                 ui,
                 &format!("sixhz {version} para Android. Leve, offline e em alta resolução."),
             );
+            ui.add_space(4.0);
             let (rect, response) = row(ui, ROW);
             let text = rect.shrink2(vec2(6.0, 0.0));
             let what = "Os componentes de outros autores e as licenças deles";
@@ -1003,8 +1038,37 @@ fn settings(app: &mut App, ui: &mut Ui) {
             if response.clicked() {
                 app.pages.push(Page::Notices);
             }
-            ui.add_space(24.0);
-        });
+        }
+    }
+}
+
+fn library_settings(app: &mut App, ui: &mut Ui) {
+    heading(ui, "Músicas do celular");
+    let here = app.lib.tracks.iter().filter(|t| !t.id.is_server());
+    let tracks = count(here.count(), "música", "músicas");
+    note(ui, &format!("{tracks} nas pastas Música e Download."));
+    ui.add_space(8.0);
+    if app.scanning() {
+        spinner(ui, &format!("Procurando músicas… {}", app.scanned));
+    } else if pill(ui, "Procurar músicas de novo", false).clicked() {
+        app.start_scan();
+    }
+    ui.add_space(8.0);
+    if !app.settings.basic && !bridge::has(Permission::Files) {
+        let about = "O Android esconde esses arquivos dos tocadores. Permita o acesso e \
+                     procure as músicas de novo";
+        let title = "Ver álbuns em CUE e ISO de SACD";
+        if choice(ui, Icon::Folder, title, about, false).clicked() {
+            bridge::ask(Permission::Files);
+        }
+    }
+    crate::servers_page::settings(app, ui);
+    let about = "A mesma música em formatos ou pastas diferentes";
+    if !app.settings.basic && choice(ui, Icon::Copies, "Músicas repetidas", about, false).clicked()
+    {
+        app.pages.push(Page::Twins);
+    }
+    crate::downloads_page::settings(app, ui);
 }
 
 /// Basic or advanced: what the app shows and runs.

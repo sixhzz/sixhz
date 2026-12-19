@@ -1696,3 +1696,39 @@ fn the_spectrogram_of_a_track() {
         p.look("1-spectrum");
     }
 }
+
+#[test]
+fn the_settings_are_in_parts_and_the_names_on_top_go_to_each() {
+    for (name, size) in SIZES {
+        for basic in [false, true] {
+            let settings = Settings {
+                basic,
+                ..Default::default()
+            };
+            let mode = if basic { "basic" } else { "advanced" };
+            let mut p = open(&format!("parts-{name}-{mode}"), size, 60, settings);
+            p.app().tab = Tab::Settings;
+            p.settle();
+            p.look("0-top");
+            for (i, part) in ["Som e saída", "Internet e conexões", "Sobre"]
+                .iter()
+                .enumerate()
+            {
+                p.h.get_by_role_and_label(eframe::egui::accesskit::Role::Button, part)
+                    .scroll_to_me();
+                p.settle();
+                p.h.get_by_role_and_label(eframe::egui::accesskit::Role::Button, part)
+                    .click();
+                p.settle();
+                p.settle();
+                let title = p.h.get_all_by_label(part).last().unwrap().rect();
+                // The last parts of the basic mode are short and stop at the bottom.
+                if !basic && *part != "Sobre" {
+                    assert!(title.top() < 140.0, "{part} is not on top: {title:?}");
+                }
+                p.look(&format!("{}-{part}", i + 1));
+            }
+            assert_eq!(p.h.query_by_label("Músicas repetidas").is_some(), !basic);
+        }
+    }
+}

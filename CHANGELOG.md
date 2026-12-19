@@ -2,10 +2,14 @@
 
 ## 0.14.1
 
-Só no PC:
+No PC:
 
 - Ajustes de cara nova: cada assunto num quadro (Geral, Reprodução, Biblioteca, Saída de áudio, Qualidade do som, Internet e conexões, Atalhos e Sobre), com os nomes no topo para ir direto a cada um. No modo básico, só aparecem os do básico.
 - O Discord não pede mais Application ID: o sixhz já vem com o dele. É só ligar "Mostrar no Discord o que estou ouvindo", no modo avançado.
+
+No celular:
+
+- Ajustes de cara nova também: Geral, Reprodução, Som e saída, Biblioteca, Internet e conexões e Sobre, cada um num quadro, com os nomes no topo para ir direto a cada um. Nos dois modos.
 
 ## 0.14.0
 
