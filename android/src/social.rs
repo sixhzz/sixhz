@@ -8,14 +8,17 @@ use crate::icons::Icon;
 use crate::lastfm::{self, Account, LastFm, Status, Ways};
 use crate::library::Track;
 use crate::listens::Listen;
+use crate::listens::{Period, Recap};
 use crate::pages::spinner;
 use crate::party::Party;
 use crate::player::Player;
 use crate::qr::{self, Qr};
 use crate::source::Sources;
+use crate::source::TrackId;
 use crate::touch::{self, choice, icon_button, note, pill};
 use crate::widgets::*;
 use eframe::egui::{self, RichText, Ui, vec2};
+use image::RgbImage;
 use std::net::Ipv4Addr;
 use std::path::Path;
 use std::sync::mpsc::{self, Receiver};
@@ -172,14 +175,33 @@ impl App {
 
     /// Draws the card of `track`, and then asks Android where it goes.
     pub fn share_card(&mut self, track: &Arc<Track>) {
+        let track = track.clone();
+        let id = Some(track.id.clone());
+        self.share_drawing(id, move |cover| crate::card::draw(&track, cover));
+    }
+
+    /// The same with the "Retrospectiva" in one picture.
+    pub fn share_recap(&mut self, recap: &Recap, period: Period) {
+        let told = crate::card::Told::new(recap, period);
+        let best = recap.songs.first().and_then(|t| t.track.as_ref());
+        let id = best.map(|t| t.id.clone());
+        self.share_drawing(id, move |cover| crate::card::recap(&told, cover));
+    }
+
+    /// `draw` is given the cover of the track with this id.
+    fn share_drawing(
+        &mut self,
+        id: Option<TrackId>,
+        draw: impl FnOnce(Option<&[u8]>) -> Option<RgbImage> + Send + 'static,
+    ) {
         if self.social.drawing.is_some() {
             return;
         }
         let (tx, rx) = mpsc::channel();
-        let (track, sources) = (track.clone(), self.sources());
+        let sources = self.sources();
         std::thread::spawn(move || {
-            let cover = sources.cover(&track.id);
-            let card = crate::card::draw(&track, cover.as_deref());
+            let cover = id.and_then(|id| sources.cover(&id));
+            let card = draw(cover.as_deref());
             let _ = tx.send(card.map(|c| crate::card::png(&c)));
             bridge::repaint();
         });

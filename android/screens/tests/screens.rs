@@ -366,6 +366,11 @@ fn the_last_steps_of_the_sound_are_chosen_and_the_basic_mode_leaves_them_out() {
     p.tap("80%");
     p.tap("Um para cada saída");
     p.look_whole("sound-steps", "Um para cada saída");
+    p.tap("Super slowed");
+    p.look_whole("sound-effect", "Super slowed");
+    let effect = p.app().settings.effect;
+    assert_eq!((effect.speed, effect.reverb), (75, 60));
+    assert_eq!(p.app().player.effect(), effect);
     let chosen = p.app().settings.shaping.clone();
     assert_eq!((chosen.cut, chosen.dither), (Cut::Minimum, Dither::Shaped));
     assert!(chosen.loudness.on && chosen.loudness.from == 80);
@@ -375,8 +380,10 @@ fn the_last_steps_of_the_sound_are_chosen_and_the_basic_mode_leaves_them_out() {
     p.app().set_basic(&ctx, true);
     assert_eq!(p.app().player.shaping(), Default::default());
     assert_eq!(p.app().settings.shaping, chosen);
+    assert!(!p.app().player.effect().is_on());
     p.app().set_basic(&ctx, false);
     assert_eq!(p.app().player.shaping(), chosen);
+    assert_eq!(p.app().player.effect(), effect);
 }
 
 #[test]
@@ -964,6 +971,24 @@ fn music_of_the_pc_is_copied_to_the_phone_and_plays_without_it() {
         assert_eq!(p.app().downloads.size(), (0, 0));
         let left = walkdir(&own.join("Baixadas do PC"));
         assert!(left.is_empty(), "{left:?}");
+
+        // Everything at once, after it is said how much it is. The fake PC tells no sizes.
+        p.app().tab = Tab::Pc;
+        p.settle();
+        p.look("4-pc");
+        bridge::FREE.store(500_000_000, SeqCst);
+        p.tap("Baixar tudo para o celular · 1 MB");
+        p.shown("Agora não");
+        p.look("5-all");
+        p.tap("Agora não");
+        bridge::FREE.store(64_000_000_000, SeqCst);
+        p.tap("Baixar tudo para o celular · 1 MB");
+        p.shown("O celular tem 64,0 GB livres");
+        let all = p.app().pc_lib.tracks.len();
+        p.tap(&format!("Baixar {all} músicas"));
+        p.until("all the copies", |a| !a.downloads.working());
+        assert_eq!(p.app().downloads.size().0, all - 1);
+        p.look("6-all-here");
     }
 }
 
@@ -1189,6 +1214,18 @@ fn what_was_heard_makes_playlists_and_a_retrospective() {
         p.until("the sum", |_| true);
         p.settle();
         p.look("4-recap");
+        let before = bridge::SHARED.lock().unwrap().len();
+        // The player is over it in the smallest one.
+        p.h.get_by_label("Compartilhar em imagem").scroll_to_me();
+        p.settle();
+        p.tap("Compartilhar em imagem");
+        let start = Instant::now();
+        while bridge::SHARED.lock().unwrap().len() == before {
+            assert!(start.elapsed() < Duration::from_secs(60), "no picture");
+            std::thread::sleep(Duration::from_millis(50));
+            p.h.step();
+        }
+        assert!(bridge::SHARED.lock().unwrap()[before].starts_with(b"\x89PNG"));
         for (i, part) in ["As mais ouvidas", "Seus artistas", "Quando você ouve"]
             .iter()
             .enumerate()

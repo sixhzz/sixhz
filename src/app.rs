@@ -68,6 +68,8 @@ pub enum View {
     Playlist(usize),
     /// One of the playlists that make themselves, or the list of them.
     Smart(Option<crate::smart::Rule>),
+    /// One that makes itself from a rule of the listener, by its place.
+    Own(usize),
     /// The same song in more than one file.
     Twins,
     Recap,
@@ -85,6 +87,7 @@ impl View {
         matches!(
             self,
             View::Twins
+                | View::Own(_)
                 | View::Recap
                 | View::Vibe
                 | View::Equalizer
@@ -134,6 +137,7 @@ pub enum Action {
     MoveInPlaylist(usize, usize, usize),
     AskRenamePlaylist(usize),
     AskDeletePlaylist(usize),
+    DeleteRule(usize),
     PickFolder,
     RemoveFolder(usize),
     Rescan,
@@ -200,6 +204,8 @@ enum Undo {
     PlaylistTrack(usize, usize, TrackId),
     /// The place of a deleted playlist, and whether it was open.
     Playlist(usize, Playlist, bool),
+    /// The place of a deleted rule.
+    Rule(usize, crate::rules::Own),
     /// A folder taken out of the settings. Its music stays in the library until the toast is gone.
     Folder(usize, PathBuf),
 }
@@ -227,7 +233,7 @@ impl Undo {
             }
             Undo::PlaylistTrack(_, _, id) => follow(id),
             Undo::Playlist(_, playlist, _) => playlist.tracks.iter_mut().for_each(follow),
-            Undo::Folder(..) => {}
+            Undo::Folder(..) | Undo::Rule(..) => {}
         }
     }
 }
@@ -325,6 +331,7 @@ pub struct App {
     pub songs: sync::Index,
     pub recap: RecapPage,
     pub smart: crate::smart_page::SmartPage,
+    pub rules: crate::rules::OwnPage,
     pub twins: crate::twins_page::TwinsPage,
     pub sounds: Sounds,
     pub levels: Levels,
@@ -394,6 +401,8 @@ pub struct App {
     library_unsaved: bool,
     media: Option<Media>,
     taskbar: crate::taskbar::Taskbar,
+    pub hotkeys: crate::hotkeys::Hotkeys,
+    pub game: crate::game::Game,
     pub remote: crate::remote::Remote,
     pub discord: crate::discord::Discord,
     pub social: crate::social::Social,
@@ -514,6 +523,7 @@ impl App {
             player.set_equalizer(settings.equalizer.clone());
             player.set_crossfade(settings.crossfade);
             player.set_shaping(settings.shaping.clone());
+            player.set_effect(settings.effect);
         }
         player.readout().turn_off(settings.basic);
         let dir = store.dir().to_path_buf();
@@ -536,6 +546,7 @@ impl App {
             songs: Default::default(),
             recap: RecapPage::default(),
             smart: Default::default(),
+            rules: Default::default(),
             twins: Default::default(),
             sounds: Sounds::new((work.clone(), measures.sounds)),
             levels: Levels::new((work.clone(), measures.loudness)),
@@ -593,6 +604,8 @@ impl App {
             library_unsaved: false,
             media: Media::new(cc),
             taskbar: crate::taskbar::Taskbar::new(cc),
+            hotkeys: Default::default(),
+            game: Default::default(),
             remote: Default::default(),
             discord: Default::default(),
             social: Default::default(),
@@ -811,6 +824,31 @@ impl App {
         self.levels = Levels::new((work.clone(), measures.loudness));
         self.dynamics = crate::dr::Dynamics::new((work.clone(), measures.dr));
         self.origins = crate::origin::Origins::new((work, measures.origin));
+    }
+
+    /// The speed and the reverb that act. They start the track again from where it is, so it waits
+    /// until a slider is let go of.
+    fn follow_effect(&self, ctx: &Context) {
+        let wanted = match self.settings.basic {
+            true => Default::default(),
+            false => self.settings.effect.sane(),
+        };
+        if wanted != self.player.effect() && !ctx.input(|i| i.pointer.any_down()) {
+            self.player.set_effect(wanted);
+        }
+    }
+
+    /// What a key asks from any program.
+    pub fn obey(&mut self, order: crate::hotkeys::Order) {
+        use crate::hotkeys::Order;
+        match order {
+            Order::Toggle => self.player.toggle(),
+            Order::Next => self.player.next(),
+            Order::Previous => self.player.previous(),
+            Order::Louder => self.step_volume(1.0),
+            Order::Softer => self.step_volume(-1.0),
+            Order::Mute => self.toggle_mute(),
+        }
     }
 
     /// The equalizer that acts: none in the basic mode.
@@ -1376,6 +1414,9 @@ impl App {
         self.follow_ending();
         self.update_media();
         self.update_taskbar();
+        self.follow_effect(ctx);
+        crate::hotkeys::tick(self, ctx);
+        crate::game::tick(self);
         if crate::remote::tick(self, ctx) {
             self.changed();
         }
@@ -1513,6 +1554,35 @@ impl App {
         self.view = place(&self.view).unwrap_or(View::Home);
     }
 
+    /// The same for the rules of the listener.
+    fn renumber_rules(&mut self, new: impl Fn(usize) -> Option<usize>) {
+        let place = |v: View| match v {
+            View::Own(i) => new(i).map(View::Own),
+            other => Some(other),
+        };
+        let back = std::mem::take(&mut self.back);
+        self.back = (back.into_iter())
+            .filter_map(|(v, s)| Some((place(v)?, s)))
+            .collect();
+        self.view = place(self.view.clone()).unwrap_or(View::Smart(None));
+        self.rules = Default::default();
+    }
+
+    fn delete_rule(&mut self, i: usize) {
+        if i >= self.settings.rules.len() {
+            return;
+        }
+        let rule = self.settings.rules.remove(i);
+        self.renumber_rules(|r| match r.cmp(&i) {
+            std::cmp::Ordering::Less => Some(r),
+            std::cmp::Ordering::Equal => None,
+            std::cmp::Ordering::Greater => Some(r - 1),
+        });
+        self.changed();
+        let text = format!("Playlist “{}” excluída", rule.name);
+        self.offer_undo(text, Undo::Rule(i, rule));
+    }
+
     /// The playlists after the phone changed some. `origins` has the place each one had before.
     pub fn replace_playlists(&mut self, new: Vec<Playlist>, origins: &[Option<usize>]) {
         let stay = new.len() == self.settings.playlists.len()
@@ -1626,6 +1696,13 @@ impl App {
                 }
                 self.changed();
             }
+            Undo::Rule(i, rule) => {
+                let i = i.min(self.settings.rules.len());
+                self.settings.rules.insert(i, rule);
+                self.renumber_rules(|r| Some(if r >= i { r + 1 } else { r }));
+                self.go(View::Own(i));
+                self.changed();
+            }
             Undo::Folder(i, folder) => {
                 if !self.settings.folders.contains(&folder) {
                     let i = i.min(self.settings.folders.len());
@@ -1667,6 +1744,12 @@ impl App {
             self.player.set_volume(volume);
             self.changed();
         }
+    }
+
+    /// Each step is 5%.
+    fn step_volume(&mut self, steps: f32) {
+        let volume = self.player.volume() + steps * 0.05;
+        self.set_volume((volume * 20.0).round() / 20.0);
     }
 
     fn toggle_mute(&mut self) {
@@ -1802,6 +1885,7 @@ impl App {
                         self.dialog = Some(Dialog::RenamePlaylist { name, at: i });
                     }
                 }
+                Action::DeleteRule(i) => self.delete_rule(i),
                 Action::AskDeletePlaylist(i) => self.dialog = Some(Dialog::DeletePlaylist(i)),
                 Action::PickFolder => {
                     let (tx, rx) = mpsc::channel();
@@ -1906,6 +1990,9 @@ impl App {
     }
 
     fn shortcuts(&mut self, ctx: &Context) {
+        if crate::hotkeys::capture(self, ctx) {
+            return;
+        }
         self.zoom_keys(ctx);
         // The mini player shows no dialog, so none may hold the keys.
         if self.dialog.is_some() && !self.mini.on {
@@ -1941,8 +2028,7 @@ impl App {
         let louder = count(Key::ArrowUp, Modifiers::COMMAND) as f32;
         let softer = count(Key::ArrowDown, Modifiers::COMMAND) as f32;
         if louder != softer {
-            let volume = self.player.volume() + (louder - softer) * 0.05;
-            self.set_volume((volume * 20.0).round() / 20.0);
+            self.step_volume(louder - softer);
         }
         if count(Key::ArrowRight, Modifiers::COMMAND) > 0 {
             self.player.next();
@@ -2061,6 +2147,14 @@ impl App {
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 self.nav_item(ui, View::Smart(None), icon::REFRESH, "Automáticas");
+                let rules = match self.settings.basic {
+                    true => 0,
+                    false => self.settings.rules.len(),
+                };
+                for i in 0..rules {
+                    let name = self.settings.rules[i].name.clone();
+                    self.nav_item(ui, View::Own(i), icon::REFRESH, &name);
+                }
                 for i in 0..self.settings.playlists.len() {
                     let name = self.settings.playlists[i].name.clone();
                     let response = self.nav_item(ui, View::Playlist(i), icon::PLAYLIST, &name);
@@ -2506,7 +2600,9 @@ impl App {
         {
             self.mini.toggle = true;
         }
-        let equalized = !basic && self.settings.equalizer.changes_sound();
+        let changed =
+            self.settings.equalizer.changes_sound() || self.settings.effect.sane().is_on();
+        let equalized = !basic && changed;
         if fit.shown >= 2 && !basic {
             let ink = if equalized {
                 theme().accent
@@ -2568,7 +2664,9 @@ impl App {
         };
         let leveled = self.player.replay_gain();
         let plain = self.settings.leveling == Leveling::Off;
-        let perfect = path.bit_perfect(unity && !equalized && !crossfeed.is_on() && plain);
+        let extras = self.player.extras();
+        let plain = plain && !equalized && !crossfeed.is_on() && extras.is_empty();
+        let perfect = path.bit_perfect(unity && plain);
         let (rect, response) = ui.allocate_exact_size(vec2(room.min(158.0), 40.0), Sense::click());
         if response.hovered() {
             ui.painter().rect_filled(rect, 6.0, theme().hover);
@@ -2632,7 +2730,7 @@ impl App {
                     gain: f64::from(self.player.volume()).powi(3),
                     cast: None,
                     wireless: None,
-                    extras: self.player.extras(),
+                    extras,
                     shaping: self.player.shaping(),
                 };
                 signal_chain(ui, Some(&path), &chain);

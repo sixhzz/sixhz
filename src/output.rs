@@ -1749,7 +1749,9 @@ impl Engine {
             shared.leveled(),
             resampled,
         );
-        let moved = shared.shaping().speakers != Default::default();
+        let moved = shared.shaping().speakers != Default::default()
+            || shared.effect().is_on()
+            || shared.ducks();
         widens(format, changed || moved || shared.room().is_some())
     }
 
@@ -1929,7 +1931,7 @@ impl Engine {
         self.equalizer
             .prepare(stream.rate, stream.channels() as u16);
         // The sleep timer moves in steps of one fill, which the level glides over.
-        let fade = self.shared.fade(std::time::Instant::now());
+        let fade = self.shared.fade(std::time::Instant::now()) * self.shared.duck();
         while left > 0 {
             // What the resampler made goes first; it asks for more input below.
             if let Some(r) = &mut stream.resampler {
@@ -2003,9 +2005,10 @@ impl Engine {
             self.offset += take * channels;
             status = Some(Status {
                 uid: c.uid,
-                frame: c.start + (self.offset / channels) as u64,
+                frame: c.start + ((self.offset / channels) as f64 * c.pace) as u64,
                 rate: c.format.rate,
                 turn: c.turn,
+                pace: c.pace,
             });
             self.pushed = status;
             if self.offset >= c.samples.len() {
@@ -2036,6 +2039,7 @@ impl Engine {
             self.fed = (self.generation, s.uid);
             // The device counts its own frames, at its own rate.
             let pending = stream.port.pending() * u64::from(s.rate) / u64::from(stream.rate);
+            let pending = (pending as f64 * s.pace) as u64;
             s.frame = s.frame.saturating_sub(pending);
             self.shared.set_status(s, self.generation);
         }
@@ -2881,6 +2885,7 @@ mod tests {
             level: 1.0,
             end: false,
             mixed: false,
+            pace: 1.0,
         }
     }
 

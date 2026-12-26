@@ -5,6 +5,7 @@ use crate::blend::Blend;
 use crate::cast::{Cast, Device, Note};
 use crate::decode::{PcmFormat, Source, guarded};
 use crate::dsd::Way;
+use crate::effect::{Effect, Warp};
 use crate::eq::Equalizer;
 use crate::library::Track;
 use crate::listens::{Listen, Meter};
@@ -40,6 +41,8 @@ pub struct Chunk {
     pub end: bool,
     /// Another track is mixed into this one, so the samples are no longer those of a file.
     pub mixed: bool,
+    /// Frames of the track in each frame of `samples`, 1.0 at its own speed.
+    pub pace: f64,
 }
 
 #[derive(Clone, Copy)]
@@ -48,6 +51,8 @@ pub struct Status {
     pub frame: u64,
     pub rate: u32,
     pub turn: u32,
+    /// See [`Chunk::pace`].
+    pub pace: f64,
 }
 
 /// What the decoder chose to read after a track, which may already be waiting to be heard.
@@ -87,6 +92,8 @@ struct State {
     equalizer: Equalizer,
     /// The correction of the room or the headphones.
     room: Option<Arc<Impulse>>,
+    /// The speed and the reverb.
+    effect: Effect,
     shaping: Shaping,
     /// The equalizer of each output that has its own, by a name of the output, while that is
     /// wanted, and the output that plays.
@@ -125,6 +132,10 @@ pub struct Shared {
     limit: AtomicU32,
     /// The sleep timer turns the sound down until then; it stays silent until the next play.
     pub fade_end: Mutex<Option<Instant>>,
+    /// What is left of the volume while someone talks in the voice chat, as the bits of an `f32`,
+    /// and whether that is wanted at all.
+    duck: AtomicU32,
+    ducks: AtomicBool,
     /// The level of what goes to the device, for the meters.
     pub readout: crate::meter::Readout,
     /// Goes up each time another track starts, for the listening history.
@@ -163,6 +174,8 @@ impl Shared {
             asio: Mutex::default(),
             limit: AtomicU32::new(1f32.to_bits()),
             fade_end: Mutex::new(None),
+            duck: AtomicU32::new(1f32.to_bits()),
+            ducks: AtomicBool::new(false),
             readout: Default::default(),
             started: AtomicU64::new(0),
             ended: AtomicU64::new(0),
@@ -304,6 +317,25 @@ impl Shared {
         })
     }
 
+    /// What the voice chat leaves of the volume, never more than all of it.
+    pub fn duck(&self) -> f64 {
+        f64::from(f32::from_bits(self.duck.load(Relaxed)).clamp(0.0, 1.0))
+    }
+
+    #[cfg_attr(target_os = "android", allow(dead_code))]
+    pub fn set_duck(&self, part: f32) {
+        self.duck.store(part.to_bits(), Relaxed);
+    }
+
+    /// True when the volume may be turned down for the voice chat.
+    pub fn ducks(&self) -> bool {
+        self.ducks.load(Relaxed)
+    }
+
+    pub fn effect(&self) -> Effect {
+        self.state().effect
+    }
+
     pub fn fail(&self, message: String) {
         self.state().error = Some(message);
     }
@@ -392,6 +424,8 @@ impl Shared {
             && s.leveling == Leveling::Off
             && s.room.is_none()
             && !s.shaping.speakers.acts(true)
+            && !s.effect.is_on()
+            && !self.ducks()
             && self.crossfade() == 0.0;
         if !untouched || !(direct || s.exclusive) {
             return Way::Pcm;
@@ -987,6 +1021,59 @@ impl Player {
         self.shared.crossfade.store(seconds.into(), Relaxed);
     }
 
+    /// The speed and the reverb. The music goes on from where it is.
+    pub fn set_effect(&self, effect: Effect) {
+        let effect = effect.sane();
+        let mut s = self.shared.state();
+        if s.effect == effect {
+            return;
+        }
+        s.effect = effect;
+        let playing = s.playing;
+        let position = s.position;
+        drop(s);
+        // What was read ahead is as it was before.
+        if self.speaker().is_none()
+            && self.is_playing()
+            && let Some(uid) = playing
+        {
+            self.start(uid, position);
+        }
+    }
+
+    pub fn effect(&self) -> Effect {
+        self.shared.effect()
+    }
+
+    /// Seconds of the track in each second of the clock. A speaker of the network plays the files
+    /// by itself, at their own speed.
+    pub fn pace(&self) -> f64 {
+        match self.casting() {
+            Some(_) => 1.0,
+            None => self.effect().pace(),
+        }
+    }
+
+    /// Whether the volume may go down for the voice chat. DSD must then become PCM.
+    #[cfg_attr(target_os = "android", allow(dead_code))]
+    pub fn set_ducks(&self, on: bool) {
+        if self.shared.ducks.swap(on, AcqRel) == on {
+            return;
+        }
+        if !on {
+            self.shared.set_duck(1.0);
+        }
+        if self.path().is_some_and(|p| p.source.dsd.is_some()) {
+            self.reopen();
+        }
+    }
+
+    /// For the thread that listens to the voice chat.
+    #[cfg_attr(target_os = "android", allow(dead_code))]
+    pub fn shared(&self) -> Arc<Shared> {
+        self.shared.clone()
+    }
+
     /// See [`crate::onward::Guide`].
     pub fn set_onward(&self, onward: Option<Arc<Onward>>) {
         *(self.shared.onward.lock()).unwrap_or_else(|e| e.into_inner()) = onward;
@@ -1002,7 +1089,10 @@ impl Player {
     /// What changes the sound besides what the equalizer page has, for the signal path.
     pub fn extras(&self) -> Vec<(&'static str, String)> {
         let s = self.shared.state();
-        let mut all = Vec::new();
+        let mut all = s.effect.describe();
+        if self.shared.duck() < 1.0 {
+            all.push(("Modo jogo", "Mais baixo enquanto alguém fala".into()));
+        }
         if let Some(room) = &s.room {
             all.push(("Correção de sala", room.name.clone()));
         }
@@ -1235,6 +1325,7 @@ impl Player {
                 frame: (cast.position().max(0.0) * 1000.0) as u64,
                 rate: 1000,
                 turn: 0,
+                pace: 1.0,
             };
             self.shared
                 .set_status(status, self.shared.generation.load(Acquire));
@@ -1423,9 +1514,11 @@ impl Seam {
             }
         }
         let overlap = job.overlap(wanted);
-        let end = chunk.start as f64 / f64::from(chunk.format.rate) + chunk.seconds();
+        // Where it ends in the track, and how much of the track the overlap takes.
+        let begin = chunk.start as f64 / f64::from(chunk.format.rate);
+        let (end, last) = (begin + chunk.seconds() * chunk.pace, overlap * chunk.pace);
         // Half a second more, for a length that is not exact.
-        let near = overlap > 0.0 && job.seconds > 0.0 && end >= job.seconds - overlap - 0.5;
+        let near = overlap > 0.0 && job.seconds > 0.0 && end >= job.seconds - last - 0.5;
         if !near && self.held.is_empty() {
             return out.push_back(chunk);
         }
@@ -1498,6 +1591,7 @@ fn decoder(shared: Arc<Shared>, commands: Receiver<Play>, chunks: SyncSender<Chu
             match guarded(|| read(j, &mut block)) {
                 Ok(Some(chunk)) => {
                     j.heard = true;
+                    let chunk = run.warp(&shared, chunk);
                     seam.push(chunk, j, shared.crossfade(), &mut pending);
                 }
                 ended => {
@@ -1542,6 +1636,8 @@ struct Run {
     turn: u32,
     /// Tracks in a row that gave no sound.
     silent: usize,
+    /// It goes on from one track to the next, so that they stay joined.
+    warp: Option<Warp>,
 }
 
 impl Run {
@@ -1550,7 +1646,26 @@ impl Run {
             generation,
             turn: 0,
             silent: 0,
+            warp: None,
         }
+    }
+
+    /// Gives `chunk` the speed and the reverb that are wanted.
+    fn warp(&mut self, shared: &Shared, mut chunk: Chunk) -> Chunk {
+        let format = chunk.format;
+        if format.is_raw() {
+            return chunk;
+        }
+        let takes = |w: &Warp| w.takes(format.rate, format.channels);
+        if !self.warp.as_ref().is_some_and(takes) {
+            self.warp = Warp::new(shared.effect(), format.rate, format.channels);
+        }
+        if let Some(warp) = &mut self.warp {
+            chunk.samples = warp.run(&chunk.samples);
+            chunk.pace = warp.pace();
+            chunk.mixed = true;
+        }
+        chunk
     }
 
     /// What to read after `from`, noted so that a change to the queue can be noticed. A `silent`
@@ -1635,6 +1750,7 @@ fn end_of_queue(generation: u64) -> Chunk {
         level: 1.0,
         end: true,
         mixed: false,
+        pace: 1.0,
     }
 }
 
@@ -1669,6 +1785,7 @@ fn read(job: &mut Job, block: &mut Vec<i32>) -> anyhow::Result<Option<Chunk>> {
         level: job.level,
         end: false,
         mixed: false,
+        pace: 1.0,
     }))
 }
 
@@ -1969,6 +2086,7 @@ mod tests {
             frame: 0,
             rate: 44_100,
             turn: 3,
+            pace: 1.0,
         };
         shared.set_status(status, 0);
         assert!(!stale());

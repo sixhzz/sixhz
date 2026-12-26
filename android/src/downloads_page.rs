@@ -2,10 +2,11 @@
 //! copies are, and what they take of the phone.
 
 use crate::app::App;
+use crate::bridge;
 use crate::client;
 use crate::downloads;
 use crate::icons::Icon;
-use crate::library::Track;
+use crate::library::{Library, Track};
 use crate::touch::{heading, icon_button, note, pill};
 use crate::widgets::*;
 use eframe::egui::{self, Context, Rect, RichText, Sense, Ui, pos2, vec2};
@@ -23,6 +24,30 @@ pub struct Copies {
     size: (usize, u64),
     /// The listener is asked whether all may go.
     deleting: bool,
+    /// What is only on the PC.
+    away: Option<Away>,
+    /// The listener is asked whether all may come, with this much room on the phone.
+    asking: Option<u64>,
+}
+
+struct Away {
+    /// The two libraries that were compared.
+    pc: Arc<Library>,
+    own: Arc<Library>,
+    tracks: Vec<Arc<Track>>,
+}
+
+/// Android gets slow, and refuses updates, when nothing is left.
+const SPARE: u64 = 1_000_000_000;
+
+/// The first of these that fit in so many bytes.
+fn fitting(tracks: &[Arc<Track>], room: u64) -> &[Arc<Track>] {
+    let mut sum = 0;
+    let fit = tracks.iter().take_while(|t| {
+        sum += t.size;
+        sum <= room
+    });
+    &tracks[..fit.count()]
 }
 
 fn of_pc(track: &Track) -> Option<&str> {
@@ -51,6 +76,8 @@ impl App {
                 waiting,
                 size: self.downloads.size(),
                 deleting: self.copies.deleting,
+                away: None,
+                asking: self.copies.asking,
             };
             // The library learns of them all at the end, or every now and then.
             if changed
@@ -75,6 +102,26 @@ impl App {
             of_pc(t).is_some_and(|token| !self.copies.here.contains(token)) && !self.lists.has(t)
         };
         tracks.iter().filter(away).cloned().collect()
+    }
+
+    /// Everything of the PC that can still be copied.
+    fn all_away(&mut self) -> Vec<Arc<Track>> {
+        let same = |a: &Arc<Library>, b| Arc::ptr_eq(a, b);
+        if let Some(away) = &self.copies.away
+            && same(&away.pc, &self.pc_lib)
+            && same(&away.own, &self.lib)
+        {
+            return away.tracks.clone();
+        }
+        let mut away = self.only_on_pc(&self.pc_lib.tracks);
+        // The file of these has a whole album.
+        away.retain(|t| !t.inside);
+        self.copies.away = Some(Away {
+            pc: self.pc_lib.clone(),
+            own: self.lib.clone(),
+            tracks: away.clone(),
+        });
+        away
     }
 
     pub fn has_copy(&self, track: &Track) -> bool {
@@ -150,6 +197,78 @@ pub fn button(app: &mut App, ui: &mut Ui, tracks: &[Arc<Track>]) {
     }
 }
 
+fn bytes(tracks: &[Arc<Track>]) -> u64 {
+    tracks.iter().map(|t| t.size).sum()
+}
+
+/// On the page of the PC: all of its music comes at once, after the listener sees how much it is.
+pub fn all(app: &mut App, ui: &mut Ui) {
+    if app.downloads.working() {
+        return;
+    }
+    let away = app.all_away();
+    if away.is_empty() {
+        return;
+    }
+    let text = match away.len() == app.pc_lib.tracks.len() {
+        true => format!("Baixar tudo para o celular · {}", size(bytes(&away))),
+        false => format!("Baixar o que falta · {}", size(bytes(&away))),
+    };
+    if pill(ui, &text, false).clicked() {
+        app.copies.asking = bridge::free_space(app.downloads.dir()).or(Some(u64::MAX));
+    }
+}
+
+/// The question before that, which takes the place of the page, so that it fits in a small phone.
+/// False when nothing is asked.
+pub fn asking(app: &mut App, ui: &mut Ui) -> bool {
+    let Some(free) = app.copies.asking else {
+        return false;
+    };
+    let away = app.all_away();
+    if app.downloads.working() || away.is_empty() {
+        app.copies.asking = None;
+        return false;
+    }
+    egui::ScrollArea::vertical()
+        .id_salt("all")
+        .auto_shrink(false)
+        .show(ui, |ui| question(app, ui, &away, free));
+    true
+}
+
+fn question(app: &mut App, ui: &mut Ui, away: &[Arc<Track>], free: u64) {
+    heading(ui, "Baixar para o celular");
+    let fit = fitting(away, free.saturating_sub(SPARE));
+    let songs = count(away.len(), "música", "músicas");
+    let mut text = format!("{songs}, {}.", size(bytes(away)));
+    if free < u64::MAX {
+        text += &format!(" O celular tem {} livres.", size(free));
+    }
+    if fit.is_empty() {
+        text += " Não cabe nenhuma: libere espaço antes.";
+    } else if fit.len() < away.len() {
+        let some = count(fit.len(), "cabe", "cabem");
+        text += &format!(" Não cabe tudo: {some}, na ordem da biblioteca.");
+    }
+    text += " Mantenha o PC ligado e o celular no mesmo Wi-Fi. Se a conexão cair, continua de \
+             onde parou.";
+    note(ui, &text);
+    ui.add_space(4.0);
+    ui.horizontal_wrapped(|ui| {
+        if !fit.is_empty() {
+            let go = format!("Baixar {}", count(fit.len(), "música", "músicas"));
+            if pill(ui, &go, true).clicked() {
+                app.copies.asking = None;
+                app.download(fit);
+            }
+        }
+        if pill(ui, "Agora não", false).clicked() {
+            app.copies.asking = None;
+        }
+    });
+}
+
 /// How far the copies are, while there are some.
 pub fn progress(app: &mut App, ui: &mut Ui) {
     let Some(p) = app.downloads.progress() else {
@@ -196,7 +315,8 @@ pub fn settings(app: &mut App, ui: &mut Ui) {
         note(
             ui,
             "Abra um álbum ou uma playlist do PC e toque em “Baixar para o celular” para ouvir \
-             fora de casa, sem Wi-Fi.",
+             fora de casa, sem Wi-Fi. Para levar a biblioteca inteira, use “Baixar tudo” na aba \
+             No PC.",
         );
         return;
     }

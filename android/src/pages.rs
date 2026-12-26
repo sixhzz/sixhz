@@ -708,6 +708,7 @@ fn pc(app: &mut App, ui: &mut Ui) {
     ui.add_space(8.0);
     match app.settings.pc.clone() {
         None => pairing(app, ui),
+        Some(_) if crate::downloads_page::asking(app, ui) => {}
         Some(pc) => {
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
@@ -753,6 +754,7 @@ fn pc(app: &mut App, ui: &mut Ui) {
                 }
                 return;
             }
+            crate::downloads_page::all(app, ui);
             shelf(app, ui, Shelf::Pc);
         }
     }

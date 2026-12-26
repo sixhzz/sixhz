@@ -822,6 +822,82 @@ fn the_recap_cards() {
     }
     click(&mut h, "Este mês");
     shot(&mut h, "19-recap-month");
+    // The whole of it in one picture.
+    click(&mut h, "Salvar em imagem");
+    let start = Instant::now();
+    while !shown(&h, "Salvar imagem") {
+        assert!(start.elapsed() < Duration::from_secs(60), "no card");
+        std::thread::sleep(Duration::from_millis(50));
+        h.step();
+    }
+    shot(&mut h, "19-recap-picture");
+}
+
+/// Nothing plays here, and the keys stay off, because Windows would take them from the listener.
+#[test]
+#[ignore = "needs a sound device and SIXHZ_DEMO"]
+fn a_rule_of_the_listener_the_effect_and_the_game_mode() {
+    let mut h = open("own-rule", false);
+    let all = h.state().lib.tracks.len();
+    click(&mut h, "Automáticas");
+    shot(&mut h, "100-smart");
+    click(&mut h, "Criar com a minha regra");
+    assert_eq!(h.state().view, crate::app::View::Own(0));
+    shot(&mut h, "101-rule");
+    click(&mut h, "Nunca ouvi");
+    click(&mut h, "Mais tocadas");
+    let rule = h.state().settings.rules[0].clone();
+    assert_eq!(rule.plays, Some(0));
+    h.set_size([820.0, 640.0].into());
+    settle(&mut h);
+    h.get_by_label("Maiores notas").scroll_to_me();
+    settle(&mut h);
+    click(&mut h, "Maiores notas");
+    shot(&mut h, "102-rule-small");
+    click(&mut h, "Mais tocadas");
+    h.set_size([1240.0, 800.0].into());
+    settle(&mut h);
+    click(&mut h, "Pronto");
+    shot(&mut h, "103-rule-done");
+    click(&mut h, "Excluir");
+    assert!(h.state().settings.rules.is_empty());
+    assert_eq!(h.state().view, crate::app::View::Smart(None));
+    click(&mut h, "Desfazer");
+    assert_eq!(h.state().settings.rules, [rule]);
+    click(&mut h, "Automáticas");
+    click(&mut h, "Todas as músicas");
+    shot(&mut h, "104-all");
+    assert_eq!(h.state().lib.tracks.len(), all);
+
+    click(&mut h, "Equalizador");
+    h.get_by_label("Super slowed").scroll_to_me();
+    settle(&mut h);
+    click(&mut h, "Super slowed");
+    let effect = h.state().settings.effect;
+    assert_eq!((effect.speed, effect.reverb), (75, 60));
+    shot(&mut h, "105-effect");
+    wait(&mut h, "the effect", |a| a.player.effect() == effect);
+
+    open_settings(&mut h);
+    go_to(&mut h, "Reprodução");
+    let name = "Abaixar a música quando alguém falar no Discord";
+    h.get_by_label(name).scroll_to_me();
+    settle(&mut h);
+    click(&mut h, name);
+    assert!(h.state().settings.game.on);
+    shot(&mut h, "106-game");
+    go_to(&mut h, "Atalhos");
+    shot(&mut h, "107-hotkeys");
+    assert!(!h.state().settings.hotkeys.on);
+
+    // The basic mode has none of these, and forgets none.
+    go_to(&mut h, "Geral");
+    click(&mut h, "Básico");
+    wait(&mut h, "no effect", |a| !a.player.effect().is_on());
+    assert!(!shown(&h, "Minha regra") && !shown(&h, "Modo jogo"));
+    click(&mut h, "Avançado");
+    wait(&mut h, "the effect again", |a| a.player.effect() == effect);
+    assert!(shown(&h, "Minha regra"));
 }
 
 #[test]

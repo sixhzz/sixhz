@@ -566,6 +566,9 @@ pub fn tick(app: &mut App, ctx: &Context) -> (bool, Option<String>) {
     let answered = me.finder.as_mut().is_some_and(Finder::poll);
     let current = app.player.current();
     let (playing, position) = (app.player.is_playing(), app.player.position().max(0.0));
+    // Discord counts seconds of the clock, not of the track.
+    let pace = app.player.pace();
+    let position = position / pace;
     let key = current.as_ref().map(|e| Key {
         uid: e.uid,
         playing,
@@ -589,7 +592,7 @@ pub fn tick(app: &mut App, ctx: &Context) -> (bool, Option<String>) {
                 cover,
                 playing: key.playing,
                 began: key.began,
-                length: (e.track.seconds.max(0.0) * 1000.0) as u64,
+                length: (e.track.seconds.max(0.0) / pace * 1000.0) as u64,
             });
             me.send(Message::Show(track));
         }

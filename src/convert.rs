@@ -2,6 +2,7 @@
 //! nothing is written over, and a lossless copy is decoded again to see that every sample arrived.
 
 use crate::decode::{PcmFormat, Source, guarded};
+use crate::effect::{Effect, Warp};
 use crate::files::clean;
 use crate::library::Track;
 use crate::resample::Resampler;
@@ -84,6 +85,8 @@ pub struct Choice {
     pub mp3: Rate,
     /// Lossless files go down to 16 bits and 44.1 or 48 kHz.
     pub cd: bool,
+    /// The speed and the reverb of the copies.
+    pub effect: Effect,
 }
 
 impl Choice {
@@ -460,7 +463,9 @@ fn encode(
                 .with_context(|| format!("não dá para passar de {} Hz", format.rate))?,
         ),
     };
-    let exact = change.is_none() && format.bits.is_some_and(|b| b <= bits);
+    let mut warp = Warp::new(choice.effect, format.rate, format.channels);
+    let kept = change.is_none() && warp.is_none();
+    let exact = kept && format.bits.is_some_and(|b| b <= bits);
     let mut rounder = Rounder::new(bits, !exact);
     let file = BufWriter::with_capacity(1 << 18, File::create(to)?);
     let mut out = match choice.format {
@@ -494,6 +499,9 @@ fn encode(
         }
     };
     loop {
+        if let Some(warp) = &mut warp {
+            block = warp.run(&block);
+        }
         match &mut change {
             Some(r) => {
                 r.push(&block);
@@ -511,7 +519,12 @@ fn encode(
             None => break,
         }
     }
+    let mut tail = warp.map_or_else(Vec::new, |mut w| w.finish());
+    if change.is_none() && !tail.is_empty() {
+        put(&mut tail)?;
+    }
     if let Some(r) = &mut change {
+        r.push(&tail);
         r.finish();
         let mut samples = r.take(usize::MAX).to_vec();
         put(&mut samples)?;
@@ -578,7 +591,8 @@ fn picture(bytes: Vec<u8>) -> Option<Picture> {
 
 /// The tags of the file, and what the library knows where they say nothing. A track inside a file
 /// with others has only the latter: the tags there are of the whole album.
-fn tag(track: &Track, sources: &Sources, format: Format) -> Tag {
+fn tag(track: &Track, sources: &Sources, choice: Choice) -> Tag {
+    let format = choice.format;
     crate::library::allow_large_covers();
     let kind = match format {
         Format::Flac => TagType::VorbisComments,
@@ -618,6 +632,28 @@ fn tag(track: &Track, sources: &Sources, format: Format) -> Tag {
     {
         tag.insert_text(ItemKey::RecordingDate, year.to_string());
     }
+    if choice.effect.is_on() {
+        let title = tag.get_string(ItemKey::TrackTitle).unwrap_or_default();
+        let title = format!("{title}{}", choice.effect.suffix());
+        tag.insert_text(ItemKey::TrackTitle, title);
+        // These were measured on the original, and the words come at other times.
+        for key in [
+            ItemKey::ReplayGainTrackGain,
+            ItemKey::ReplayGainTrackPeak,
+            ItemKey::ReplayGainAlbumGain,
+            ItemKey::ReplayGainAlbumPeak,
+            ItemKey::Bpm,
+            ItemKey::IntegerBpm,
+        ] {
+            tag.remove_key(key);
+        }
+        for key in [ItemKey::Lyrics, ItemKey::UnsyncLyrics] {
+            let synced = |text| crate::words::parse_lrc(text).is_some();
+            if tag.get_string(key).is_some_and(synced) {
+                tag.remove_key(key);
+            }
+        }
+    }
     if tag.picture_count() == 0
         && let Some(cover) = sources.cover(&track.id).and_then(picture)
     {
@@ -627,7 +663,7 @@ fn tag(track: &Track, sources: &Sources, format: Format) -> Tag {
 }
 
 /// `<artist>\<album>\<number> <title>`, without an extension.
-fn place(track: &Track) -> PathBuf {
+fn place(track: &Track, effect: Effect) -> PathBuf {
     let or = |text: &str, other: &str| match text.trim() {
         "" => other.to_string(),
         text => clean(text),
@@ -651,7 +687,10 @@ fn place(track: &Track) -> PathBuf {
     };
     Path::new(&short(or(artist, "Artista desconhecido")))
         .join(short(or(&track.album, "Álbum desconhecido")))
-        .join(short(or(&format!("{number}{}", track.title), "Sem título")))
+        .join(short(or(
+            &format!("{number}{}{}", track.title, effect.suffix()),
+            "Sem título",
+        )))
 }
 
 /// Gives the finished copy its place, with a number after the name when another file has it.
@@ -762,12 +801,13 @@ impl Work {
             };
             let media = self.sources.open(&track.id)?;
             let sound = encode(media, self.choice, &made, going)?;
-            let tag = tag(track, &self.sources, self.choice.format);
+            let tag = tag(track, &self.sources, self.choice);
             (tag.save_to_path(&made, WriteOptions::default()))
                 .context("as informações não puderam ser gravadas")?;
             check(&made, self.choice.format, &sound, &self.stop)?;
             let size = std::fs::metadata(&made)?.len();
-            settle(&made, &self.to, &place(track), extension)?;
+            let name = place(track, self.choice.effect);
+            settle(&made, &self.to, &name, extension)?;
             Ok(size)
         };
         let done = guarded(work);
@@ -1061,6 +1101,35 @@ mod tests {
             assert!((least..1.02).contains(&ratio), "{name}: {ratio}");
         }
         assert_eq!(std::fs::read(&wav).unwrap(), before);
+    }
+
+    #[test]
+    fn a_slowed_copy_is_longer_and_says_so_in_its_name() {
+        let dir = temp("convert-slowed");
+        let wav = dir.join("a.wav");
+        write_wav(&wav, &tune(44_100, 2, 16), 44_100, 2, 16);
+        let track = tagged(&wav);
+        for (format, reverb) in [(Format::Flac, 0), (Format::Mp3, 40)] {
+            let choice = Choice {
+                format,
+                effect: Effect { speed: 80, reverb },
+                ..Default::default()
+            };
+            let going = convert(vec![track.clone()], choice, &dir);
+            assert!(going.failed.is_empty(), "{going:?}");
+            let suffix = choice.effect.suffix();
+            let new = dir.join(format!("{PLACE}{suffix}.{}", format.extension()));
+            let now = crate::library::read(&new).unwrap();
+            assert_eq!(now.title, format!("Maré: alta?{suffix}"));
+            // Two seconds at 80%, and what is left of the reverb.
+            let seconds = samples(&new).0.len() as f64 / 88_200.0;
+            let long = if reverb == 0 { 2.5 } else { 5.5 };
+            assert!((seconds - long).abs() < 0.01, "{seconds}");
+            let tags = crate::dsd::tags(&new, ParseOptions::new()).unwrap();
+            let tag = tags.primary_tag().unwrap();
+            assert!(tag.get_string(ItemKey::ReplayGainTrackGain).is_none());
+            assert_eq!(tag.get_string(ItemKey::Composer), Some("Caio"));
+        }
     }
 
     #[test]

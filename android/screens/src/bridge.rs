@@ -42,6 +42,13 @@ pub static CODEC: Mutex<&str> = Mutex::new("");
 /// How many times Android was asked to link the app to the headphones.
 pub static LINKED: AtomicU64 = AtomicU64::new(0);
 
+/// What is left on the disk of the phone.
+pub static FREE: AtomicU64 = AtomicU64::new(64_000_000_000);
+
+pub fn free_space(_: &Path) -> Option<u64> {
+    Some(FREE.load(SeqCst))
+}
+
 /// The outputs of Android from now on, as `Outputs.java` lists them.
 pub fn plug(list: &str) {
     *OUTPUTS.lock().unwrap() = list.into();

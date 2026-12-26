@@ -6,6 +6,7 @@ use crate::app::{App, Sheet};
 use crate::bridge;
 use crate::cast::Device;
 use crate::crossfeed::Crossfeed;
+use crate::effect::Effect;
 use crate::eq::{
     self, BANDS, COUNT, Equalizer, FEELINGS, Kind, LIMIT, Mode, decibels, hertz, kind_name, side,
 };
@@ -110,6 +111,8 @@ pub fn sound(app: &mut App, ui: &mut Ui) {
                 Mode::Parametric => filters(app, ui, &mut e),
             }
             presets(app, ui, &mut e);
+            heading(ui, "Slowed + reverb");
+            effect(app, ui);
             heading(ui, "Balanço");
             balance(ui, &mut e);
             heading(ui, "Crossfeed para fones");
@@ -193,6 +196,55 @@ fn feelings(ui: &mut Ui, e: &mut Equalizer) {
         }
     }
     protection(ui, e);
+}
+
+/// The speed and the reverb.
+fn effect(app: &mut App, ui: &mut Ui) {
+    let before = app.settings.effect.sane();
+    let mut new = before;
+    ui.horizontal_wrapped(|ui| {
+        for (effect, name) in Effect::PRESETS {
+            if chip(ui, name, new == effect).clicked() {
+                new = effect;
+            }
+        }
+    });
+    note(ui, "Velocidade:");
+    ui.horizontal_wrapped(|ui| {
+        for speed in [70, 75, 80, 85, 90, 95, 100, 105, 110, 120, 130] {
+            if chip(ui, &format!("{speed}%"), new.speed == speed).clicked() {
+                new.speed = speed;
+            }
+        }
+    });
+    note(ui, "Reverb:");
+    ui.horizontal_wrapped(|ui| {
+        for reverb in [0, 20, 40, 60, 80, 100] {
+            let name = match reverb {
+                0 => "Sem reverb".to_string(),
+                some => format!("{some}%"),
+            };
+            if chip(ui, &name, new.reverb == reverb).clicked() {
+                new.reverb = reverb;
+            }
+        }
+    });
+    if new != before {
+        app.set_effect(new);
+    }
+    let playing = app.player.current().map(|e| vec![e.track.clone()]);
+    if let Some(track) = playing.filter(|t| new.is_on() && crate::convert::fits(t))
+        && pill(ui, "Salvar a música que toca assim", false).clicked()
+    {
+        app.open_converter(track);
+        app.settings.convert.effect = new;
+    }
+    note(
+        ui,
+        "Mais lenta, a música fica também mais grave, como num disco; mais rápida, mais aguda. \
+         Vale para todas as músicas até você voltar ao Normal. As caixas e TVs da rede tocam sem \
+         este efeito.",
+    );
 }
 
 /// More bass and treble at a low volume.

@@ -611,6 +611,7 @@ impl Rig {
                     level: 1.0,
                     end: false,
                     mixed: false,
+                    pace: 1.0,
                 })
                 .unwrap();
         }
@@ -820,6 +821,7 @@ fn playing(rig: &Rig) {
         frame: 0,
         rate: 44_100,
         turn: 0,
+        pace: 1.0,
     };
     let shared = &rig.engine.shared;
     shared.set_status(status, shared.generation.load(Acquire));
@@ -1248,6 +1250,7 @@ fn everything_that_shapes_the_sound_acts_on_the_dac_too_and_ends_bit_perfect() {
                 level,
                 end: false,
                 mixed: false,
+                pace: 1.0,
             };
             rig.chunks.try_send(chunk).unwrap();
         }

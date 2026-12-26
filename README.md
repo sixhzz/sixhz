@@ -28,6 +28,8 @@ Player de música em alta resolução para Windows e Android, leve e escrito em 
 - Mostra a faixa dinâmica (DR) dos álbuns e os detalhes técnicos de cada arquivo.
 - Fila, ordem aleatória, repetição, favoritas, playlists e histórico. Ao abrir, a fila volta pausada no ponto em que parou.
 - Retrospectiva: minutos ouvidos, músicas, artistas e álbuns mais tocados e as horas em que você mais ouve, por mês, por ano ou desde o começo.
+- A retrospectiva também vira uma imagem do tamanho dos stories.
+- Playlists que se montam sozinhas e, no PC, com uma regra sua: palavras, notas, vezes ouvidas, datas e qualidade.
 - Mesma vibe: escolha uma música e veja as que soam parecido na sua biblioteca. A análise do som é feita no seu computador, uma vez por música.
 - Continua sozinho: no fim do álbum ou da pasta vem o próximo, ou músicas na vibe da última que você escolheu. Dá para desligar em Ajustes.
 - Letra sincronizada: a linha cantada fica em destaque e um clique leva até ela.
@@ -35,11 +37,14 @@ Player de música em alta resolução para Windows e Android, leve e escrito em 
 - Mini player sempre à frente das outras janelas, compacto ou com a capa grande (Ctrl+Shift+M).
 - Equalizador de 10 faixas, com predefinições, e balanço entre esquerda e direita. Desligado e no centro, o som não é alterado.
 - Equalizador paramétrico: importe o ParametricEQ.txt do AutoEQ para o seu fone e ajuste cada filtro.
+- Slowed + reverb: qualquer música mais lenta ou mais rápida, com reverb, e uma cópia assim pelo conversor.
 - Som pela sensação: mais grave, mais corpo, voz mais na frente, menos chiado e mais ar, sem mexer em frequências.
 - Crossfeed para fones: mistura um pouco de cada lado no outro, como em caixas de som.
 - Volume igual entre faixas (ReplayGain), por faixa, por álbum ou automático. Sem etiquetas, o volume de cada música é medido no seu computador, uma vez.
 - Oito temas de cores, em Ajustes.
 - Teclas de mídia do teclado e painel de mídia do Windows.
+- Atalhos globais à sua escolha, que valem dentro de um jogo. Vêm desligados.
+- Modo jogo: a música abaixa quando alguém fala no Discord. O sixhz só vê o nível do som dele, não ouve nem grava nada. Vem desligado.
 - Controle pelo celular: qualquer navegador no mesmo Wi-Fi troca a música, sem instalar nada, e pode também tocá-la no próprio aparelho.
 - Toca em aparelhos Chromecast, DLNA e AirPlay pela rede, a partir do PC e do celular.
 - Qobuz e Tidal, com a sua conta.
@@ -79,6 +84,7 @@ O sixhz para Android (Android 8 ou mais novo, processador de 64 bits ARM) toca a
 - Nas outras saídas, o mixer do Android pode reamostrar o som. O caminho do som, no player, mostra isso.
 - Playlists, favoritas, notas, contagem de plays e tempo ouvido ficam iguais no celular e no PC, enquanto os dois estão abertos e conectados. O equalizador e os perfis de som também, se você ligar.
 - "Baixar para o celular", num álbum, numa playlist ou numa música do PC, guarda uma cópia que toca sem Wi-Fi. As cópias ficam na pasta do sixhz e saem junto se o app for desinstalado.
+- "Baixar tudo para o celular", na aba No PC, leva a biblioteca inteira pelo Wi-Fi, depois de mostrar o tamanho e o espaço livre.
 - Widget para a tela inicial e Android Auto, com as músicas que estão no celular. Como o sixhz não vem da Play Store, o Android Auto só o mostra com "Fontes desconhecidas" ligado nos ajustes de desenvolvedor dele.
 - A biblioteca pode ser vista por pastas, e a música continua depois de fechar o app nos recentes.
 - Com fone Bluetooth, o caminho do som mostra o codec, nos celulares que o dizem aos apps.
@@ -159,6 +165,7 @@ Ajustes, playlists, a fila, o índice da biblioteca e o que você ouviu (`listen
 | `decode.rs` | Áudio codificado para PCM |
 | `dsd.rs` | Arquivos DSF e DFF, para PCM, DoP ou DSD nativo |
 | `eq.rs`, `eq_page.rs` | Equalizador e balanço, e a página deles |
+| `effect.rs` | Slowed + reverb: a velocidade e o reverb |
 | `room.rs`, `room_page.rs` | Correção de sala por convolução |
 | `shape.rs`, `shape_page.rs`, `speakers.rs` | Filtro, dither, loudness, atraso das caixas e subwoofer |
 | `origin.rs`, `spectrum.rs` | Detector de falso hi-res e espectrograma |
@@ -173,6 +180,9 @@ Ajustes, playlists, a fila, o índice da biblioteca e o que você ouviu (`listen
 | `library.rs` | Leitura das pastas, álbuns e busca |
 | `listens.rs` | O que foi ouvido e as contas da retrospectiva |
 | `recap.rs` | A página da retrospectiva |
+| `smart.rs`, `smart_page.rs`, `rules.rs` | Playlists que se montam sozinhas, e as com a regra de quem ouve |
+| `hotkeys.rs` | Os atalhos globais do Windows |
+| `game.rs` | O modo jogo: abaixa a música com a voz do Discord |
 | `theme.rs` | As cores de cada tema |
 | `sound.rs` | Análise do som e músicas parecidas |
 | `vibe.rs` | A página "Mesma vibe" |
@@ -184,7 +194,7 @@ Ajustes, playlists, a fila, o índice da biblioteca e o que você ouviu (`listen
 | `sync.rs`, `sync_pc.rs` | Playlists, notas e o que foi ouvido, iguais no celular e no PC |
 | `lastfm.rs` | O que foi ouvido, para o Last.fm |
 | `party.rs`, `party.html` | A fila compartilhada com os amigos |
-| `card.rs` | O card para compartilhar |
+| `card.rs` | O card para compartilhar e a imagem da retrospectiva |
 | `social.rs` | As telas dessas três no PC |
 | `link.rs`, `client.rs` | O que o app do Android e o PC dizem um ao outro, e o lado do celular |
 | `android/` | O app para Android: as telas, a saída AAudio, a ponte com o Java e o serviço que toca com a tela desligada |

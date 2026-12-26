@@ -20,6 +20,7 @@ const MOST: usize = 100;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Rule {
+    All,
     MonthTop,
     AllTop,
     Never,
@@ -29,7 +30,8 @@ pub enum Rule {
     HiRes,
 }
 
-pub const RULES: [Rule; 7] = [
+pub const RULES: [Rule; 8] = [
+    Rule::All,
     Rule::MonthTop,
     Rule::AllTop,
     Rule::Never,
@@ -42,6 +44,7 @@ pub const RULES: [Rule; 7] = [
 impl Rule {
     pub fn name(self) -> &'static str {
         match self {
+            Rule::All => "Todas as músicas",
             Rule::MonthTop => "Mais tocadas do mês",
             Rule::AllTop => "Mais tocadas de sempre",
             Rule::Never => "Nunca ouvidas",
@@ -54,6 +57,7 @@ impl Rule {
 
     pub fn about(self) -> &'static str {
         match self {
+            Rule::All => "A biblioteca inteira. As novas entram sozinhas",
             Rule::MonthTop => "O que você mais ouviu nos últimos 30 dias",
             Rule::AllTop => "O que você mais ouviu até hoje",
             Rule::Never => "As mais novas na biblioteca primeiro",
@@ -71,7 +75,9 @@ impl Rule {
                 "Ouça algumas músicas. Cada uma conta a partir de 30 segundos."
             }
             Rule::Never => "Você já ouviu todas as músicas da biblioteca.",
-            Rule::Added | Rule::HiRes => "Nenhuma música da biblioteca entra nesta lista.",
+            Rule::All | Rule::Added | Rule::HiRes => {
+                "Nenhuma música da biblioteca entra nesta lista."
+            }
             Rule::Forgotten => "Nenhuma música que você ouvia ficou esquecida.",
             Rule::Stars => "Dê 4 ou 5 estrelas a uma música para ela aparecer aqui.",
         }
@@ -121,9 +127,13 @@ impl Plays {
         now.or_else(before).map_or(&[], |t| t)
     }
 
-    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     pub fn count(&self, track: &Track) -> usize {
         self.times(track).len()
+    }
+
+    /// When it was last played.
+    pub fn last(&self, track: &Track) -> Option<u64> {
+        self.times(track).iter().max().copied()
     }
 }
 
@@ -152,9 +162,10 @@ pub fn pick<'a>(
     // What each is ordered by, the largest first, and None for those that do not fit.
     let order = |t: &Track| -> Option<(u64, u64)> {
         let times = plays.times(t);
-        let last = times.iter().max().copied().unwrap_or(0);
+        let last = plays.last(t).unwrap_or(0);
         let some = |n: usize| (n > 0).then_some((n as u64, last));
         match rule {
+            Rule::All => Some((0, 0)),
             Rule::MonthTop => some(times.iter().filter(|&&at| at + MONTH > now).count()),
             Rule::AllTop => some(times.len()),
             Rule::Never => times.is_empty().then_some((t.added, 0)),
@@ -226,6 +237,7 @@ mod tests {
         });
         let plays = Plays::new(&listens);
         assert_eq!(plays.total(), 8);
+        assert_eq!(titles(Rule::All, &tracks, &plays), ["a", "b", "c", "d"]);
         assert_eq!(titles(Rule::MonthTop, &tracks, &plays), ["b", "c"]);
         assert_eq!(titles(Rule::AllTop, &tracks, &plays), ["a", "b", "c"]);
         assert_eq!(titles(Rule::Never, &tracks, &plays), ["d"]);

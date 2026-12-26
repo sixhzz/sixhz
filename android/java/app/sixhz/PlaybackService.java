@@ -69,6 +69,8 @@ public class PlaybackService extends MediaBrowserService {
         String album;
         long duration;
         long position;
+        /** Of its own speed, 0 while paused. */
+        float speed;
         boolean playing;
         Bitmap cover;
     }
@@ -114,8 +116,10 @@ public class PlaybackService extends MediaBrowserService {
     };
 
     static void show(Context context, long uid, String title, String artist, String album,
-                     long duration, long position, boolean playing, byte[] cover) {
+                     long duration, long position, float speed, byte[] cover) {
+        boolean playing = speed > 0;
         Now next = new Now();
+        next.speed = speed;
         next.uid = uid;
         next.title = title;
         next.artist = artist;
@@ -393,7 +397,7 @@ public class PlaybackService extends MediaBrowserService {
         int state = n.playing ? PlaybackState.STATE_PLAYING : PlaybackState.STATE_PAUSED;
         session.setPlaybackState(new PlaybackState.Builder()
             .setActions(ACTIONS)
-            .setState(state, n.position, n.playing ? 1f : 0f, SystemClock.elapsedRealtime())
+            .setState(state, n.position, n.speed, SystemClock.elapsedRealtime())
             .build());
         Notification notification = notification();
         main.removeCallbacks(idle);

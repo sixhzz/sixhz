@@ -333,6 +333,7 @@ impl App {
             if !settings.basic {
                 player.set_equalizer(settings.equalizer.clone());
                 player.set_shaping(settings.shaping.clone());
+                player.set_effect(settings.effect);
             }
             player.readout().turn_off(settings.basic);
         }
@@ -602,6 +603,19 @@ impl App {
         });
     }
 
+    pub fn set_effect(&mut self, effect: crate::effect::Effect) {
+        self.settings.effect = effect;
+        self.apply_effect();
+        self.changed();
+    }
+
+    fn apply_effect(&self) {
+        self.player.set_effect(match self.settings.basic {
+            true => Default::default(),
+            false => self.settings.effect,
+        });
+    }
+
     pub fn set_equalizer(&mut self, equalizer: Equalizer) {
         self.settings.equalizer = equalizer;
         self.keep_own_equalizer();
@@ -681,6 +695,7 @@ impl App {
         self.player.set_equalizer(self.equalizer());
         self.apply_crossfade();
         self.apply_shaping();
+        self.apply_effect();
         self.share_equalizers();
         self.apply_dsd();
         self.apply_room();

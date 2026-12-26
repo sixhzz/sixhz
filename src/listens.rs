@@ -319,6 +319,15 @@ pub const MONTHS: [&str; 12] = [
     "dezembro",
 ];
 
+/// "março de 2026", "2026" or "todo o tempo".
+pub fn period_name(period: Period) -> String {
+    match period {
+        Period::Month(y, m) => format!("{} de {y}", MONTHS[m as usize - 1]),
+        Period::Year(y) => y.to_string(),
+        Period::All => "todo o tempo".into(),
+    }
+}
+
 /// "2 de março", with the year when the period does not say it.
 pub fn date(day: NaiveDate, period: Period) -> String {
     let text = format!("{} de {}", day.day(), MONTHS[day.month0() as usize]);

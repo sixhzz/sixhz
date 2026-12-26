@@ -52,6 +52,8 @@ pub mod dsd;
 #[path = "../../src/dst.rs"]
 pub mod dst;
 pub mod edit;
+#[path = "../../src/effect.rs"]
+pub mod effect;
 #[path = "../../src/eq.rs"]
 pub mod eq;
 #[path = "../../src/files.rs"]

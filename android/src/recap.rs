@@ -148,6 +148,11 @@ fn cards(app: &mut App, ui: &mut Ui, r: &Recap, period: Period) {
         let text = RichText::new(format!("{songs}, de {artists}")).color(soft);
         ui.add(Label::new(text).wrap());
     });
+    let width = ui.available_width();
+    if wide(ui, Icon::Share, "Compartilhar em imagem", false, width).clicked() {
+        app.share_recap(r, period);
+    }
+    ui.add_space(12.0);
     let best = &r.songs[0];
     card(ui, 1, |ui, ink, soft| {
         let text = RichText::new("Sua música mais ouvida").font(bold(16.0));

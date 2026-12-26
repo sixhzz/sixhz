@@ -1,5 +1,26 @@
 # Novidades
 
+## 0.15.0
+
+Nos dois, nos modos básico e avançado:
+
+- "Todas as músicas", em Automáticas: a biblioteca inteira numa playlist que se atualiza sozinha.
+
+Nos dois, só no modo avançado:
+
+- Slowed + reverb: toque qualquer música mais lenta e mais grave, ou acelerada, com reverb à escolha. Fica no Equalizador (no celular, em Som). O conversor salva uma cópia que toca assim, sem mudar a original.
+- Retrospectiva em imagem: minutos, músicas e artistas mais ouvidos num card do tamanho dos stories.
+
+No celular, nos dois modos:
+
+- Baixar tudo: na aba No PC, um toque leva a biblioteca inteira pelo Wi-Fi, sem cabo. Antes, ele mostra o tamanho e o espaço livre, e avisa se não couber.
+
+No PC, só no modo avançado:
+
+- Playlist com a sua regra: escolha palavras, notas, quantas vezes ouviu, há quanto tempo, qualidade e ordem, e ela se monta e se atualiza sozinha. Fica em Automáticas.
+- Atalhos globais: controle a música dentro de um jogo ou com qualquer programa aberto, com as teclas que você escolher. Vem desligado.
+- Modo jogo: a música abaixa quando alguém fala no Discord e volta depois. Vem desligado.
+
 ## 0.14.1
 
 No PC:

@@ -185,17 +185,16 @@ impl Downloads {
         let mut inner = self.lock();
         let before = inner.saved.waiting.len();
         let mut inside = false;
+        let mut known: HashSet<String> = inner.saved.files.keys().cloned().collect();
+        let waiting = inner.saved.waiting.iter().filter_map(|t| token(&t.id));
+        known.extend(waiting.map(str::to_string));
         for track in tracks {
             // Its file has the whole album.
             if track.inside {
                 inside = true;
                 continue;
             }
-            let known = |t: &str| {
-                let waiting = &inner.saved.waiting;
-                inner.saved.files.contains_key(t) || waiting.iter().any(|w| w.id == track.id)
-            };
-            if token(&track.id).is_some_and(|t| !known(t)) {
+            if token(&track.id).is_some_and(|t| known.insert(t.to_string())) {
                 inner.saved.waiting.push_back(track);
             }
         }

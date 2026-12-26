@@ -276,6 +276,7 @@ impl App {
             View::Playlist(i) => self.playlist_page(ui, &lib, i),
             _ if lib.tracks.is_empty() => self.welcome(ui),
             View::Smart(rule) => self.smart_page(ui, &lib, rule),
+            View::Own(i) => self.own_page(ui, &lib, i),
             View::Twins => self.twins_page(ui, &lib),
             View::Home => self.home(ui, &lib),
             View::Vibe => self.vibe_page(ui, &lib),
@@ -1463,6 +1464,9 @@ impl App {
                             ui.end_row();
                         }
                     });
+                if !basic {
+                    crate::hotkeys::settings(self, ui);
+                }
             }
             _ => self.about(ui),
         }
@@ -1630,6 +1634,7 @@ impl App {
         let text = "Uma música entra suave sobre o fim da outra. As faixas seguidas de um mesmo \
                     álbum continuam emendadas sem pausa, como foram gravadas.";
         ui.add(Label::new(RichText::new(text).color(theme().muted)).wrap());
+        crate::game::settings(self, ui);
         ui.add_space(8.0);
         if secondary_button(ui, icon::EQUALIZER, "Abrir o equalizador").clicked() {
             self.actions.push(Action::Go(View::Equalizer));

@@ -4,6 +4,7 @@
 use crate::app::{App, Sheet};
 use crate::bridge;
 use crate::convert::{self, Format, Job, Rate};
+use crate::effect::Effect;
 use crate::library::Track;
 use crate::touch::{self, chip, note, pill};
 use crate::widgets::*;
@@ -43,6 +44,8 @@ impl App {
             tracks,
             asked: false,
         };
+        // Chosen each time: a forgotten one would change every copy.
+        self.settings.convert.effect = Default::default();
         self.open(Sheet::Convert);
     }
 
@@ -134,6 +137,14 @@ pub fn page(app: &mut App, ui: &mut Ui) {
                 if chip(ui, name, now.cd == cd).clicked() {
                     now.cd = cd;
                 }
+            }
+        }
+    });
+    touch::heading(ui, "Efeito");
+    ui.horizontal_wrapped(|ui| {
+        for (effect, name) in Effect::offered([app.settings.effect, now.effect]) {
+            if chip(ui, &name, now.effect == effect).clicked() {
+                now.effect = effect;
             }
         }
     });

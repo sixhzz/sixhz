@@ -2,6 +2,7 @@
 
 use crate::app::{Action, App};
 use crate::convert::{Choice, Format, Going, Job, Rate};
+use crate::effect::Effect;
 use crate::library::Track;
 use crate::pages::{chip, note};
 use crate::widgets::*;
@@ -34,6 +35,8 @@ impl App {
     pub fn open_converter(&mut self, tracks: Vec<Arc<Track>>) {
         self.converter.ended = None;
         self.converter.tracks = Some(tracks);
+        // Chosen each time: a forgotten one would change every copy.
+        self.settings.convert.effect = Default::default();
     }
 
     pub fn start_conversion(&mut self, ctx: &Context, tracks: Vec<Arc<Track>>, to: &Path) {
@@ -118,7 +121,7 @@ impl App {
     fn conversion_choices(&mut self, ui: &mut Ui, tracks: Vec<Arc<Track>>) -> bool {
         let before = self.settings.convert;
         let mut now = before;
-        choices(ui, &mut now);
+        choices(ui, &mut now, self.settings.effect);
         if now != before {
             self.settings.convert = now;
             self.changed();
@@ -185,7 +188,8 @@ impl App {
     }
 }
 
-fn choices(ui: &mut Ui, choice: &mut Choice) {
+/// `heard` is the effect of the player.
+fn choices(ui: &mut Ui, choice: &mut Choice, heard: Effect) {
     ui.horizontal(|ui| {
         for format in Format::ALL {
             if chip(ui, choice.format == format, format.name()).clicked() {
@@ -209,6 +213,15 @@ fn choices(ui: &mut Ui, choice: &mut Choice) {
                 if chip(ui, choice.cd == cd, name).clicked() {
                     choice.cd = cd;
                 }
+            }
+        }
+    });
+    ui.add_space(8.0);
+    ui.label(RichText::new("Efeito").font(bold(14.0)));
+    ui.horizontal_wrapped(|ui| {
+        for (effect, name) in Effect::offered([heard, choice.effect]) {
+            if chip(ui, choice.effect == effect, &name).clicked() {
+                choice.effect = effect;
             }
         }
     });

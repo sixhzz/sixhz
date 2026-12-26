@@ -37,6 +37,8 @@ pub struct Settings {
     pub equalizers: BTreeMap<String, Equalizer>,
     /// The filter for other rates, the dither and the loudness.
     pub shaping: crate::shape::Shaping,
+    /// The speed and the reverb.
+    pub effect: crate::effect::Effect,
     /// The impulse that corrects the room or the headphones.
     pub room: crate::room::Choice,
     /// The equalizers the listener gave a name.

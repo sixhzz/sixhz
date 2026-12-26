@@ -4,9 +4,11 @@
 use crate::app::App;
 use crate::lastfm::{self, Account, LastFm, Status, Ways};
 use crate::library::Track;
+use crate::listens::{Period, Recap};
 use crate::pages::note;
 use crate::party::Party;
 use crate::qr::{self, Qr};
+use crate::source::TrackId;
 use crate::widgets::*;
 use eframe::egui::{self, ColorImage, Context, RichText, TextureHandle, Ui, vec2};
 use image::RgbImage;
@@ -63,7 +65,8 @@ struct Shared {
 }
 
 struct Card {
-    track: Arc<Track>,
+    /// Of the file, when it is saved.
+    name: String,
     drawing: Option<Receiver<Option<RgbImage>>>,
     drawn: Option<(RgbImage, TextureHandle)>,
     saving: Option<Receiver<Option<String>>>,
@@ -155,15 +158,36 @@ impl App {
 
     /// The window with the card of `track`.
     pub fn open_card(&mut self, ctx: &Context, track: Arc<Track>) {
+        let (name, id) = (track.title.clone(), Some(track.id.clone()));
+        self.draw_card(ctx, name, id, move |cover| crate::card::draw(&track, cover));
+    }
+
+    /// The window with the "Retrospectiva" in one picture.
+    pub fn open_recap_card(&mut self, ctx: &Context, recap: &Recap, period: Period) {
+        let told = crate::card::Told::new(recap, period);
+        let name = format!("Retrospectiva de {}", told.period);
+        let best = recap.songs.first().and_then(|t| t.track.as_ref());
+        let id = best.map(|t| t.id.clone());
+        self.draw_card(ctx, name, id, move |cover| crate::card::recap(&told, cover));
+    }
+
+    /// `draw` is given the cover of the track with this id.
+    fn draw_card(
+        &mut self,
+        ctx: &Context,
+        name: String,
+        id: Option<TrackId>,
+        draw: impl FnOnce(Option<&[u8]>) -> Option<RgbImage> + Send + 'static,
+    ) {
         let (tx, drawing) = mpsc::channel();
-        let (song, sources, ctx) = (track.clone(), self.sources(), ctx.clone());
+        let (sources, ctx) = (self.sources(), ctx.clone());
         std::thread::spawn(move || {
-            let cover = sources.cover(&song.id);
-            let _ = tx.send(crate::card::draw(&song, cover.as_deref()));
+            let cover = id.and_then(|id| sources.cover(&id));
+            let _ = tx.send(draw(cover.as_deref()));
             ctx.request_repaint();
         });
         self.social.card = Some(Card {
-            track,
+            name,
             drawing: Some(drawing),
             drawn: None,
             saving: None,
@@ -218,7 +242,7 @@ impl App {
                     let free = card.saving.is_none();
                     ui.add_enabled_ui(free, |ui| {
                         if primary_button(ui, icon::DOWNLOAD, "Salvar imagem").clicked() {
-                            card.saving = Some(save(ctx, image.clone(), &card.track));
+                            card.saving = Some(save(ctx, image.clone(), &card.name));
                         }
                     });
                     if secondary_button(ui, icon::COPY, "Copiar").clicked() {
@@ -242,7 +266,7 @@ fn picture(image: &RgbImage) -> ColorImage {
 }
 
 /// Asks where, and saves it there. Gives what to tell the listener.
-fn save(ctx: &Context, image: RgbImage, track: &Track) -> Receiver<Option<String>> {
+fn save(ctx: &Context, image: RgbImage, name: &str) -> Receiver<Option<String>> {
     let (tx, rx) = mpsc::channel();
     let ctx = ctx.clone();
     let plain = |c: char| {
@@ -252,7 +276,7 @@ fn save(ctx: &Context, image: RgbImage, track: &Track) -> Receiver<Option<String
             c
         }
     };
-    let name: String = track.title.chars().map(plain).take(80).collect();
+    let name: String = name.chars().map(plain).take(80).collect();
     std::thread::spawn(move || {
         let file = rfd::FileDialog::new()
             .set_title("Salvar o card")

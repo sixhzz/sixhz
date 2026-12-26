@@ -161,6 +161,7 @@ mod tests {
             level: 1.0,
             end: false,
             mixed: false,
+            pace: 1.0,
         }
     }
 

@@ -51,6 +51,12 @@ pub struct Settings {
     pub equalizers: BTreeMap<String, Equalizer>,
     /// The filter for other rates, the dither, the loudness and the speakers.
     pub shaping: crate::shape::Shaping,
+    /// The speed and the reverb.
+    pub effect: crate::effect::Effect,
+    /// The keys that work in any program.
+    pub hotkeys: crate::hotkeys::Saved,
+    /// Turns the music down while someone talks in the voice chat.
+    pub game: crate::game::Saved,
     /// The impulse that corrects the room or the headphones.
     pub room: crate::room::Choice,
     /// The equalizers with a name, made here or on the phone.
@@ -91,6 +97,8 @@ pub struct Settings {
     /// The number the phones know these lists by. See `sync.rs`.
     pub book: u64,
     pub playlists: Vec<Playlist>,
+    /// The rules of the playlists that make themselves as the listener chose.
+    pub rules: Vec<crate::rules::Own>,
     /// Most recent first.
     pub history: Vec<TrackId>,
     /// What a newer version of the app saved, kept for when it is used again.
@@ -188,6 +196,9 @@ impl Default for Settings {
             own_equalizers: false,
             equalizers: BTreeMap::new(),
             shaping: Default::default(),
+            effect: Default::default(),
+            hotkeys: Default::default(),
+            game: Default::default(),
             room: Default::default(),
             presets: Vec::new(),
             leveling: Default::default(),
@@ -210,6 +221,7 @@ impl Default for Settings {
             ratings: BTreeMap::new(),
             book: 0,
             playlists: Vec::new(),
+            rules: Vec::new(),
             history: Vec::new(),
             other: Map::new(),
         }

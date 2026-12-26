@@ -849,6 +849,20 @@ pub fn stop_at(at: Option<Instant>) {
     *STOP_AT.lock().unwrap_or_else(|e| e.into_inner()) = at;
 }
 
+/// The bytes that are left for the app on the disk with this folder, or with the nearest one above
+/// it that exists.
+pub fn free_space(folder: &Path) -> Option<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let there = folder.ancestors().find(|f| f.is_dir())?;
+    let name = std::ffi::CString::new(there.as_os_str().as_bytes()).ok()?;
+    // SAFETY: the name ends with a zero, and the answer is only read when it was written.
+    let answer = unsafe {
+        let mut answer: libc::statvfs = std::mem::zeroed();
+        (libc::statvfs(name.as_ptr(), &mut answer) == 0).then_some(answer)
+    }?;
+    Some(answer.f_bavail.saturating_mul(answer.f_frsize))
+}
+
 /// What the session last showed.
 #[derive(Clone, Copy, PartialEq)]
 struct Told {
@@ -856,6 +870,7 @@ struct Told {
     playing: bool,
     /// Where it was, and when.
     position: f64,
+    pace: f64,
     at: Instant,
 }
 
@@ -863,7 +878,7 @@ impl Told {
     /// The session moves the position on by itself: it is told again only after a jump.
     fn still(&self, uid: u64, playing: bool, position: f64) -> bool {
         let moved = if self.playing {
-            self.at.elapsed().as_secs_f64()
+            self.at.elapsed().as_secs_f64() * self.pace
         } else {
             0.0
         };
@@ -1020,7 +1035,8 @@ impl Keeper {
             return;
         };
         let (playing, position) = (self.player.is_playing(), self.player.position());
-        if (self.shown).is_some_and(|s| s.still(entry.uid, playing, position)) {
+        let pace = self.player.pace();
+        if (self.shown).is_some_and(|s| s.pace == pace && s.still(entry.uid, playing, position)) {
             return;
         }
         let new_track = self.shown.is_none_or(|s| s.uid != entry.uid);
@@ -1044,11 +1060,11 @@ impl Keeper {
                 (&album).into(),
                 JValue::Long(millis(t.seconds)),
                 JValue::Long(millis(position)),
-                JValue::Bool(playing),
+                JValue::Float(if playing { pace as f32 } else { 0.0 }),
                 (&image).into(),
             ];
             let signature =
-                jni_sig!("(JLjava/lang/String;Ljava/lang/String;Ljava/lang/String;JJZ[B)V");
+                jni_sig!("(JLjava/lang/String;Ljava/lang/String;Ljava/lang/String;JJF[B)V");
             env.call_static_method(class, jni_str!("show"), signature, &args)
                 .map(drop)
         });
@@ -1056,6 +1072,7 @@ impl Keeper {
             uid: entry.uid,
             playing,
             position,
+            pace,
             at: Instant::now(),
         });
     }

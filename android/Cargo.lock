@@ -1873,7 +1873,7 @@ checksum = "e3a9fe34e3e7a50316060351f37187a3f546bce95496156754b601a5fa71b76e"
 
 [[package]]
 name = "sixhz-android"
-version = "0.14.1"
+version = "0.15.0"
 dependencies = [
  "ab_glyph",
  "android-activity",

@@ -456,13 +456,13 @@ public final class Bridge {
 
     /** What plays, for the notification and the lock screen. `cover` is null when unchanged. */
     static void show(long uid, String title, String artist, String album, long duration,
-                     long position, boolean playing, byte[] cover) {
+                     long position, float speed, byte[] cover) {
         Context context = app;
         if (context == null) {
             return;
         }
         MAIN.post(() -> PlaybackService.show(
-            context, uid, title, artist, album, duration, position, playing, cover));
+            context, uid, title, artist, album, duration, position, speed, cover));
     }
 
     /** Nothing is in the queue any more. */

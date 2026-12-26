@@ -117,6 +117,15 @@ impl App {
                         self.actions.push(Action::Go(View::Smart(Some(rule))));
                     }
                 }
+                if !self.settings.basic {
+                    ui.add_space(10.0);
+                    let new = secondary_button(ui, icon::ADD, "Criar com a minha regra");
+                    let why = "Escolha notas, vezes ouvidas, qualidade, datas e palavras. A \
+                               playlist se monta e se atualiza sozinha.";
+                    if new.on_hover_text(why).clicked() {
+                        self.new_rule();
+                    }
+                }
                 ui.add_space(10.0);
                 let text = "Elas mudam com o que você ouve e com as músicas que chegam.";
                 ui.label(RichText::new(text).color(theme().muted));

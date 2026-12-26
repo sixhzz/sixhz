@@ -2,6 +2,7 @@
 //! equalizer of each output and the speakers on that of the equalizer. Only in the advanced mode.
 
 use crate::app::App;
+use crate::effect::{self, Effect};
 use crate::pages::chip;
 use crate::resample::Cut;
 use crate::shape::{Dither, Shaping};
@@ -56,6 +57,44 @@ impl App {
             ),
         );
         self.shape(new);
+    }
+
+    /// "Slowed + reverb" and what is like it.
+    pub fn effect_part(&mut self, ui: &mut Ui) {
+        let mut new = self.settings.effect.sane();
+        ui.label(RichText::new("Slowed + reverb").font(bold(16.0)));
+        ui.horizontal_wrapped(|ui| {
+            for (effect, name) in Effect::PRESETS {
+                if chip(ui, new == effect, name).clicked() {
+                    new = effect;
+                }
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label("Velocidade");
+            let slider = Slider::new(&mut new.speed, effect::SPEEDS).suffix("%");
+            name_slider(&ui.add(slider), "Velocidade", f64::from(new.speed));
+            ui.label("Reverb");
+            let slider = Slider::new(&mut new.reverb, 0..=100).suffix("%");
+            name_slider(&ui.add(slider), "Reverb", f64::from(new.reverb));
+        });
+        if new != self.settings.effect {
+            self.settings.effect = new;
+            self.changed();
+        }
+        let playing = self.player.current().map(|e| vec![e.track.clone()]);
+        if let Some(track) = playing.filter(|t| new.is_on() && crate::convert::fits(t))
+            && secondary_button(ui, icon::DOWNLOAD, "Salvar a música que toca assim").clicked()
+        {
+            self.open_converter(track);
+            self.settings.convert.effect = new;
+        }
+        about(
+            ui,
+            "Mais lenta, a música fica também mais grave, como num disco; mais rápida, mais aguda. \
+             Vale para todas as músicas até você voltar ao Normal. As caixas e TVs da rede tocam \
+             sem este efeito.",
+        );
     }
 
     pub fn loudness_part(&mut self, ui: &mut Ui) {

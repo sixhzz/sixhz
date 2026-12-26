@@ -2,7 +2,9 @@
 
 use crate::app::{Action, App, View};
 use crate::library::Library;
-use crate::listens::{self, MONTHS, Period, Recap, Top, date, minutes_heard, thousands};
+use crate::listens::{
+    self, MONTHS, Period, Recap, Top, date, minutes_heard, period_name, thousands,
+};
 use crate::source::TrackId;
 use crate::widgets::*;
 use chrono::{Datelike, Local, NaiveDate};
@@ -145,6 +147,15 @@ impl App {
                     self.recap.period = Some(p);
                     self.recap.card = 0;
                 }
+            }
+            if !shown.recap.songs.is_empty() {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let button = secondary_button(ui, icon::DOWNLOAD, "Salvar em imagem");
+                    let why = "Um card do tamanho de um story, para salvar ou copiar";
+                    if button.on_hover_text(why).clicked() {
+                        self.open_recap_card(ui.ctx(), &shown.recap, period);
+                    }
+                });
             }
         });
         ui.add_space(8.0);
@@ -582,11 +593,7 @@ fn when(ui: &mut Ui, shown: &Shown, look: Look) {
 
 fn summary(ui: &mut Ui, shown: &Shown, look: Look) {
     let r = &shown.recap;
-    let name = match shown.period {
-        Period::Month(y, m) => format!("{} de {y}", MONTHS[m as usize - 1]),
-        Period::Year(y) => y.to_string(),
-        Period::All => "todo o tempo".into(),
-    };
+    let name = period_name(shown.period);
     ui.label(look.big(format!("Seu resumo de {name}"), 32.0));
     ui.add_space(look.gap(10.0));
     let area = ui.available_rect_before_wrap();
